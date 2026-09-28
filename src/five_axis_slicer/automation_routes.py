@@ -18,6 +18,7 @@ from .curve_automation import CurveAutomationRoutes
 from .freeform_automation import FreeformAutomationRoutes
 from .localization import tr
 from .rotary_automation import RotaryAutomationRoutes
+from .simulation.automation_adapter import SimulationAutomationRoutes
 from .tube_script_service import command_result_json
 
 Payload = dict[str, Any]
@@ -81,6 +82,7 @@ class AutomationRouter:
         self._curve_routes = CurveAutomationRoutes(window).routes
         self._freeform_routes = FreeformAutomationRoutes(window).routes
         self._rotary_routes = RotaryAutomationRoutes(window).routes
+        self._simulation_routes = SimulationAutomationRoutes(window).routes
 
     def dispatch(self, path: str, payload: Payload) -> Response:
         handler = self._routes.get(path)
@@ -104,6 +106,9 @@ class AutomationRouter:
         rotary_handler = self._rotary_routes.get(path)
         if rotary_handler is not None:
             return rotary_handler(payload)
+        simulation_handler = self._simulation_routes.get(path)
+        if simulation_handler is not None:
+            return simulation_handler(payload)
         raise RuntimeError(f"Unknown endpoint: {path}")
 
     def _health(self, _payload: Payload) -> Response:

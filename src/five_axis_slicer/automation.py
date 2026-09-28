@@ -35,6 +35,8 @@ READ_ONLY_GET_PATHS = frozenset(
         "/preview/state",
         "/preview/perf",
         "/tube/state",
+        "/simulation/state",
+        "/simulation/report",
     }
 )
 

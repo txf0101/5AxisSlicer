@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ from OCP.TDocStd import TDocStd_Document
 from OCP.XCAFApp import XCAFApp_Application
 from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
+from .manufacturing.coordinates import Matrix4
 from .models import CadUnitInfo
 from .step_topology import body_shapes
 
@@ -59,6 +61,7 @@ class ProductBodyMetadata:
     kind: str
     name: str
     assembly_path: str
+    cad_occurrence_matrix: Matrix4 | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +277,11 @@ def _apply_override_scale(
         return root_shape, metadata
     return _scaled_shape(root_shape, correction), tuple(
         ProductBodyMetadata(
-            _scaled_shape(item.shape, correction), item.kind, item.name, item.assembly_path
+            _scaled_shape(item.shape, correction),
+            item.kind,
+            item.name,
+            item.assembly_path,
+            _scale_occurrence_matrix(item.cad_occurrence_matrix, correction),
         )
         for item in metadata
     )
@@ -312,9 +319,31 @@ def _visit_product_label(
     if shape.IsNull() or not display_name:
         return
     assembly_path = "/".join(current_path)
+    occurrence = _occurrence_matrix(label)
     for kind, body_shape in body_shapes(shape):
         _raise_if_cancelled(cancel_check)
-        result.append(ProductBodyMetadata(body_shape, kind, display_name, assembly_path))
+        result.append(
+            ProductBodyMetadata(body_shape, kind, display_name, assembly_path, occurrence)
+        )
+
+
+def _occurrence_matrix(label: TDF_Label) -> Matrix4:
+    transform = XCAFDoc_ShapeTool.GetLocation_s(label).Transformation()
+    return tuple(
+        tuple(float(transform.Value(row, column)) for column in range(1, 5)) for row in range(1, 4)
+    ) + ((0.0, 0.0, 0.0, 1.0),)  # type: ignore[return-value]
+
+
+def _scale_occurrence_matrix(matrix: Matrix4 | None, factor: float) -> Matrix4 | None:
+    if matrix is None:
+        return None
+    return tuple(
+        tuple(
+            value * factor if column == 3 and row < 3 else value
+            for column, value in enumerate(values)
+        )
+        for row, values in enumerate(matrix)
+    )  # type: ignore[return-value]
 
 
 def _label_identity(
@@ -326,7 +355,13 @@ def _label_identity(
     referred = TDF_Label()
     if XCAFDoc_ShapeTool.GetReferredShape_s(label, referred):
         referred_name = _meaningful_xcaf_name(_xcaf_label_name(referred))
-    effective_name = label_name or referred_name
+    # AP214 occurrence labels such as NAUO1 are generated identifiers. The
+    # referred product often carries the actual part name needed for binding.
+    effective_name = (
+        referred_name
+        if re.fullmatch(r"NAUO\d+", label_name, flags=re.IGNORECASE) and referred_name
+        else label_name or referred_name
+    )
     path = parent_path if not effective_name else (*parent_path, effective_name)
     return effective_name, path
 

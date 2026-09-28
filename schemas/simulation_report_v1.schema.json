@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://5axissclicer.local/schemas/simulation_report_v1.schema.json",
+  "title": "Simulation report v1",
+  "type": "object",
+  "required": ["schema_version", "job_status", "outcome", "scene_sha256", "source_sha256", "checked_intervals", "unresolved_intervals", "collision_events", "ignored_pairs", "unknown_items", "checked_pairs", "events", "backend_id", "tolerance_mm", "coverage_fraction"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "job_status": {"enum": ["ready", "warning", "error", "stale", "cancelled"]},
+    "outcome": {"enum": ["passed", "collision", "clearance_violation", "incomplete", "indeterminate"]},
+    "scene_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+    "checked_intervals": {"type": "integer", "minimum": 0},
+    "unresolved_intervals": {"type": "integer", "minimum": 0},
+    "collision_events": {"type": "integer", "minimum": 0},
+    "clearance_events": {"type": "integer", "minimum": 0},
+    "material_pairs_checked": {"type": "integer", "minimum": 0},
+    "material_pairs_pruned": {"type": "integer", "minimum": 0},
+    "material_unresolved_intervals": {"type": "integer", "minimum": 0},
+    "ignored_pairs": {"type": "array", "items": {"type": "string"}},
+    "unknown_items": {"type": "array", "items": {"type": "string"}},
+    "checked_pairs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}},
+    "events": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+    "backend_id": {"type": "string"},
+    "tolerance_mm": {"type": ["number", "null"], "minimum": 0},
+    "coverage_fraction": {"type": ["number", "null"], "minimum": 0, "maximum": 1}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "event": {
+      "type": "object",
+      "required": ["event_id", "kind", "first_instance_id", "second_instance_id", "segment_index", "u_start", "u_end", "minimum_clearance_mm", "nc_line", "contact_point_machine_mm"],
+      "properties": {
+        "event_id": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["collision", "clearance", "axis_limit", "singularity", "dynamic_limit", "input_missing"]},
+        "first_instance_id": {"type": "string", "minLength": 1},
+        "second_instance_id": {"type": ["string", "null"]},
+        "segment_index": {"type": "integer", "minimum": 0},
+        "u_start": {"type": "number", "minimum": 0, "maximum": 1},
+        "u_end": {"type": "number", "minimum": 0, "maximum": 1},
+        "end_segment_index": {"type": ["integer", "null"], "minimum": 0},
+        "minimum_clearance_mm": {"type": ["number", "null"]},
+        "nc_line": {"type": ["integer", "null"], "minimum": 1},
+        "contact_point_machine_mm": {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+      },
+      "additionalProperties": false
+    }
+  }
+}

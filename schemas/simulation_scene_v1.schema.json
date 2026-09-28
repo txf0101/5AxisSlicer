@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://5axissclicer.local/schemas/simulation_scene_v1.schema.json",
+  "title": "Simulation scene v1",
+  "type": "object",
+  "required": ["schema_version", "scene_id", "machine_profile_id", "assets", "instances", "contact_rules", "T_tool_from_tcp", "tcp_basis"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "scene_id": {"type": "string", "minLength": 1},
+    "machine_profile_id": {"type": "string", "minLength": 1},
+    "assets": {"type": "array", "items": {"$ref": "#/$defs/asset"}},
+    "instances": {"type": "array", "items": {"$ref": "#/$defs/instance"}},
+    "contact_rules": {"type": "array", "items": {"$ref": "#/$defs/contact_rule"}},
+    "T_tool_from_tcp": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/transform"}]},
+    "tcp_basis": {"enum": ["default_unmeasured", "visually_set", "measured"]},
+    "reference_positions": {"type": "object", "additionalProperties": {"type": "number"}},
+    "T_machine_from_source": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/transform"}]},
+    "setup_basis": {"enum": ["unbound", "nominal_unverified", "visually_set", "measured"]}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "vector4": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+    "matrix4": {"type": "array", "items": {"$ref": "#/$defs/vector4"}, "minItems": 4, "maxItems": 4},
+    "transform": {
+      "type": "object",
+      "required": ["source_frame", "target_frame", "T_target_from_source"],
+      "properties": {
+        "source_frame": {"type": "string"},
+        "target_frame": {"type": "string"},
+        "T_target_from_source": {"$ref": "#/$defs/matrix4"}
+      },
+      "additionalProperties": false
+    },
+    "asset": {
+      "type": "object",
+      "required": ["asset_id", "path", "sha256", "format", "unit", "purpose", "approximation_mm", "source_unit", "source_scale_to_mm"],
+      "properties": {
+        "asset_id": {"type": "string", "minLength": 1},
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        "format": {"enum": ["step", "stl"]},
+        "unit": {"const": "mm"},
+        "purpose": {"enum": ["visual", "collision"]},
+        "approximation_mm": {"type": ["number", "null"], "minimum": 0},
+        "source_unit": {"enum": ["mm", "inch"]},
+        "source_scale_to_mm": {"enum": [1.0, 25.4]}
+      },
+      "additionalProperties": false
+    },
+    "instance": {
+      "type": "object",
+      "required": ["instance_id", "name", "role", "link_id", "visual_asset_id", "collision_asset_id", "source_selector", "T_link_from_part", "placement_status", "cad_occurrence_matrix"],
+      "properties": {
+        "instance_id": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "role": {"enum": ["machine", "tool", "workpiece", "stock", "fixture"]},
+        "link_id": {"type": "string", "minLength": 1},
+        "visual_asset_id": {"type": "string", "minLength": 1},
+        "collision_asset_id": {"type": ["string", "null"]},
+        "source_selector": {"type": "string"},
+        "T_link_from_part": {"$ref": "#/$defs/transform"},
+        "placement_status": {"enum": ["calibrated", "bound_nominal", "bound_visual", "baked_source", "unassigned"]},
+        "cad_occurrence_matrix": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/matrix4"}]}
+      },
+      "additionalProperties": false
+    },
+    "contact_rule": {
+      "type": "object",
+      "required": ["first_instance_id", "second_instance_id", "minimum_clearance_mm", "allowed", "reason", "event_type", "local_region_id"],
+      "properties": {
+        "first_instance_id": {"type": "string", "minLength": 1},
+        "second_instance_id": {"type": "string", "minLength": 1},
+        "minimum_clearance_mm": {"type": "number", "minimum": 0},
+        "allowed": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "event_type": {"type": ["string", "null"]},
+        "local_region_id": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://5axissclicer.local/schemas/simulation_source_v1.schema.json",
+  "title": "Simulation source v1",
+  "type": "object",
+  "required": ["kind", "source_sha256", "time_grade", "initial_positions", "initial_modal", "controller_id", "macro_version", "unresolved", "trajectory_sha256", "nc_sha256", "controller_version", "locations"],
+  "properties": {
+    "kind": {"enum": ["generated_toolpath", "imported_nc"]},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+    "time_grade": {"enum": ["geometry_only", "nominal", "controller_verified"]},
+    "initial_positions": {"type": "object", "additionalProperties": {"type": "number"}},
+    "initial_modal": {"type": "object", "additionalProperties": {"type": "string"}},
+    "controller_id": {"type": ["string", "null"]},
+    "macro_version": {"type": ["string", "null"]},
+    "unresolved": {"type": "array", "items": {"type": "string"}},
+    "trajectory_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"},
+    "nc_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"},
+    "controller_version": {"type": ["string", "null"]},
+    "locations": {"type": "array", "items": {"$ref": "#/$defs/location"}}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "location": {
+      "type": "object",
+      "required": ["segment_index", "operation_id", "layer_id", "point_id", "event_id", "nc_line"],
+      "properties": {
+        "segment_index": {"type": "integer", "minimum": 0},
+        "operation_id": {"type": ["string", "null"]},
+        "layer_id": {"type": ["string", "null"]},
+        "point_id": {"type": ["string", "null"]},
+        "event_id": {"type": ["string", "null"]},
+        "nc_line": {"type": ["integer", "null"], "minimum": 1}
+      },
+      "additionalProperties": false
+    }
+  }
+}

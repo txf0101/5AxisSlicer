@@ -33,6 +33,8 @@ English readers: start with the [click-through guide](quickstart_clickthrough_en
 
 Research 入口不可用，请选择上表中的工作台。
 
+运动碰撞检查、示意机床、受限修正、回放与视频帧导出见[五轴运动仿真与受限修正使用说明](motion_simulation_zh.md)及[English guide](motion_simulation_en.md)。当前真实机床参数和 TCP 未实测，示例报告只具解析/名义参考资格。
+
 ## 公共参考手册
 
 | 主题 | 手册 | 使用时机 |
@@ -64,6 +66,7 @@ Start with the [five-Workbench click-through guide](quickstart_clickthrough_en.m
 | Finite Freeform guide and solid modes | [Freeform Workbench](freeform_workbench_en.md) | [Freeform 工作台](freeform_workbench_zh.md) |
 | Solid-growth method selection | [Solid-growth method guide](solid_fill_method_en.md) | [实体生长模式选择与检查](solid_fill_method_zh.md) |
 | Existing NC/G-code inspection | [G-code preview](gcode_preview_en.md) | [G-code 预览](gcode_preview_zh.md) |
+| Motion simulation, correction and frame export | [Motion simulation](motion_simulation_en.md) | [运动仿真](motion_simulation_zh.md) |
 | Machine profile and axis mapping | [Machine profiles](machine_profiles_en.md) | [机型选择与自定义](machine_profiles_zh.md) |
 | Multicolour materials and tool-change station | [Material channels](material_channels_en.md) | [材料通道](material_channels_zh.md) |
 | Own AC offline postprocessor | [Offline postprocessor](paper_core_ac_controller_en.md) | [自有 AC 后处理](paper_core_ac_controller_zh.md) |

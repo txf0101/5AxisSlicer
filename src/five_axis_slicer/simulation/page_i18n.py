@@ -1,0 +1,41 @@
+"""Refresh the open simulation page when the host language changes."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .i18n import sim_text
+
+if TYPE_CHECKING:
+    from .page import SimulationPage
+
+
+def retranslate_page(page: SimulationPage, language: str) -> None:
+    page.language = language if language in {"zh", "en"} else "zh"
+    for control, key in (
+        (page.open_button, "open_job"), (page.load_button, "load"),
+        (page.run_button, "check"), (page.cancel_button, "cancel"),
+        (page.reopen_button, "reopen_result"), (page.jog_button, "jog"),
+        (page.bind_button, "bind"), (page.save_button, "save_job"),
+        (page.back_button, "previous"), (page.next_button, "next"),
+    ):
+        control.setText(sim_text(page.language, key))
+    page.play_button.setText(sim_text(
+        page.language, "pause" if page.play_timer.isActive() else "play"
+    ))
+    page.clearance.setSuffix(sim_text(page.language, "clearance_unit"))
+    page.repairs.set_language(page.language)
+    page.video.set_language(page.language)
+    if page.result is not None:
+        page._show_report()
+        page._seek_slider(page.slider.value())
+        if page.repairs.proposals:
+            page.repairs._compare_candidate(page.repairs.candidate_selector.currentIndex())
+    elif page.job is None:
+        page.summary.setText(sim_text(page.language, "empty"))
+        page.position_label.setText(sim_text(page.language, "position"))
+    else:
+        page.summary.setText(sim_text(
+            page.language, "loaded", instances=len(page.job.scene.instances),
+            segments=len(page.job.segments), issues=len(page.job.asset_issues),
+        ))

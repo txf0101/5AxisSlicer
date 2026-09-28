@@ -61,6 +61,17 @@ class MachineAxisSample:
             "singular": self.singular,
         }
 
+    @classmethod
+    def from_json(cls, payload: Mapping[str, Any]) -> MachineAxisSample:
+        return cls(
+            str(payload["source_point_id"]), float(payload["time_s"]),
+            dict(payload["joint_positions"]),
+            tuple(payload.get("tool_tip_machine_mm", (0.0, 0.0, 0.0))),
+            float(payload.get("fk_position_error_mm", 0.0)),
+            float(payload.get("fk_orientation_error_rad", 0.0)),
+            bool(payload.get("singular", False)),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class MachineAxisTrajectory:
@@ -99,6 +110,18 @@ class MachineAxisTrajectory:
             "issues": [issue.to_json() for issue in self.issues],
         }
 
+    @classmethod
+    def from_json(cls, payload: Mapping[str, Any]) -> MachineAxisTrajectory:
+        if payload.get("schema_version") != 1:
+            raise ValueError("unsupported axis trajectory schema")
+        return cls(
+            str(payload["trajectory_id"]), str(payload["machine_profile_id"]),
+            str(payload["source_toolpath_id"]),
+            tuple(MachineAxisSample.from_json(item) for item in payload["samples"]),
+            tuple(ValidationIssue.from_json(item) for item in payload.get("issues", ())),
+            float(payload.get("tool_length_mm", 0.0)),
+        )
+
 
 def solve_xyzac_trajectory(
     toolpath: GeneratedToolpath,
@@ -108,10 +131,13 @@ def solve_xyzac_trajectory(
     fixed_machine_nozzle_axis: Vector3 = (0.0, 0.0, -1.0),
     T_workpiece_from_build: RigidTransform | None = None,
     checkpoint: Callable[[], None] | None = None,
+    preferred_joint_positions: tuple[Mapping[str, float], ...] | None = None,
 ) -> MachineAxisTrajectory:
     """Solve XYZAC samples and report motion-limit violations."""
 
     axes = _xyzac_axes(profile)
+    if preferred_joint_positions is not None and len(preferred_joint_positions) != len(toolpath.points):
+        raise ValueError("preferred joint count differs from toolpath points")
     fixed_axis = _unit(fixed_machine_nozzle_axis)
     samples: list[MachineAxisSample] = []
     issues: list[ValidationIssue] = []
@@ -121,7 +147,9 @@ def solve_xyzac_trajectory(
     for point_index, point in enumerate(toolpath.points):
         _trajectory_checkpoint(checkpoint, point_index)
         target = _transform_toolpath_point(point, T_workpiece_from_build)
-        rotary, singular = _solve_rotary(target, axes["A"], axes["C"], fixed_axis, previous)
+        preferred = None if preferred_joint_positions is None else preferred_joint_positions[point_index]
+        rotary, singular = _solve_rotary(target, axes["A"], axes["C"], fixed_axis, previous,
+                                         preferred_positions=preferred)
         positions, contact = _solve_linear(
             target, profile, rotary, fixed_axis, tool_length_mm, workpiece_cache
         )
@@ -238,16 +266,14 @@ def _solve_rotary(
     previous: Mapping[str, float] | None,
     *,
     preferred_c: float | None = None,
+    preferred_positions: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, float], bool]:
     if math.dist(fixed_axis, (0.0, 0.0, -1.0)) > 1.0e-9:
         raise ValueError("the analytic XYZAC solver requires fixed machine nozzle axis (0,0,-1)")
     qx, qy, qz = _unit(point.nozzle_axis)
     radial = math.hypot(qx, qy)
     if radial <= 1.0e-8:
-        if qz > 0.0:
-            raise XYZACInverseKinematicsError("xyzac.orientation_unreachable", point.point_id)
-        c_value = 0.0 if previous is None else previous["C"]
-        return {"A": 0.0, "C": c_value}, True
+        return _singular_rotary(point, c_axis, qz, previous, preferred_positions)
     angle = math.acos(max(-1.0, min(1.0, -qz)))
     candidates = (
         (angle, math.atan2(-qx, -qy)),
@@ -264,15 +290,35 @@ def _solve_rotary(
         )
     if not feasible:
         raise XYZACInverseKinematicsError("xyzac.orientation_unreachable", point.point_id)
-    seed_a = 0.0 if previous is None else previous["A"]
-    seed_c = (
-        (0.0 if previous is None else previous["C"]) if preferred_c is None else float(preferred_c)
-    )
+    seed_a, seed_c = _rotary_seed(previous, preferred_c, preferred_positions)
     a_value, c_value = min(
         feasible,
         key=lambda item: abs(item[0] - seed_a) + abs(item[1] - seed_c),
     )
     return {"A": a_value, "C": c_value}, False
+
+
+def _singular_rotary(point: ToolpathPoint, c_axis: JointSpec, qz: float,
+                     previous: Mapping[str, float] | None,
+                     preferred: Mapping[str, float] | None
+                     ) -> tuple[dict[str, float], bool]:
+    if qz > 0.0:
+        raise XYZACInverseKinematicsError("xyzac.orientation_unreachable", point.point_id)
+    c_value = (preferred["C"] if preferred is not None
+               else 0.0 if previous is None else previous["C"])
+    if not _within(c_axis, c_value):
+        raise XYZACInverseKinematicsError("xyzac.axis_limit", point.point_id, "C")
+    return {"A": 0.0, "C": c_value}, True
+
+
+def _rotary_seed(previous: Mapping[str, float] | None, preferred_c: float | None,
+                 preferred: Mapping[str, float] | None) -> tuple[float, float]:
+    if preferred is not None:
+        return preferred["A"], preferred["C"]
+    seed_a = 0.0 if previous is None else previous["A"]
+    seed_c = ((0.0 if previous is None else previous["C"])
+              if preferred_c is None else float(preferred_c))
+    return seed_a, seed_c
 
 
 def _solve_linear(
@@ -438,4 +484,40 @@ __all__ = [
     "MachineAxisTrajectory",
     "XYZACInverseKinematicsError",
     "solve_xyzac_trajectory",
+    "retime_xyzac_trajectory",
 ]
+
+
+def retime_xyzac_trajectory(
+    trajectory: MachineAxisTrajectory, profile: MachineProfile,
+) -> MachineAxisTrajectory:
+    """Scale generated durations until velocity and acceleration limits pass."""
+
+    samples = list(trajectory.samples)
+    if len(samples) < 2:
+        return trajectory
+    durations = [max(right.time_s - left.time_s, 1.0e-6)
+                 for left, right in zip(samples, samples[1:])]
+    for index, (left, right) in enumerate(zip(samples, samples[1:])):
+        for joint in profile.joints:
+            delta = abs(right.joint_positions[joint.joint_id]
+                        - left.joint_positions[joint.joint_id])
+            if joint.max_velocity is not None:
+                durations[index] = max(durations[index], 1.05 * delta / joint.max_velocity)
+            if joint.max_acceleration is not None:
+                durations[index] = max(durations[index],
+                                       math.sqrt(4.2 * delta / joint.max_acceleration))
+    retained = tuple(issue for issue in trajectory.issues
+                     if issue.code not in {"xyzac.velocity_limit_exceeded",
+                                           "xyzac.acceleration_limit_exceeded"})
+    for _ in range(16):
+        elapsed = samples[0].time_s
+        retimed = [replace(samples[0], time_s=elapsed)]
+        for sample, duration in zip(samples[1:], durations):
+            elapsed += duration
+            retimed.append(replace(sample, time_s=elapsed))
+        dynamic = tuple(_motion_limit_issues(retimed, profile))
+        if not dynamic:
+            return replace(trajectory, samples=tuple(retimed), issues=retained)
+        durations = [value * 2 for value in durations]
+    return replace(trajectory, samples=tuple(retimed), issues=retained + dynamic)

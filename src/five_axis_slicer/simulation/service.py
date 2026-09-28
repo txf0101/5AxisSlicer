@@ -1,0 +1,540 @@
+"""One Qt-free simulation domain service for UI, scripts and HTTP adapters."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Callable, Mapping
+
+from ..manufacturing.machine import MachineProfile
+from .contracts import SimulationEvent, SimulationReport, SimulationScene, SimulationSource
+from .geometry import CollisionGeometry
+from .kinematics import ScenePose, evaluate_scene_pose
+from .material import DepositStep, DepositedBead, MaterialLedger, merge_events
+from .motion import MotionValidator
+
+
+@dataclass(frozen=True, slots=True)
+class SimulationSegment:
+    start_positions: Mapping[str, float]
+    end_positions: Mapping[str, float]
+    event_type: str = "travel"
+    nc_line: int | None = None
+    time_start_s: float | None = None
+    time_end_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.nc_line is not None and self.nc_line < 1:
+            raise ValueError("NC line must be positive")
+        if self.event_type not in {"travel", "extrude", "retract", "prime", "dwell", "tool_change"}:
+            raise ValueError("unsupported process event")
+        if any(not math.isfinite(v) for v in (*self.start_positions.values(),
+                                               *self.end_positions.values())):
+            raise ValueError("nonfinite joint command")
+        if (self.time_start_s is None) != (self.time_end_s is None):
+            raise ValueError("segment time requires both endpoints")
+        if self.time_start_s is not None:
+            assert self.time_end_s is not None
+            if (not math.isfinite(self.time_start_s) or not math.isfinite(self.time_end_s)
+                    or self.time_end_s < self.time_start_s):
+                raise ValueError("invalid segment time")
+
+
+@dataclass(frozen=True, slots=True)
+class SimulationResult:
+    report: SimulationReport
+    material_count: int
+    source: SimulationSource
+    scene: SimulationScene
+    segments: tuple[SimulationSegment, ...]
+    deposit_steps: tuple[DepositStep | None, ...] = ()
+
+
+@dataclass(slots=True)
+class _RunState:
+    validator: MotionValidator
+    candidates: tuple[tuple[str, str], ...]
+    pairs: tuple[tuple[str, str], ...]
+    ignored: tuple[str, ...]
+    unknown: list[str]
+    raw: list[SimulationEvent]
+    material: MaterialLedger
+    material_stats: list[int]
+    unresolved: int = 0
+    checked: int = 0
+    cancelled: bool = False
+
+
+class SimulationService:
+    def __init__(self, *, max_queries_per_pair: int = 20000,
+                 minimum_u_span: float = 1 / 256) -> None:
+        self.max_queries_per_pair = max_queries_per_pair
+        self.minimum_u_span = minimum_u_span
+
+    def run(
+        self,
+        scene: SimulationScene,
+        profile: MachineProfile,
+        geometries: Mapping[str, CollisionGeometry],
+        source: SimulationSource,
+        segments: tuple[SimulationSegment, ...],
+        *,
+        deposit_steps: tuple[DepositStep | None, ...] = (),
+        input_issues: tuple[str, ...] = (),
+        clearance_mm: float = 0.0,
+        cancel: Callable[[], bool] | None = None,
+    ) -> SimulationResult:
+        if scene.machine_profile_id != profile.profile_id or not segments:
+            raise ValueError("machine profile and nonempty segments are required")
+        if deposit_steps and len(deposit_steps) != len(segments):
+            raise ValueError("deposit step count differs from path")
+        if not math.isfinite(clearance_mm) or clearance_mm < 0:
+            raise ValueError("invalid clearance")
+        state = self._prepare(scene, profile, geometries, source, input_issues)
+        for index, segment in enumerate(segments):
+            if cancel is not None and cancel():
+                state.cancelled = True
+                break
+            self._check_segment(state, scene, profile, geometries, segment, index,
+                                deposit_steps, clearance_mm, cancel)
+            if state.cancelled:
+                break
+        report = self._report(state, scene, source, segments, clearance_mm)
+        return SimulationResult(report, len(state.material.beads), source, scene, segments,
+                                deposit_steps)
+
+    def _prepare(self, scene: SimulationScene, profile: MachineProfile,
+                 geometries: Mapping[str, CollisionGeometry], source: SimulationSource,
+                 input_issues: tuple[str, ...]) -> _RunState:
+        validator = MotionValidator(scene, profile, geometries,
+                                    minimum_u_span=self.minimum_u_span,
+                                    max_queries=self.max_queries_per_pair)
+        candidates, pairs, ignored = self._scene_pairs(scene, geometries)
+        unknown = self._initial_unknown(scene, source, geometries, input_issues)
+        return _RunState(validator, candidates, pairs, ignored, unknown, [],
+                         MaterialLedger(), [0, 0, 0])
+
+    @staticmethod
+    def _scene_pairs(scene: SimulationScene,
+                     geometries: Mapping[str, CollisionGeometry]
+                     ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...],
+                                tuple[str, ...]]:
+        instances = scene.instances
+        candidates = tuple((a.instance_id, b.instance_id)
+                           for i, a in enumerate(instances)
+                           for b in instances[i + 1:] if a.link_id != b.link_id)
+        pairs = tuple((a.instance_id, b.instance_id) for i, a in enumerate(instances)
+                      for b in instances[i + 1:] if a.link_id != b.link_id
+                      if a.placement_status not in {"unassigned", "baked_source"}
+                      and b.placement_status not in {"unassigned", "baked_source"}
+                      and a.instance_id in geometries and b.instance_id in geometries)
+        ignored = SimulationService._ignored_pairs(scene)
+        return candidates, pairs, ignored
+
+    @staticmethod
+    def _ignored_pairs(scene: SimulationScene) -> tuple[str, ...]:
+        return tuple(f"same_link:{a.instance_id}:{b.instance_id}"
+                     for i, a in enumerate(scene.instances)
+                     for b in scene.instances[i + 1:]
+                     if a.link_id == b.link_id
+                     and a.placement_status not in {"unassigned", "baked_source"}
+                     and b.placement_status not in {"unassigned", "baked_source"})
+
+    @staticmethod
+    def _initial_unknown(scene: SimulationScene, source: SimulationSource,
+                         geometries: Mapping[str, CollisionGeometry],
+                         input_issues: tuple[str, ...]) -> list[str]:
+        instances = scene.instances
+        unknown = list(input_issues)
+        unknown.extend(f"geometry_missing:{item.instance_id}" for item in instances
+                       if item.instance_id not in geometries)
+        unknown.extend(f"placement_unassigned:{item.instance_id}" for item in instances
+                       if item.placement_status in {"unassigned", "baked_source"})
+        if scene.setup_basis == "nominal_unverified":
+            unknown.append("machine_registration_nominal_unverified")
+        if scene.setup_basis == "visually_set":
+            unknown.append("machine_registration_visually_set")
+        if scene.tcp_basis == "default_unmeasured":
+            unknown.append("tcp_default_unmeasured")
+        if scene.tcp_basis == "visually_set":
+            unknown.append("tcp_visually_set")
+        if source.kind == "imported_nc" and source.unresolved:
+            unknown.extend(f"nc:{item}" for item in source.unresolved)
+        return unknown
+
+    def _check_segment(
+        self, state: _RunState, scene: SimulationScene, profile: MachineProfile,
+        geometries: Mapping[str, CollisionGeometry], segment: SimulationSegment,
+        index: int, deposit_steps: tuple[DepositStep | None, ...], clearance_mm: float,
+        cancel: Callable[[], bool] | None,
+    ) -> None:
+        for first, second in state.pairs:
+            motion = state.validator.check_pair(first, second, segment.start_positions,
+                                                segment.end_positions,
+                                                clearance_mm=clearance_mm, cancel=cancel)
+            state.checked += 1
+            state.cancelled |= motion.cancelled
+            for cell in motion.cells:
+                if cell.classification == "indeterminate":
+                    state.unresolved += 1
+                elif cell.classification in {"collision", "clearance"}:
+                    if _allowed_pair(scene, first, second, segment.event_type):
+                        continue
+                    state.raw.append(SimulationEvent(
+                        f"raw:{index}:{first}:{second}:{len(state.raw)}", cell.classification,
+                        first, second, index, cell.u_start, cell.u_end,
+                        cell.distance_mm, segment.nc_line,
+                        cell.contact_point_machine_mm,
+                    ))
+        if state.cancelled:
+            return
+        step = deposit_steps[index] if deposit_steps else None
+        if step is None and segment.event_type == "extrude":
+            state.unknown.append(f"deposition_missing:{index}")
+        if step is None and state.material.beads:
+            step = _nondeposit_step(scene, profile, segment, index,
+                                    state.material.beads[0].link_id)
+        if step is not None:
+            self._apply_deposition(state, scene, profile, geometries, segment, step,
+                                   index, cancel)
+
+    def _apply_deposition(
+        self, state: _RunState, scene: SimulationScene, profile: MachineProfile,
+        geometries: Mapping[str, CollisionGeometry], segment: SimulationSegment,
+        step: DepositStep, index: int, cancel: Callable[[], bool] | None,
+    ) -> None:
+        if step.segment_index != index or step.event_type != segment.event_type:
+            raise ValueError("deposit step and motion segment disagree")
+        if step.link_id != profile.workpiece_link_id:
+            state.unknown.append(f"deposition_link_unqualified:{index}")
+        material_unresolved: list[str] = []
+        # The callback sees only material already committed at this subinterval.
+        try:
+            state.material.apply(step, lambda existing, lo, hi: self._check_material(
+                scene, profile, geometries, state.validator, segment, step, index,
+                self._material_candidates(state.material, scene, profile, geometries,
+                                          segment, step.link_id, lo, hi, existing,
+                                          state.material_stats),
+                lo, hi, state.raw, material_unresolved, state.material_stats, cancel,
+            ))
+        except _Cancelled:
+            state.cancelled = True
+        state.unknown.extend(material_unresolved)
+
+    def _report(self, state: _RunState, scene: SimulationScene, source: SimulationSource,
+                segments: tuple[SimulationSegment, ...], clearance_mm: float
+                ) -> SimulationReport:
+        merged = merge_events(state.raw, gap_u=self.minimum_u_span + 1e-9)
+        events = tuple(SimulationEvent(
+            f"event:{number}", item.kind, item.first_instance_id,
+            item.second_instance_id, item.start_segment, item.start_u, item.end_u,
+            item.minimum_clearance_mm, segments[item.start_segment].nc_line,
+            item.contact_point_machine_mm,
+            end_segment_index=item.end_segment,
+        ) for number, item in enumerate(merged))
+        if state.cancelled:
+            outcome, status = "incomplete", "cancelled"
+        elif any(item.kind == "collision" for item in state.raw):
+            outcome, status = "collision", "warning"
+        elif any(item.kind == "clearance" for item in state.raw):
+            outcome, status = "clearance_violation", "warning"
+        elif (state.unknown or state.unresolved
+              or state.checked != len(segments) * len(state.candidates) or not state.pairs):
+            outcome, status = "indeterminate", "warning"
+        else:
+            outcome, status = "passed", "ready"
+        return SimulationReport(
+            status, outcome, scene.fingerprint, source.source_sha256,
+            state.checked, state.unresolved, sum(item.kind == "collision" for item in events),
+            state.ignored, tuple(dict.fromkeys(state.unknown)), state.pairs, events,
+            state.validator.backend.backend_id, clearance_mm,
+            state.checked / (len(segments) * len(state.candidates)) if state.candidates else 0.0,
+            sum(item.kind == "clearance" for item in events),
+            *state.material_stats,
+        )
+
+    def _material_candidates(
+        self, material: MaterialLedger, scene: SimulationScene,
+        profile: MachineProfile, geometries: Mapping[str, CollisionGeometry],
+        segment: SimulationSegment, link_id: str, lo: float, hi: float,
+        existing: Sequence[DepositedBead],
+        stats: list[int],
+    ) -> Sequence[DepositedBead]:
+        if any(joint.joint_type == "rotary" and
+               segment.start_positions.get(joint.joint_id, 0.0)
+               != segment.end_positions.get(joint.joint_id, 0.0)
+               for joint in profile.joints):
+            return existing
+        tool_items = [item for item in scene.instances if item.role == "tool"
+                      and item.instance_id in geometries]
+        if not tool_items:
+            return existing
+        positions = (_mix(segment.start_positions, segment.end_positions, lo),
+                     _mix(segment.start_positions, segment.end_positions, hi))
+        endpoints = []
+        radius = 0.0
+        for q in positions:
+            pose = evaluate_scene_pose(scene, profile, q)
+            if pose.tcp_transform is None:
+                return existing
+            link_from_world = profile.forward_kinematics(q)[link_id].inverse()
+            endpoints.append(link_from_world.transform_point(pose.tcp_transform.translation))
+            for tool in tool_items:
+                center = pose.instance_transforms[tool.instance_id].translation
+                radius = max(radius, geometries[tool.instance_id].radius_bound_mm
+                             + math.dist(center, pose.tcp_transform.translation))
+        minimum = tuple(min(a, b) - radius for a, b in zip(*endpoints, strict=True))
+        maximum = tuple(max(a, b) + radius for a, b in zip(*endpoints, strict=True))
+        candidates = material.query_aabb(link_id, minimum, maximum)
+        stats[1] += len(existing) - len(candidates)
+        return candidates
+
+    def _check_material(
+        self, scene: SimulationScene, profile: MachineProfile,
+        geometries: Mapping[str, CollisionGeometry], validator: MotionValidator,
+        segment: SimulationSegment, step: DepositStep, index: int,
+        existing: Sequence[DepositedBead],
+        lo: float, hi: float, raw: list[SimulationEvent],
+        unresolved: list[str],
+        stats: list[int],
+        cancel: Callable[[], bool] | None,
+    ) -> None:
+        # The public full-motion validator only accepts saved scene instances.
+        # A bead is a temporary workpiece-linked instance in the same FK chain.
+        from .contracts import SceneInstance
+        count = max(1, math.ceil(math.dist(step.start_link_mm, step.end_link_mm)))
+        current_substep = round(lo * count)
+        for bead in existing:
+            if cancel is not None and cancel():
+                raise _Cancelled()
+            instance = SceneInstance(
+                bead.bead_id, bead.bead_id, "workpiece", bead.link_id,
+                scene.instances[0].visual_asset_id, scene.instances[0].visual_asset_id,
+                bead.bead_id, bead.T_link_from_bead(), "calibrated",
+            )
+            temporary = replace(scene, instances=scene.instances + (instance,))
+            bead_geometry = bead.collision_geometry()
+            child = MotionValidator(temporary, profile,
+                                    {**geometries, bead.bead_id: bead_geometry},
+                                    backend=validator.backend,
+                                    minimum_u_span=max(self.minimum_u_span, 1 / 64),
+                                    max_queries=self.max_queries_per_pair)
+            for tool in scene.instances:
+                if tool.role != "tool" or tool.link_id == bead.link_id:
+                    continue
+                q0 = _mix(segment.start_positions, segment.end_positions, lo)
+                q1 = _mix(segment.start_positions, segment.end_positions, hi)
+                motion = child.check_pair(tool.instance_id, bead.bead_id, q0, q1,
+                                          cancel=cancel)
+                stats[0] += 1
+                for cell in motion.cells:
+                    if cell.classification == "indeterminate":
+                        stats[2] += 1
+                        unresolved.append(f"material:{index}:{tool.instance_id}:{bead.bead_id}")
+                        continue
+                    if cell.classification != "collision":
+                        continue
+                    if (segment.event_type == "extrude" and bead.born_segment_index == index
+                            and bead.substep_index == current_substep - 1
+                            and _allowed_material_tip(scene, tool.instance_id)):
+                        continue
+                    raw.append(SimulationEvent(
+                        f"raw:{index}:{tool.instance_id}:{bead.bead_id}:{len(raw)}",
+                        "collision", tool.instance_id, bead.bead_id, index,
+                        lo + (hi - lo) * cell.u_start,
+                        lo + (hi - lo) * cell.u_end,
+                        contact_point_machine_mm=cell.contact_point_machine_mm,
+                    ))
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _nondeposit_step(scene: SimulationScene, profile: MachineProfile,
+                     segment: SimulationSegment, index: int, link_id: str) -> DepositStep:
+    def tcp_in_link(positions: Mapping[str, float]) -> tuple[float, float, float]:
+        pose = evaluate_scene_pose(scene, profile, positions)
+        if pose.tcp_transform is None:
+            raise ValueError("tool TCP is required for historical material check")
+        world_from_link = profile.forward_kinematics(positions)[link_id]
+        return world_from_link.inverse().transform_point(pose.tcp_transform.translation)
+
+    return DepositStep(
+        index, tcp_in_link(segment.start_positions), tcp_in_link(segment.end_positions),
+        link_id, "no_deposit", segment.event_type, 0, 1, 0.4,
+    )
+
+
+def _mix(a: Mapping[str, float], b: Mapping[str, float], u: float) -> dict[str, float]:
+    return {name: float(a.get(name, 0)) + u * (float(b.get(name, 0)) - float(a.get(name, 0)))
+            for name in a.keys() | b.keys()}
+
+
+def _allowed_pair(scene: SimulationScene, first: str, second: str, event_type: str) -> bool:
+    return any(rule.allowed and {rule.first_instance_id, rule.second_instance_id}
+               == {first, second} and rule.event_type == event_type
+               and rule.local_region_id in {first, second}
+               for rule in scene.contact_rules)
+
+
+def _allowed_material_tip(scene: SimulationScene, tip_id: str) -> bool:
+    return any(rule.allowed and tip_id in {rule.first_instance_id, rule.second_instance_id}
+               and "deposited_material" in {rule.first_instance_id, rule.second_instance_id}
+               and rule.event_type == "extrude" and rule.local_region_id == tip_id
+               for rule in scene.contact_rules)
+
+
+class ReplayCursor:
+    def __init__(self, result: SimulationResult, profile: MachineProfile) -> None:
+        self.result = result
+        self.profile = profile
+        self.position = 0.0
+        self.playing = False
+
+    def seek(self, position: float) -> ScenePose:
+        if not math.isfinite(position) or not 0 <= position <= len(self.result.segments):
+            raise ValueError("replay position out of range")
+        self.position = position
+        index = min(int(position), len(self.result.segments) - 1)
+        u = position - index if position < len(self.result.segments) else 1.0
+        segment = self.result.segments[index]
+        return evaluate_scene_pose(self.result.scene, self.profile,
+                                   _mix(segment.start_positions, segment.end_positions, u))
+
+    def step(self, delta: int = 1) -> ScenePose:
+        return self.seek(min(max(self.position + delta, 0), len(self.result.segments)))
+
+    def pause(self) -> None:
+        self.playing = False
+
+    def play(self) -> None:
+        self.playing = True
+
+    def focused_events(self) -> tuple[SimulationEvent, ...]:
+        return tuple(event for event in self.result.report.events
+                     if event.segment_index + event.u_start <= self.position
+                     <= (event.end_segment_index or event.segment_index) + event.u_end)
+
+    def material_at_position(self) -> tuple:
+        ledger = MaterialLedger()
+        if not self.result.deposit_steps:
+            return ()
+        index = min(int(self.position), len(self.result.segments) - 1)
+        for number, step in enumerate(self.result.deposit_steps):
+            if step is None or number > index:
+                continue
+            if number == index:
+                u = self.position - index if self.position < len(self.result.segments) else 1
+                if u <= 0:
+                    continue
+                partial = replace(
+                    step,
+                    end_link_mm=(
+                        step.start_link_mm[0] + u * (step.end_link_mm[0] - step.start_link_mm[0]),
+                        step.start_link_mm[1] + u * (step.end_link_mm[1] - step.start_link_mm[1]),
+                        step.start_link_mm[2] + u * (step.end_link_mm[2] - step.start_link_mm[2]),
+                    ),
+                    material_mm3=step.material_mm3 * u,
+                )
+                ledger.apply(partial)
+            else:
+                ledger.apply(step)
+        return ledger.beads
+
+
+class SimulationJobOwner:
+    """Atomic publication, cancellation and stale detection for background callers."""
+
+    def __init__(self, service: SimulationService | None = None) -> None:
+        self.service = service or SimulationService()
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self.current: SimulationResult | None = None
+        self.current_input_key: str | None = None
+        self._current_geometries: Mapping[str, CollisionGeometry] = {}
+        self._current_deposits: tuple[DepositStep | None, ...] = ()
+        self._current_clearance = 0.0
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self, scene: SimulationScene, profile: MachineProfile,
+            geometries: Mapping[str, CollisionGeometry], source: SimulationSource,
+            segments: tuple[SimulationSegment, ...], *,
+            deposit_steps: tuple[DepositStep | None, ...] = (),
+            input_issues: tuple[str, ...] = (),
+            clearance_mm: float = 0.0) -> SimulationResult:
+        self._cancel = threading.Event()
+        key = input_key(scene, profile, source, segments,
+                        geometries=geometries, deposit_steps=deposit_steps,
+                        clearance_mm=clearance_mm)
+        result = self.service.run(scene, profile, geometries, source, segments,
+                                  cancel=self._cancel.is_set,
+                                  deposit_steps=deposit_steps,
+                                  input_issues=input_issues,
+                                  clearance_mm=clearance_mm)
+        with self._lock:
+            if result.report.job_status != "cancelled":
+                self.current = result
+                self.current_input_key = key
+                self._current_geometries = geometries
+                self._current_deposits = deposit_steps
+                self._current_clearance = clearance_mm
+        return result
+
+    def state(self, scene: SimulationScene, profile: MachineProfile,
+              source: SimulationSource, segments: tuple[SimulationSegment, ...], *,
+              geometries: Mapping[str, CollisionGeometry] | None = None,
+              deposit_steps: tuple[DepositStep | None, ...] | None = None,
+              clearance_mm: float | None = None) -> str:
+        with self._lock:
+            if self.current is None:
+                return "empty"
+            return (self.current.report.job_status if self.current_input_key
+                    == input_key(
+                        scene, profile, source, segments,
+                        geometries=self._current_geometries if geometries is None else geometries,
+                        deposit_steps=self._current_deposits if deposit_steps is None else deposit_steps,
+                        clearance_mm=self._current_clearance if clearance_mm is None else clearance_mm,
+                    ) else "stale")
+
+
+def input_key(scene: SimulationScene, profile: MachineProfile, source: SimulationSource,
+              segments: tuple[SimulationSegment, ...], *,
+              geometries: Mapping[str, CollisionGeometry] | None = None,
+              deposit_steps: tuple[DepositStep | None, ...] = (),
+              clearance_mm: float = 0.0) -> str:
+    shape_fingerprints = {}
+    if geometries is not None:
+        for name, geometry in sorted(geometries.items()):
+            shape = {
+                "kind": geometry.kind, "dimensions": geometry.dimensions_mm,
+                "vertices": geometry.vertices_mm, "triangles": geometry.triangles,
+                "approximation": geometry.approximation_mm,
+                "watertight": geometry.watertight,
+            }
+            shape_fingerprints[name] = hashlib.sha256(
+                json.dumps(shape, separators=(",", ":")).encode()
+            ).hexdigest()
+    payload = {
+        "scene": scene.fingerprint,
+        "profile": profile.to_json(),
+        "source": source.to_json(),
+        "segments": [{"start": dict(item.start_positions), "end": dict(item.end_positions),
+                      "event": item.event_type, "nc_line": item.nc_line,
+                      "time_start_s": item.time_start_s, "time_end_s": item.time_end_s}
+                     for item in segments],
+        "geometries": shape_fingerprints,
+        "deposit_steps": [
+            None if item is None else {name: getattr(item, name)
+                                       for name in item.__dataclass_fields__}
+            for item in deposit_steps
+        ],
+        "clearance_mm": clearance_mm,
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()

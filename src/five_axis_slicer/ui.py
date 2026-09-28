@@ -68,12 +68,18 @@ from .result_preview import ResultCommitError, ResultPreviewPage
 from .result_state import LoadRequest, LoadResult
 from .script_console import install_script_console
 from .selection_list import SelectionList, SelectionRow
+from .simulation.shell import (
+    install_simulation_action,
+    open_simulation_page,
+    simulation_shutdown,
+)
 from .step_loader import StepLoadCancelled, StepLoadError
 from .styles import APP_STYLE
 from .tube_controller import PendingDraftError, TubeSetupController
 from .tube_script_service import ProjectOpenCancelled, TubeScriptService
 from .tube_ui import TubeSetupPage
 from .ui_controls import action_button
+from .ui_menu_titles import set_menu_titles
 from .viewer import ModelViewer
 from .workbench_issue_ui import command_error_text
 from .workbench_setup_panel import WorkbenchSetupPanel, confirm_setup_change, draft_setup_prompt
@@ -92,6 +98,8 @@ DEMO_GCODE = ROOT / "example" / "叶轮" / "叶轮完整.gcode"
 
 
 class MainWindow(QMainWindow):
+    open_simulation_page = open_simulation_page
+
     def __init__(
         self,
         http_host: str = "127.0.0.1",
@@ -174,7 +182,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         load_stopped = self.load_coordinator.shutdown(timeout_ms=100)
-        if not load_stopped:
+        simulation_stopped = simulation_shutdown(self, 100)
+        if not load_stopped or not simulation_stopped:
             self._close_pending = True
             event.ignore()
             self.statusBar().showMessage(tr(self.language, "status_waiting_for_loader_shutdown"))
@@ -189,7 +198,7 @@ class MainWindow(QMainWindow):
     def _retry_close_after_result_loader(self) -> None:
         if not self._close_pending:
             return
-        if self.load_coordinator.wait_for_shutdown(timeout_ms=0):
+        if self.load_coordinator.wait_for_shutdown(timeout_ms=0) and simulation_shutdown(self, 0):
             self._close_pending = False
             self.close()
             return
@@ -1777,23 +1786,16 @@ class MainWindow(QMainWindow):
         self._sync_result_actions()
 
     def _retranslate_menus(self) -> None:
-        self.file_menu.setTitle(tr(self.language, "menu_file"))
-        self.model_menu.setTitle(tr(self.language, "menu_model"))
-        self.slice_menu.setTitle(tr(self.language, "menu_slice"))
-        self.preview_menu.setTitle(tr(self.language, "menu_preview"))
-        self.gcode_menu.setTitle(tr(self.language, "menu_gcode"))
-        self.tools_menu.setTitle(tr(self.language, "menu_tools"))
-        self.help_menu.setTitle(tr(self.language, "menu_help"))
-        self.standard_view_menu.setTitle(tr(self.language, "view_tools"))
-        self.visibility_menu.setTitle(tr(self.language, "visibility_title"))
-        self.quality_menu.setTitle(tr(self.language, "quality_mode"))
-        self.language_menu.setTitle(tr(self.language, "language"))
+        set_menu_titles(self)
+        if self.simulation_page is not None:
+            self.simulation_page.set_language(self.language)
 
         action_keys = {
             self.open_action: "action_open_step",
             self.open_gcode_action: "action_open_gcode",
             self.save_action: "action_save_project",
             self.open_results_action: "action_open_result_preview",
+            self.open_simulation_action: "action_open_simulation",
             self.load_results_demo_action: "action_load_impeller_demo",
             self.slice_results_action: "action_slice_and_preview",
             self.cancel_results_action: "action_cancel_loading",
@@ -1854,7 +1856,7 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, tr(self.language, "app_title"), message)
 
     def _build_ui(self) -> None:
-        self._build_actions()
+        self._install_actions()
 
         self.stack = QStackedWidget()
         self.home_page = self._build_home_page()
@@ -1904,6 +1906,10 @@ class MainWindow(QMainWindow):
         self.setStatusBar(QStatusBar(self))
         self.setMinimumSize(1280, 720)
         self.resize(1600, 900)
+
+    def _install_actions(self) -> None:
+        self._build_actions()
+        install_simulation_action(self)
 
     def _build_actions(self) -> None:
         self.home_action = QAction(self)
