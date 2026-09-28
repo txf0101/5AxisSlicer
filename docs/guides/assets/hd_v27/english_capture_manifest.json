@@ -1,0 +1,65 @@
+[
+  {
+    "file": "freeform_existing_surface_solid_en.png",
+    "size": [
+      1920,
+      1080
+    ],
+    "method": "Live QWidget.grab, native pixels, no OS cursor or computer-use overlay",
+    "sha256": "9a32d058214e2cac0f75f3e22a5c6d9c39a4df032e1b856ce3d4fd32736bc3ea"
+  },
+  {
+    "file": "freeform_three_leaf_roles_en.png",
+    "size": [
+      1920,
+      1080
+    ],
+    "method": "Live QWidget.grab, native pixels, no OS cursor or computer-use overlay",
+    "sha256": "f87d4945a6708dbe489bc8d030d59291b4723c695fc68ff53aa5616393036d90"
+  },
+  {
+    "file": "tube_roles_en.png",
+    "size": [
+      1920,
+      1080
+    ],
+    "method": "Live QWidget.grab, native pixels, no OS cursor or computer-use overlay",
+    "sha256": "7d8eedc514c6d133ff3a7634ea4437e70b4cb16d8b1c977855ae83814fbd0ca2"
+  },
+  {
+    "file": "curve_edges_normal_face_en.png",
+    "size": [
+      1920,
+      1080
+    ],
+    "method": "Live QWidget.grab, native pixels, no OS cursor or computer-use overlay",
+    "sha256": "76e1fb768ecc881361ed8c06b67184bc9c6b1f6495dd41a0b25900b9b7ac3baf"
+  },
+  {
+    "file": "planar_zigzag_path_detail_en.png",
+    "size": [
+      1920,
+      1080
+    ],
+    "method": "Live QWidget.grab, native pixels, no OS cursor or computer-use overlay",
+    "sha256": "02f53659869d0ab663bc1ce76c24b2cff8ab6eb899a1bdbc4417e3c8e4cb3e1e"
+  },
+  {
+    "file": "gcode_logo_file_preview_en.png",
+    "size": [
+      1920,
+      1080
+    ],
+    "method": "Live QWidget.grab, native pixels, no OS cursor or computer-use overlay",
+    "sha256": "01101edd764e0fdd5de59e894b7f18370a76d1d1009ad673e7fbc7af89acdadb"
+  },
+  {
+    "file": "tube_indexed_export_en.png",
+    "size": [
+      1920,
+      1080
+    ],
+    "method": "Live QWidget.grab, native pixels, no OS cursor or computer-use overlay",
+    "sha256": "75d69b49fa20bef2b32b9e7a9b73d546bb2e59e69e5f1e6d5b3ffe234b399598"
+  }
+]

@@ -110,6 +110,18 @@ def build_contract(model) -> FanManufacturingContract:
             None, ParameterSource.PENDING_MEASUREMENT, "实机资格门"
         ),
     }
+    parameters = FanProcessParameters()
+    plan = "docs/planning/fan_complete_program_plan.md"
+    for name, value in parameters.to_json().items():
+        if name not in sources:
+            section = "7" if "tolerance" in name or "error" in name else "4"
+            sources[name] = SourcedValue(
+                value,
+                ParameterSource.ENGINEERING_DEFAULT,
+                f"{plan} section {section}; planned value, not measured qualification",
+            )
+        elif not sources[name].note:
+            sources[name] = SourcedValue(value, sources[name].source, f"{plan} section 4")
     source_to_build = RigidTransform.from_rotation_translation(
         ((-1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
         source_frame="source",
@@ -120,7 +132,7 @@ def build_contract(model) -> FanManufacturingContract:
         model.source_hash,
         FanGeometrySelection(body_reference(hub), tuple(body_reference(item) for item in blades)),
         source_to_build,
-        FanProcessParameters(),
+        parameters,
         parameter_sources=sources,
     )
 
