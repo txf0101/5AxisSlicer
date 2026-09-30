@@ -149,6 +149,9 @@ class DepositionCurveSampler:
 
     def _second_bound(self, start: Mapping[str, float], delta: Mapping[str, float],
                       heights: tuple[float, float], lo: float, hi: float) -> float:
+        if all(j.joint_type != "rotary" or delta[j.joint_id] == 0
+               for j in (*self.tool, *self.workpiece)):
+            return 0.0
         mid, width = (lo+hi)/2, hi-lo
         h = (1-mid)*heights[0] + mid*heights[1]
         point = np.array((0.0, 0.0, -self.length-h/2))

@@ -9,6 +9,29 @@ from five_axis_slicer.simulation.deposition_curve import DepositionCurveSampler
 from test_simulation_deposition_curve import _zero_centers
 
 
+def test_fixed_nonzero_rotary_pose_has_constant_projection_with_changing_height():
+    sampler = DepositionCurveSampler(_zero_centers(), 3)
+    start = dict(X=1, Y=2, Z=7, A=0.6, C=-0.7)
+    end = dict(X=11, Y=-4, Z=10, A=0.6, C=-0.7)
+    curve = sampler.certify_interval(start, end, (0.2, 0.6), 0.17, 0.83)
+    cell = curve.intervals[0]
+    # A rigid workpiece rotation preserves the projected length of (10,-6,3).
+    # The height change is normal to the section and contributes no projection.
+    expected = math.hypot(10, 6)
+    assert cell.projection_speed_bounds_mm[0] <= expected <= cell.projection_speed_bounds_mm[1]
+    assert cell.projection_speed_bounds_mm[1]-cell.projection_speed_bounds_mm[0] < 1e-8
+    assert cell.center_error_mm == cell.normal_error == 0
+    assert cell.lateral_error_bound == 1e-10
+
+
+def test_small_nonzero_rotation_retains_curvature_bound():
+    sampler = DepositionCurveSampler(_zero_centers(), 3)
+    start = dict(X=20, Y=0, Z=3.1, A=0, C=0)
+    end = {**start, 'C': 1e-8}
+    cell = sampler.certify_interval(start, end, (0.2, 0.2), 0, 1).intervals[0]
+    assert cell.center_error_mm > 0
+
+
 def test_circle_projection_speed_enclosure_converges_quadratically():
     sampler = DepositionCurveSampler(_zero_centers(), 3)
     start = dict(X=20, Y=0, Z=3.1, A=0, C=0)

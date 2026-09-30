@@ -21,6 +21,15 @@ def projection_speed_bounds(tool: tuple[JointSpec, ...], workpiece: tuple[JointS
                             heights: tuple[float, float], length: float,
                             lo: float, hi: float) -> DifferentialEnvelope | None:
     mid, d = (lo+hi)/2, hi-lo
+    if all(j.joint_type != "rotary" or delta[j.joint_id] == 0 for j in (*tool, *workpiece)):
+        # Fixed rotations and commanded translations form an affine curve,
+        # including the linear layer-height offset along its constant normal.
+        point, normal = _evaluate(tool, workpiece, start, delta, heights, length, mid)
+        speed = float(np.linalg.norm(np.cross(normal[0], point[1])))
+        padding = 1e-10+1e-12*speed
+        if not math.isfinite(speed) or speed <= padding:
+            return None
+        return DifferentialEnvelope((speed-padding, speed+padding), 1e-10)
     h = (1-mid)*heights[0]+mid*heights[1]
     point = np.array(((0, 0, -length-h/2), (0, 0, -(heights[1]-heights[0])/2), (0, 0, 0)), dtype=float)
     normal = np.array(((0, 0, 1), (0, 0, 0), (0, 0, 0)), dtype=float)
@@ -114,6 +123,10 @@ def _motion(jet: np.ndarray, joint: JointSpec, q: float, dq: float,
         return result
     rotation = np.asarray(transform.rotation)
     center = np.asarray(joint.rotation_center_mm) if point else np.zeros(3)
+    if dq == 0:
+        result = jet@rotation.T
+        result[0] += center-rotation@center
+        return result
     w = np.asarray(joint.axis_direction)*dq
     relative = jet[0]-center
     return np.array((rotation@relative+center,
