@@ -188,16 +188,22 @@ def _deposit_from_json(item: Mapping[str, Any] | None) -> DepositStep | None:
 
 
 def _geometry_json(item: CollisionGeometry) -> dict[str, Any]:
-    return {"kind": item.kind, "dimensions_mm": item.dimensions_mm,
+    result = {"kind": item.kind, "dimensions_mm": item.dimensions_mm,
             "vertices_mm": item.vertices_mm, "triangles": item.triangles,
             "approximation_mm": item.approximation_mm, "watertight": item.watertight}
+    if item.nozzle_profile is not None:
+        result["nozzle_profile"] = item.nozzle_profile.to_json()
+    return result
 
 
 def _geometry_from_json(item: Mapping[str, Any]) -> CollisionGeometry:
+    from ..manufacturing.resources import NozzleProfile
     return CollisionGeometry(
         kind=str(item["kind"]), dimensions_mm=tuple(item["dimensions_mm"]),
         vertices_mm=tuple(tuple(v) for v in item["vertices_mm"]),
         triangles=tuple(tuple(v) for v in item["triangles"]),
         approximation_mm=float(item["approximation_mm"]),
         watertight=bool(item["watertight"]),
+        nozzle_profile=(None if item.get("nozzle_profile") is None else
+                        NozzleProfile.from_json(item["nozzle_profile"])),
     )

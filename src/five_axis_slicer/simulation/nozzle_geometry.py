@@ -45,7 +45,8 @@ def nozzle_collision_geometry(profile: NozzleProfile, *, sides: int = 96) -> Col
         raise ValueError("selected nozzle envelope does not form a closed mesh")
     error = max(radius for radius, _ in points) * (1 - math.cos(math.pi / sides))
     return CollisionGeometry("mesh", vertices_mm=mesh_vertices,
-                             triangles=mesh_faces, approximation_mm=error)
+                             triangles=mesh_faces, approximation_mm=error,
+                             nozzle_profile=profile)
 
 
 def _wall_faces(rings: list[tuple[int, ...]], sides: int) -> list[Triangle]:

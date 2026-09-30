@@ -13,6 +13,8 @@ from five_axis_slicer.simulation.motion import MotionValidator
 from five_axis_slicer.simulation.motion_pose import MotionPoseCache
 from test_simulation_motion import _scene
 from five_axis_slicer.simulation.geometry import CollisionGeometry
+from five_axis_slicer.simulation.geometry import CollisionBody
+from five_axis_slicer.simulation.static_collision import FCLStaticBackend
 
 
 def test_exact_fk_reuse_eviction_and_invalid_inputs(monkeypatch) -> None:
@@ -79,3 +81,26 @@ def test_unknown_unrelated_scene_link_remains_indeterminate() -> None:
     validator = MotionValidator(scene, GENERIC_XYZAC_REFERENCE, {
         key: CollisionGeometry("sphere", (0.4,)) for key in ("moving", "obstacle")})
     assert validator.check_pair("moving", "obstacle", {"X": 0}, {"X": 1}).outcome == "indeterminate"
+
+
+def test_geometry_cache_eviction_keeps_pair_outcomes_and_owners_bounded():
+    transform = RigidTransform.from_translation((0, 0, 0), source_frame="body", target_frame="machine")
+    backend = FCLStaticBackend(geometry_cache_limit=2)
+    fixed = CollisionBody("fixed", "w", "workpiece", CollisionGeometry("sphere", (1,)),
+                          replace(transform, source_frame="fixed"))
+    for radius in (0.5, 0.6, 0.7, 0.8, 0.5):
+        moving = CollisionBody("moving", "tool", "tool", CollisionGeometry("sphere", (radius,)),
+                               replace(transform, source_frame="moving"))
+        assert backend.query(moving, fixed).classification == "collision"
+        separated = replace(moving, T_machine_from_body=RigidTransform.from_translation(
+            (4, 0, 0), source_frame="moving", target_frame="machine"))
+        assert backend.query(separated, fixed).classification == "separated"
+        assert len(backend._geometry_cache) <= 2
+    # Distinct immutable mesh objects must release their identity owners too.
+    vertices = ((0,0,0), (1,0,0), (0,1,0), (0,0,1))
+    faces = ((0,2,1), (0,1,3), (0,3,2), (1,2,3))
+    for i in range(10):
+        mesh = CollisionGeometry("mesh", vertices_mm=tuple((x+i,y,z) for x,y,z in vertices),
+                                 triangles=faces)
+        backend._shape(mesh)
+        assert len(backend._mesh_owners) <= 2

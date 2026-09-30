@@ -66,6 +66,20 @@ def test_b04_pure_rotary_crosses_offset_obstacle() -> None:
                for cell in result.cells if cell.classification == "collision")
 
 
+def test_early_positive_witness_never_claims_full_interval_coverage() -> None:
+    scene = _scene("tool", (0, 0, 0), "machine", (5, 0, 0))
+    result = _check(scene, {"X": 0}, {"X": 10}, stop_at_first_collision=True)
+    assert result.outcome == "collision"
+    assert result.witness_only
+    witness = next(c for c in result.cells if c.classification == "collision")
+    assert witness.u_start == witness.u_end == 0.5
+    assert witness.reason == "positive_collision_witness"
+    clear = _check(scene, {"X": 0}, {"X": 1}, stop_at_first_collision=True)
+    assert clear.outcome == "passed"
+    assert not clear.witness_only
+    assert clear.cells[0].u_start == 0 and clear.cells[-1].u_end == 1
+
+
 def test_applicable_primitive_ccd_adds_positive_witness() -> None:
     scene = _scene("tool", (0, 0, 0), "machine", (2, 0, 0))
     validator = MotionValidator(scene, GENERIC_XYZAC_REFERENCE, {

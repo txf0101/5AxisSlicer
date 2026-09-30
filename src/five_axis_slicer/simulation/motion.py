@@ -16,7 +16,7 @@ from .contracts import SimulationScene
 from .geometry import CollisionBody, CollisionGeometry
 from .motion_pose import MotionPoseCache
 from .motion_bounds import displacement_bound
-from .static_collision import FCLStaticBackend, StaticQuery
+from .static_collision import CollisionBackend, FCLStaticBackend, StaticQuery
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +36,7 @@ class MotionCheck:
     cells: tuple[MotionCell, ...]
     queries: int
     cancelled: bool = False
+    witness_only: bool = False
 
     @property
     def outcome(self) -> str:
@@ -57,10 +58,11 @@ class MotionValidator:
         profile: MachineProfile,
         geometries: Mapping[str, CollisionGeometry],
         *,
-        backend: FCLStaticBackend | None = None,
+        backend: CollisionBackend | None = None,
         minimum_u_span: float = 1 / 4096,
         max_queries: int = 20000,
         pose_cache: MotionPoseCache | None = None,
+        stop_at_first_collision: bool = False,
     ) -> None:
         if scene.machine_profile_id != profile.profile_id:
             raise ValueError("scene and machine profile differ")
@@ -70,6 +72,7 @@ class MotionValidator:
         self.profile = profile
         self.geometries = geometries
         self.backend = backend or FCLStaticBackend()
+        self.stop_at_first_collision = stop_at_first_collision
         self.minimum_u_span = minimum_u_span
         self.max_queries = max_queries
         self._instance = {item.instance_id: item for item in scene.instances}
@@ -202,6 +205,9 @@ class _PairCheck:
         return False
 
     def _visit(self, lo: float, hi: float) -> None:
+        if self.validator.stop_at_first_collision and any(
+                cell.classification == "collision" for cell in self.leaves):
+            return
         if self.cancel is not None and self.cancel():
             self.cancelled = True
             self._cell(lo, hi, "indeterminate", None, "cancelled")
@@ -215,6 +221,12 @@ class _PairCheck:
             if self._certify(lo, hi, left, bound):
                 return
             middle = self._query((lo + hi) / 2)
+            if self.validator.stop_at_first_collision:
+                for u, query in ((lo, left), ((lo + hi) / 2, middle)):
+                    if query.classification == "collision":
+                        self._cell(u, u, "collision", 0.0, "positive_collision_witness",
+                                   query.contact_point_machine_mm)
+                        return
             half_bound = self._bound((hi - lo) / 2)
             if self._certify(lo, hi, middle, half_bound):
                 return
@@ -253,8 +265,10 @@ class _PairCheck:
         self._visit(0.0, 1.0)
         # A distance greater than the entire interval's conservative motion
         # bound already certifies separation; CCD cannot add a contact there.
-        if not (len(self.leaves) == 1
+        witnessed = self.validator.stop_at_first_collision and any(
+            cell.classification == "collision" for cell in self.leaves)
+        if not witnessed and not (len(self.leaves) == 1
                 and self.leaves[0].classification == "separated"
                 and self.leaves[0].reason == "interval_bound"):
             self._ccd_witness()
-        return MotionCheck(tuple(self.leaves), self.queries, self.cancelled)
+        return MotionCheck(tuple(self.leaves), self.queries, self.cancelled, witnessed)

@@ -103,6 +103,7 @@ def test_selected_nozzle_uses_full_profile_and_preserves_source(tmp_path) -> Non
     reopened = load_job(destination)
     assert reopened.scene.fingerprint == job.scene.fingerprint
     assert reopened.geometries["nozzle"].vertices_mm == geometry.vertices_mm
+    assert reopened.geometries["nozzle"].nozzle_profile == selected
 
     backend = FCLStaticBackend()
     nozzle_body = CollisionBody(

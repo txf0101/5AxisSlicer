@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 import numpy as np
 from OCP.BRepClass3d import BRepClass3d_SolidClassifier
@@ -30,16 +30,30 @@ class StaticQuery:
             raise ValueError("invalid static collision classification")
 
 
+class CollisionBackend(Protocol):
+    backend_id: str
+
+    def query(self, first: CollisionBody, second: CollisionBody,
+              *, clearance_mm: float = 0) -> StaticQuery: ...
+
+    def ccd_translation(self, first_start: CollisionBody, first_end: CollisionBody,
+                        second_start: CollisionBody, second_end: CollisionBody
+                        ) -> float | None: ...
+
+
 class FCLStaticBackend:
     backend_id = "python-fcl-0.7"
 
-    def __init__(self) -> None:
+    def __init__(self, *, geometry_cache_limit: int = 4096) -> None:
+        if geometry_cache_limit < 2:
+            raise ValueError("collision geometry cache needs at least two shapes")
         try:
             import fcl  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError("python-fcl is required for collision checks") from exc
         self._fcl: Any = fcl
-        self._geometry_cache: dict[tuple[Any, ...], Any] = {}
+        self._geometry_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self.geometry_cache_limit = geometry_cache_limit
         self._mesh_owners: dict[int, CollisionGeometry] = {}
         self._objects: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._inverses: OrderedDict[RigidTransform, RigidTransform] = OrderedDict()
@@ -165,6 +179,14 @@ class FCLStaticBackend:
                 shape.addSubModel(vertices, triangles)
                 shape.endModel()
             self._geometry_cache[key] = shape
+            if len(self._geometry_cache) > self.geometry_cache_limit:
+                discarded, _ = self._geometry_cache.popitem(last=False)
+                if discarded[0] == "mesh":
+                    self._mesh_owners.pop(discarded[1], None)
+                # Cached objects are keyed by Python shape identity. Purge them
+                # before an evicted wrapper's identity could be reused.
+                self._objects.clear()
+        self._geometry_cache.move_to_end(key)
         return self._geometry_cache[key]
 
 

@@ -25,6 +25,11 @@ class BeadSweep:
     width_adjust_mm: float
     arc_segments: int = 16
 
+    def __post_init__(self) -> None:
+        # JSON endpoints arrive as lists; immutable cache keys retain no aliases.
+        for name in ("start_mm", "end_mm", "start_normal", "end_normal"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+
     @classmethod
     def fitted(cls, start: Point3, end: Point3, widths: tuple[float, float],
                heights: tuple[float, float], normals: tuple[Point3, Point3],
@@ -78,6 +83,23 @@ class BeadSweep:
         vertices, triangles = _closed_loft(a - vector / 2, b + vector / 2)
         return mesh_volume(vertices, triangles)
 
+    def nominal_width_adjustment(self) -> float:
+        n0, n1 = _unit(np.asarray(self.start_normal)), _unit(np.asarray(self.end_normal))
+        if float(np.linalg.norm(n0 - n1)) > 1e-8:
+            raise ValueError("changing endpoint normals require a separate solid proof")
+        vector = np.asarray(self.end_mm) - np.asarray(self.start_mm)
+        lateral = _unit(np.cross(n0, _unit(vector)))
+        projected_length = float(vector @ np.cross(lateral, n0))
+        h0, h1, w0, w1 = (self.start_height_mm, self.end_height_mm,
+                          self.start_width_mm, self.end_width_mm)
+        mean_wh = (2*w0*h0 + w0*h1 + w1*h0 + 2*w1*h1) / 6
+        mean_h2 = (h0*h0 + h0*h1 + h1*h1) / 3
+        base = projected_length * (mean_wh - (1 - math.pi/4) * mean_h2)
+        correction = (self.volume() - base) / (projected_length * (h0+h1)/2)
+        if min(w0 + correction - h0, w1 + correction - h1) < 0:
+            raise ValueError("nominal round section cannot preserve material volume")
+        return correction
+
     def support_bound(self, direction: Point3, lo: float, hi: float) -> float:
         """Upper support of the continuous rounded loft in link coordinates."""
         d = np.asarray(direction)
@@ -112,6 +134,11 @@ class BeadSweep:
         # surface. Keep that geometric error independently of time subdivision.
         edge_change = (b - np.roll(b, -1, axis=0)) - (a - np.roll(a, -1, axis=0))
         error += float(np.linalg.norm(edge_change, axis=1).max()) / 4
+        if np.linalg.norm(_unit(np.asarray(self.start_normal))
+                          - _unit(np.asarray(self.end_normal))) <= 1e-8:
+            # Polygon and circular caps require slightly different width fits.
+            # The mesh bounds include that displacement as well as chord error.
+            error += abs(self.width_adjust_mm - self.nominal_width_adjustment()) / 2
         return CollisionGeometry("mesh", vertices_mm=vertices, triangles=faces,
                                  approximation_mm=error)
 

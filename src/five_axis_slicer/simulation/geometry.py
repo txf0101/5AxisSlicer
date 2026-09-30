@@ -11,6 +11,7 @@ from typing import Any
 import cadquery as cq
 
 from ..manufacturing.coordinates import RigidTransform
+from ..manufacturing.resources import NozzleProfile
 from ..step_loader import _first_ascii
 from ..step_reader import read_root_shape
 from .assets import verify_scene_assets
@@ -29,8 +30,13 @@ class CollisionGeometry:
     approximation_mm: float = 0.0
     watertight: bool = True
     cad_solid: Any | None = None
+    nozzle_profile: NozzleProfile | None = None
 
     def __post_init__(self) -> None:
+        if self.nozzle_profile is not None:
+            # Match persisted numeric types before computing the input fingerprint.
+            object.__setattr__(self, "nozzle_profile",
+                               NozzleProfile.from_json(self.nozzle_profile.to_json()))
         required = {"sphere": 1, "box": 3, "cylinder": 2, "mesh": 0}
         if self.kind not in required or len(self.dimensions_mm) != required[self.kind]:
             raise ValueError("unsupported collision geometry dimensions")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace as dataclass_replace
+from functools import lru_cache
 from typing import Callable, Iterable, overload
 
 from ..manufacturing.coordinates import RigidTransform
@@ -31,6 +32,8 @@ class DepositStep:
     geometry_version: str = "box_v1"
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "start_link_mm", tuple(self.start_link_mm))
+        object.__setattr__(self, "end_link_mm", tuple(self.end_link_mm))
         if self.segment_index < 0 or not self.link_id or not self.layer_id:
             raise ValueError("deposit step needs a segment, link and layer")
         values = (*self.start_link_mm, *self.end_link_mm, self.material_mm3,
@@ -73,6 +76,7 @@ class DepositedBead:
     u_start: float = 0.0
     u_end: float = 1.0
 
+    @lru_cache(maxsize=1024)
     def collision_geometry(self) -> CollisionGeometry:
         if self.sweep is not None:
             return self.sweep.geometry(self.u_start, self.u_end, self.T_link_from_bead())

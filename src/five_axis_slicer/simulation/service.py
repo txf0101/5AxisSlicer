@@ -18,6 +18,7 @@ from .material import DepositStep, DepositedBead, MaterialLedger, merge_events
 from .motion import MotionValidator
 from .process_contact import allows_bottom_contact
 from .material_sweep import collision_tools, rotary_sweep_bounds
+from .nominal_material import NominalMaterialBackend
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +116,8 @@ class SimulationService:
         validator = MotionValidator(scene, profile, geometries,
                                     minimum_u_span=self.minimum_u_span,
                                     max_queries=self.max_queries_per_pair)
+        if any(shape.nozzle_profile is not None for shape in geometries.values()):
+            validator.backend.backend_id += "+" + NominalMaterialBackend.backend_id
         candidates, pairs, ignored = self._scene_pairs(scene, geometries)
         unknown = self._initial_unknown(scene, source, geometries, input_issues)
         return _RunState(validator, candidates, pairs, ignored, unknown, [],
@@ -340,6 +343,7 @@ class SimulationService:
             for tool in scene.instances:
                 if tool.role != "tool" or tool.link_id == bead.link_id:
                     continue
+                _select_material_backend(child, validator, geometries, tool.instance_id, bead)
                 q0 = _mix(segment.start_positions, segment.end_positions, lo)
                 q1 = _mix(segment.start_positions, segment.end_positions, hi)
                 if allows_bottom_contact(child, tool, bead, q0, q1, segment.event_type):
@@ -365,6 +369,18 @@ class SimulationService:
                         lo + (hi - lo) * cell.u_end,
                         contact_point_machine_mm=cell.contact_point_machine_mm,
                     ))
+
+
+def _select_material_backend(child: MotionValidator, parent: MotionValidator,
+                             geometries: Mapping[str, CollisionGeometry],
+                             tool_id: str, bead: DepositedBead) -> None:
+    shape = geometries.get(tool_id)
+    child.backend = parent.backend
+    child.stop_at_first_collision = False
+    if shape is not None and shape.nozzle_profile is not None and bead.sweep is not None:
+        child.backend = NominalMaterialBackend(parent.backend, tool_id, shape.nozzle_profile, bead)
+        child.stop_at_first_collision = True
+        child.minimum_u_span = min(child.minimum_u_span, 1 / 4096)
 
 
 class _Cancelled(Exception):
@@ -547,6 +563,8 @@ def input_key(scene: SimulationScene, profile: MachineProfile, source: Simulatio
                 "approximation": geometry.approximation_mm,
                 "watertight": geometry.watertight,
             }
+            if geometry.nozzle_profile is not None:
+                shape["nozzle_profile"] = geometry.nozzle_profile.to_json()
             shape_fingerprints[name] = hashlib.sha256(
                 json.dumps(shape, separators=(",", ":")).encode()
             ).hexdigest()
