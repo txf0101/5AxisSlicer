@@ -10,7 +10,7 @@ from five_axis_slicer.simulation.replay_material import MaterialReplayView
 from five_axis_slicer.simulation.replay_material_batch import BASE_COLOR, SELECTED_COLOR
 
 
-def test_batch_boundary_geometry_highlight_and_rewind():
+def test_batch_boundary_geometry_highlight_and_rewind(monkeypatch):
     from vtkmodules.util.numpy_support import vtk_to_numpy
     from vtkmodules.vtkRenderingCore import vtkRenderer
 
@@ -45,13 +45,26 @@ def test_batch_boundary_geometry_highlight_and_rewind():
             expected_faces += len(geometry.triangles)
     assert first.mesh.GetNumberOfCells() == expected_faces
     assert vtk_to_numpy(first.mesh.GetPoints().GetData()) == pytest.approx(np.asarray(expected_vertices))
+    monkeypatch.setattr(view.ledger, "apply", lambda _step: pytest.fail("cached history was rebuilt"))
     view.update(511.5, {})
     assert view.completed_steps == 511
     assert view.bead_count == 512
-    assert "bead:512:0" not in view.bead_ranges
+    assert not batches[1].attached
+    assert batches[0].shown_count == 511
     assert len(view.partial_actors) == 1
+    assert view.partial_actors[0][1].GetProperty().GetColor() == pytest.approx((1, 0.25, 0.18))
+    prefix = batches[0].mapper.GetInput()
+    first_bead_points = len(ledger.beads[0].collision_geometry().vertices_mm)
+    assert vtk_to_numpy(prefix.GetPoints().GetData()) == pytest.approx(
+        np.asarray(expected_vertices[:-first_bead_points]))
+    assert np.all(vtk_to_numpy(prefix.GetCellData().GetScalars()) == BASE_COLOR)
+    view.update(513, {})
+    assert batches[1].attached
+    assert view.bead_count == 513
+    assert vtk_to_numpy(first.mesh.GetPoints().GetData()) == pytest.approx(np.asarray(expected_vertices))
     view.update(0, {})
     assert view.bead_count == 0
+    assert view.ledger.checkpoint() == 513
     assert view.assemblies[profile.workpiece_link_id].GetParts().GetNumberOfItems() == 0
 
 

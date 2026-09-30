@@ -19,6 +19,8 @@ class MaterialReplayView:
         self.bead_ranges: dict[str, tuple[MaterialMeshBatch, tuple[int, int]]] = {}
         self.ledger = MaterialLedger(machine=profile)
         self.completed_steps = 0
+        self.built_steps = 0
+        self.checkpoints = [0]
         self.partial_actors: list[tuple[Any, Any, str]] = []
         self.selected_bead: str | None = None
         for step in result.deposit_steps:
@@ -29,30 +31,26 @@ class MaterialReplayView:
 
     @property
     def bead_count(self) -> int:
-        return self.ledger.checkpoint()+len(self.partial_actors)
+        return self.checkpoints[self.completed_steps]+len(self.partial_actors)
 
     def update(self, position: float, positions: Mapping[str, float]) -> None:
         from .replay_render import _vtk_matrix
 
-        for assembly, actor, bead_id in self.partial_actors:
+        for assembly, actor, _ in self.partial_actors:
             assembly.RemovePart(actor)
         self.partial_actors.clear()
         completed = min(int(position), len(self.result.segments))
-        if completed < self.completed_steps:
-            self.ledger = MaterialLedger(machine=self.profile)
-            self.completed_steps = 0
-            self.batches.clear()
-            self.bead_ranges.clear()
-            for assembly in self.assemblies.values():
-                assembly.GetParts().RemoveAllItems()
-        for index in range(self.completed_steps, completed):
+        for index in range(self.built_steps, completed):
             step = self._step(index)
             if step is not None:
                 self._append_complete(self.ledger.apply(step))
+            self.checkpoints.append(self.ledger.checkpoint())
+        self.built_steps = max(self.built_steps, completed)
         self.completed_steps = completed
-        for batches in self.batches.values():
+        for link, batches in self.batches.items():
             for batch in batches:
                 batch.flush()
+                batch.show_prefix(completed, self.assemblies[link])
         if completed < len(self.result.segments) and position > completed:
             step = self._step(completed)
             if step is not None and step.event_type == "extrude":
