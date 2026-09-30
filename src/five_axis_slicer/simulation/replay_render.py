@@ -150,6 +150,7 @@ def _vtk_geometry(geometry: CollisionGeometry) -> Any:
         source.SetResolution(32)
         return source
     points = vtkPoints()
+    points.SetDataTypeToDouble()
     for vertex in geometry.vertices_mm:
         points.InsertNextPoint(*vertex)
     faces = vtkCellArray()

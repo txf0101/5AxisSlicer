@@ -230,7 +230,7 @@ def test_desktop_material_partial_rewind_highlight_and_jog(tmp_path, monkeypatch
         page.slider.setValue(500)
         expected = MaterialLedger(machine=profile).apply(step, up_to_u=0.5)
         assert view.bead_count == len(expected) > 0
-        actor = view.actors[expected[0].bead_id]
+        actor = view.partial_actors[0][1]
         actor.GetMapper().Update()
         assert actor.GetMapper().GetInput().GetNumberOfPoints() == len(
             expected[0].collision_geometry().vertices_mm)
