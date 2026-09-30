@@ -314,6 +314,11 @@ class MergedEvent:
     contact_point_machine_mm: Point3 | None = None
 
 
+def _event_end(event: SimulationEvent) -> tuple[int, float]:
+    segment = event.segment_index if event.end_segment_index is None else event.end_segment_index
+    return segment, event.u_end
+
+
 def merge_events(events: Iterable[SimulationEvent], *, gap_u: float = 1e-6,
                  split_before: Iterable[int] = ()) -> tuple[MergedEvent, ...]:
     if gap_u < 0 or not math.isfinite(gap_u):
@@ -327,6 +332,7 @@ def merge_events(events: Iterable[SimulationEvent], *, gap_u: float = 1e-6,
     for event in ordered:
         previous = merged[-1] if merged else None
         start = event.segment_index + event.u_start
+        end = _event_end(event)
         if (previous is not None and previous.kind == event.kind
                 and previous.first_instance_id == event.first_instance_id
                 and previous.second_instance_id == event.second_instance_id
@@ -335,16 +341,17 @@ def merge_events(events: Iterable[SimulationEvent], *, gap_u: float = 1e-6,
                 and start <= previous.end_segment + previous.end_u + gap_u):
             minima = [v for v in (previous.minimum_clearance_mm, event.minimum_clearance_mm)
                       if v is not None]
+            end = max(end, (previous.end_segment, previous.end_u))
             merged[-1] = MergedEvent(
                 previous.kind, previous.first_instance_id, previous.second_instance_id,
-                previous.start_segment, previous.start_u, event.segment_index, event.u_end,
+                previous.start_segment, previous.start_u, *end,
                 min(minima) if minima else None, previous.source_event_ids + (event.event_id,),
                 previous.contact_point_machine_mm or event.contact_point_machine_mm,
             )
         else:
             merged.append(MergedEvent(
                 event.kind, event.first_instance_id, event.second_instance_id,
-                event.segment_index, event.u_start, event.segment_index, event.u_end,
+                event.segment_index, event.u_start, *end,
                 event.minimum_clearance_mm, (event.event_id,),
                 event.contact_point_machine_mm,
             ))

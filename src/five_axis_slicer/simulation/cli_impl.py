@@ -21,6 +21,7 @@ from .illustrative import IllustrativeDimensions, create_illustrative_job
 from .job_io import SimulationJobInput, load_job, save_job
 from .persistence import load_result, save_result
 from .service import SimulationService
+from .parallel import run_job
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,6 +40,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("job", type=Path)
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--clearance-mm", type=float, default=0.0)
+    run.add_argument("--workers", type=int, default=1)
+    run.add_argument("--chunks", type=int)
+    run.add_argument("--checkpoints", type=Path)
     commands.add_parser("inspect").add_argument("output", type=Path)
     illustrative = commands.add_parser("illustrative")
     illustrative.add_argument("source_job", type=Path)
@@ -78,11 +82,9 @@ def _accept_parser(command: argparse.ArgumentParser) -> None:
 
 def _run(args: argparse.Namespace) -> int:
     job = load_job(args.job)
-    result = SimulationService().run(
-        job.scene, job.profile, job.geometries, job.source, job.segments,
-        deposit_steps=job.deposit_steps, input_issues=job.asset_issues,
-        clearance_mm=args.clearance_mm,
-    )
+    result = run_job(job, workers=args.workers, chunks=args.chunks,
+                     clearance_mm=args.clearance_mm, working_directory=args.job.parent,
+                     checkpoint_directory=args.checkpoints)
     bundle = save_result(args.output, result, job.profile, job.geometries)
     print(json.dumps({"bundle": str(bundle), "report": result.report.to_json()},
                      ensure_ascii=False))

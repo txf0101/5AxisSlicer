@@ -513,6 +513,8 @@ class SimulationEvent:
             or any(not math.isfinite(value) for value in self.contact_point_machine_mm)
         ):
             raise ValueError("contact point must be three finite machine coordinates")
+        if self.contact_point_machine_mm is not None:
+            object.__setattr__(self, "contact_point_machine_mm", tuple(self.contact_point_machine_mm))
 
     def to_json(self) -> dict[str, Any]:
         return {

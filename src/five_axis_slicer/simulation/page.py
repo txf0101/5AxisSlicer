@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import time
+import os
 from typing import Any, Mapping
 
 from PyQt5.QtCore import QThread, QTimer, pyqtSignal
@@ -43,11 +44,12 @@ class _RunThread(QThread):
     progress = pyqtSignal(int, int)
 
     def __init__(self, owner: SimulationJobOwner, job: SimulationJobInput,
-                 clearance_mm: float, parent: QWidget) -> None:
+                 clearance_mm: float, parent: QWidget, working_directory: str | None = None) -> None:
         super().__init__(parent)
         self.owner = owner
         self.job = job
         self.clearance_mm = clearance_mm
+        self.working_directory = working_directory
 
     def run(self) -> None:
         try:
@@ -58,6 +60,10 @@ class _RunThread(QThread):
                 input_issues=self.job.asset_issues,
                 clearance_mm=self.clearance_mm,
                 progress=self.progress.emit,
+                workers=min(4, os.cpu_count() or 1) if len(self.job.segments) >= 2000 else 1,
+                working_directory=self.working_directory,
+                checkpoint_directory=(None if self.working_directory is None else
+                    str(Path(self.working_directory) / 'simulation_checkpoints')),
             )
             self.completed.emit(result, None)
         except Exception as exc:
@@ -282,7 +288,8 @@ class SimulationPage(QWidget):
         self.summary.setText(sim_text(self.language, "checking"))
         self.run_button.setEnabled(False)
         self.bind_button.setEnabled(False)
-        worker = _RunThread(self.owner, self.job, self.clearance.value(), self)
+        worker = _RunThread(self.owner, self.job, self.clearance.value(), self,
+                            str(Path(self.job_path.text()).parent))
         self._worker = worker
         worker.completed.connect(self._on_completed)
         worker.progress.connect(self._on_progress)

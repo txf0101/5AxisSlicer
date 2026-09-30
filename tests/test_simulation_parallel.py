@@ -1,0 +1,112 @@
+"""Spawn checks must match serial history, boundaries, clearance and cancellation."""
+from dataclasses import replace
+import hashlib
+import gzip
+import json
+
+import pytest
+
+from five_axis_slicer.simulation.job_io import SimulationJobInput
+from five_axis_slicer.simulation.material import DepositStep
+from five_axis_slicer.simulation.parallel import run_job
+from five_axis_slicer.simulation.service import SimulationJobOwner, SimulationSegment
+from test_simulation_service import _input
+
+
+def _job(tmp_path):
+    scene, profile, geometry, source, _ = _input()
+    asset = tmp_path / 'analytic.stl'
+    asset.write_bytes(b'analytic')
+    scene = replace(scene, assets=(replace(scene.assets[0], path=str(asset),
+        sha256=hashlib.sha256(b'analytic').hexdigest()),))
+    segments = tuple(SimulationSegment({'X':x}, {'X':x}, event, nc_line=i+1)
+        for i, (x,event) in enumerate(((50,'extrude'), (50,'extrude'),
+            (0,'travel'), (0,'travel'), (0,'extrude'), (0,'extrude'))))
+    steps = (
+        DepositStep(0, (0,0,0), (0,0,0), 'c_table', 'L0', 'extrude', 1, 1, 0.4),
+        DepositStep(1, (100,0,0), (100,0,0), 'c_table', 'L0', 'extrude', 1, 1, 0.4),
+        None, None,
+        DepositStep(4, (0,0,0), (0,0,0), 'c_table', 'L1', 'extrude', 0, 1, 0.4),
+        DepositStep(5, (0,0,0), (0,0,0), 'c_table', 'L2', 'extrude', 0, 1, 0.4),
+    )
+    return SimulationJobInput(scene, profile, source, segments, geometry, steps, ())
+
+
+@pytest.mark.parametrize('chunks,clearance', [(2,0), (3,0.2)])
+def test_spawn_report_equals_serial_with_history_and_cross_chunk_events(tmp_path, chunks, clearance):
+    job = _job(tmp_path)
+    direct = run_job(job, clearance_mm=clearance)
+    progress = []
+    parallel = run_job(job, workers=2, chunks=chunks, clearance_mm=clearance,
+        working_directory=tmp_path, progress=lambda done,total: progress.append((done,total)))
+    assert parallel.report.to_json() == direct.report.to_json()
+    assert parallel.material_count == direct.material_count == 2
+    assert any(e.segment_index == 2 and e.second_instance_id == 'bead:0:0'
+               for e in parallel.report.events)
+    assert any(e.segment_index == 2 and e.end_segment_index == 3
+               for e in parallel.report.events)
+    assert progress[-1] == (6,6)
+    assert [x[0] for x in progress] == sorted(x[0] for x in progress)
+    assert not list(tmp_path.glob('.simulation_check_*'))
+
+
+def test_spawn_owner_cancel_retains_previous_result(tmp_path):
+    job = _job(tmp_path)
+    owner = SimulationJobOwner()
+    previous = owner.run(job.scene, job.profile, job.geometries, job.source, job.segments,
+                         deposit_steps=job.deposit_steps)
+    cancelled = owner.run(job.scene, job.profile, job.geometries, job.source, job.segments,
+        deposit_steps=job.deposit_steps, workers=2, working_directory=str(tmp_path),
+        progress=lambda done,total: owner.cancel())
+    assert cancelled.report.outcome == 'incomplete'
+    assert cancelled.report.job_status == 'cancelled'
+    assert owner.current is previous
+    assert not list(tmp_path.glob('.simulation_check_*'))
+
+
+def test_completed_checkpoint_resume_integrity_and_changed_budget(tmp_path, monkeypatch):
+    import five_axis_slicer.simulation.parallel as execution
+    from five_axis_slicer.simulation.checkpoints import ChunkStore
+    from five_axis_slicer.simulation.service import SimulationService
+
+    job = _job(tmp_path)
+    checkpoints = tmp_path / 'checkpoints'
+    first = run_job(job, workers=2, chunks=2, working_directory=tmp_path,
+                    checkpoint_directory=checkpoints)
+    store = ChunkStore(checkpoints, job, SimulationService(), [0,3,6], 0)
+    assert len(list(store.root.glob('chunk_*.json.gz'))) == 2
+    assert store.load(0).completed == 3
+    changed = ChunkStore(checkpoints, job, SimulationService(minimum_u_span=1/128), [0,3,6], 0)
+    assert changed.fingerprint != store.fingerprint
+
+    def unavailable(*args):
+        raise AssertionError('completed chunks must not be recomputed')
+
+    monkeypatch.setattr(execution, 'check_chunk', unavailable)
+    progress = []
+    resumed = run_job(job, workers=2, chunks=2, working_directory=tmp_path,
+        checkpoint_directory=checkpoints, progress=lambda done,total: progress.append((done,total)))
+    assert resumed.report == first.report
+    assert progress == [(6,6)]
+    chunk_path = store.root / 'chunk_0000.json.gz'
+    wrapper = json.loads(gzip.decompress(chunk_path.read_bytes()))
+    wrapper['payload']['checked'] = 0
+    chunk_path.write_bytes(gzip.compress(json.dumps(wrapper).encode()))
+    with pytest.raises(ValueError, match='content fingerprint'):
+        store.load(0)
+
+
+def test_nested_contact_witness_never_shortens_event_interval():
+    from five_axis_slicer.simulation.contracts import SimulationEvent
+    from five_axis_slicer.simulation.material import merge_events
+
+    events = (
+        SimulationEvent('whole','collision','tool','bead',0,0,1,
+                         contact_point_machine_mm=(1,2,3)),
+        SimulationEvent('witness','collision','tool','bead',0,0.5,0.5),
+        SimulationEvent('inner','collision','tool','bead',0,0.6,0.7),
+    )
+    merged = merge_events(events)
+    assert len(merged) == 1
+    assert (merged[0].start_u, merged[0].end_u) == (0,1)
+    assert SimulationEvent.from_json(events[0].to_json()) == events[0]

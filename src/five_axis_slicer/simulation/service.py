@@ -526,16 +526,22 @@ class SimulationJobOwner:
             deposit_steps: tuple[DepositStep | None, ...] = (),
             input_issues: tuple[str, ...] = (),
             clearance_mm: float = 0.0,
-            progress: Callable[[int, int], None] | None = None) -> SimulationResult:
+            progress: Callable[[int, int], None] | None = None,
+            workers: int = 1, working_directory: str | None = None,
+            checkpoint_directory: str | None = None) -> SimulationResult:
+        from .job_io import SimulationJobInput
+        from .parallel import run_job
+
         self._cancel = threading.Event()
         key = input_key(scene, profile, source, segments,
                         geometries=geometries, deposit_steps=deposit_steps,
                         clearance_mm=clearance_mm)
-        result = self.service.run(scene, profile, geometries, source, segments,
-                                  cancel=self._cancel.is_set,
-                                  deposit_steps=deposit_steps,
-                                  input_issues=input_issues,
-                                  clearance_mm=clearance_mm, progress=progress)
+        job = SimulationJobInput(scene, profile, source, segments, dict(geometries),
+                                 deposit_steps, input_issues)
+        result = run_job(job, service=self.service, workers=workers,
+                         working_directory=working_directory,
+                         checkpoint_directory=checkpoint_directory,
+                         cancel=self._cancel.is_set, clearance_mm=clearance_mm, progress=progress)
         with self._lock:
             if result.report.job_status != "cancelled":
                 self.current = result
