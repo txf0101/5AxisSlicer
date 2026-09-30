@@ -732,8 +732,8 @@ def _write_artifacts(directory, result):
             writer.writerow(
                 (
                     point.point_id,
-                    f"{sample.time_s:.9f}",
-                    *(f"{axes.get(name, 0.0):.9f}" for name in ("X", "Y", "Z", "A", "C")),
+                    sample.time_s,
+                    *(axes.get(name, 0.0) for name in ("X", "Y", "Z", "A", "C")),
                     point.material_id or "",
                     point.channel_id or "",
                 )

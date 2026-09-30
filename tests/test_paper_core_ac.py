@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import csv
 import hashlib
 import json
 import math
@@ -365,6 +366,17 @@ def test_freeform_impeller_generates_materialized_six_file_offline_product(
         "preview.json",
         "manifest.json",
     }
+    with (output / "machine_axes.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    samples = tuple(replace(sample, time_s=float(row["time_s"]), joint_positions={
+        axis: float(row[axis + ("_rad" if axis in "AC" else "_mm")])
+        for axis in ("X", "Y", "Z", "A", "C")
+    }) for row, sample in zip(rows, result.trajectory.samples, strict=True))
+    assert samples == result.trajectory.samples
+    assert readback_own_ac(
+        result.gcode, result.toolpath, replace(result.trajectory, samples=samples),
+        own_ac_profile(), GENERIC_NOZZLE_0_4, TEST_STATION_CONTROLLER,
+    ).passed
     state = state_from_freeform_result(operation, result)
     assert FreeformProductState.from_json(state.to_json()).status == "stale"
 
