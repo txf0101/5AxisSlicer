@@ -79,9 +79,11 @@ A positive intersection above `1e-9 mm³` records a collision witness. Tangency 
 
 Material volume follows the actual relative E commands. Layer thickness follows the physical nozzle axis from machine FK, with the bead center half a layer below TCP. CAD surface normals do not directly define thickness. This nominal material model still needs product coverage validation. Initial axes before the first command, station extrusion, actuator macros and complete product geometry retain qualification gaps. Complete spatial command coverage does not establish collision or machine acceptance.
 
-New Freeform jobs use `rounded_ruled_v3`: NC material volume is fitted to the nominal rounded mother solid. Substeps and partial replay use analytic cuts of that same mother. The mesh is a screening proxy with an error bound. Solid refinement uses adaptive mass integration; invalid or self-intersecting mothers remain indeterminate. Existing `rounded_ruled_v2` jobs keep their saved version and must be rebuilt to use the new model.
+Earlier straight-bead Freeform jobs use `rounded_ruled_v3`: NC material volume is fitted to the nominal rounded mother solid. Substeps and partial replay use analytic cuts of that same mother. The mesh is a screening proxy with an error bound. Solid refinement uses adaptive mass integration; invalid or self-intersecting mothers remain indeterminate. Existing `rounded_ruled_v2` jobs keep their saved version and must be rebuilt to use the new model.
 
-The current material history still uses a straight bead between FK endpoint centers. New jobs with rotary deposition explicitly retain `rotary_deposition_centerline_chord_unqualified`; the actual deposited curve and its error bound remain to be integrated. Logo witnesses show about 5 mm of arc/chord deviation, so these jobs cannot yet establish complete material geometry or collision acceptance.
+The Freeform development API now defaults to `rounded_curve_v4`. It retains each original NC command’s endpoint joints and tool length, reconstructs the curve through FK under the joint interpolation assumption, and adaptively subdivides the complete bead width when material is born. The default geometry bound is 0.001 mm; commanded material is distributed uniformly in the command parameter. Exhausted cell budgets and unresolved geometry remain indeterminate. Existing straight-bead jobs retain `rotary_deposition_centerline_chord_unqualified` and must be rebuilt. Explicitly setting `curved_material=False` in the development API also retains that limitation.
+
+Curve bounds and complete material construction do not establish coverage, support or full collision acceptance. Controller interpolation, the relation between extrusion and joint parameter, and initial axes still require qualification. Final acceptance of all four model families remains open.
 
 
 ## Preparing a long replay seek (2026-10-01)
@@ -89,3 +91,8 @@ The current material history still uses a straight bead between FK endpoint cent
 When a seek requires material history that has not been built, the page shows its preparation progress and keeps the previous complete view. The selected position appears when preparation finishes. Use **Cancel seek** to return to the previous position. A later seek reuses the prepared cache. Playback pauses during preparation.
 
 Preparation includes every original material command before the selected position. Its progress is separate from collision verification. One complex curved command and final mesh assembly can still take time. Paths, NC and saved collision reports remain unchanged; video frames continue to contain complete chronological material.
+
+
+## Tube wedge layers and complete bead width (2026-10-01, work in progress)
+
+The current Tube case’s complete boundary audit found that a rounded bead can extend beyond its region boundary even when center-column endpoints lie on that boundary. Endpoint and thickness-range checks do not establish complete width, material coverage or support. A nozzle lift or pose change alone does not guarantee a repair: uniform height changes affect material volume, and orientation changes affect the bottom interface. Revised paths, extrusion, axis trajectories and complete material history must be checked again. Final collision acceptance of this case remains open.
