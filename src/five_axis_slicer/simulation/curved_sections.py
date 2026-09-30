@@ -31,6 +31,9 @@ def section_envelope(curve: DepositionCurve, sweep: BeadSweep,
     zmin = _minimum_norm(z0, z1)
     zerror = cell.normal_error*float(np.linalg.norm(slope))+4*cell.center_error_mm/d
     low, high = zmin-zerror, max(float(np.linalg.norm(z0)), float(np.linalg.norm(z1)))+zerror
+    if cell.projection_speed_bounds_mm is not None:
+        low = max(low, cell.projection_speed_bounds_mm[0])
+        high = min(high, cell.projection_speed_bounds_mm[1])
     if low <= 0 or not math.isfinite(material_rate_mm3) or material_rate_mm3 <= 0:
         raise ValueError("nominal curved section has no positive projection-speed bound")
     h0, h1 = sweep.start_height_mm, sweep.end_height_mm
@@ -43,6 +46,8 @@ def section_envelope(curve: DepositionCurve, sweep: BeadSweep,
     a0, a1 = (sweep.start_width_mm+correction-h0)/2, (sweep.end_width_mm+correction-h1)/2
     l0, l1 = z0/np.linalg.norm(z0), z1/np.linalg.norm(z1)
     lateral_error = min(2.0, 2*zerror/zmin+3*float((z1-z0)@(z1-z0))/(8*zmin*zmin))
+    if cell.lateral_error_bound is not None:
+        lateral_error = min(lateral_error, cell.lateral_error_bound)
     width_error = max(abs(amin-max(a0, a1)), abs(amax-min(a0, a1)))
     error = (cell.center_error_mm + amax*lateral_error + width_error
              + abs(a1-a0)*float(np.linalg.norm(l1-l0))/4

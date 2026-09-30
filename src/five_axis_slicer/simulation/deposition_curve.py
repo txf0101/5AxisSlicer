@@ -9,6 +9,7 @@ import numpy as np
 
 from ..manufacturing.machine import JointSpec, MachineProfile
 from .geometry import Point3
+from .curve_differential import projection_speed_bounds, require_rigid_chain
 
 
 class CurveResolutionError(ValueError):
@@ -28,6 +29,8 @@ class CurveInterval:
     hi: float
     center_error_mm: float
     normal_error: float
+    projection_speed_bounds_mm: tuple[float, float] | None = None
+    lateral_error_bound: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,7 @@ class DepositionCurveSampler:
 
     def __init__(self, machine: MachineProfile, tool_length_mm: float) -> None:
         machine.validate()
+        require_rigid_chain(machine.joints)
         if machine.tool_link_id is None or machine.workpiece_link_id is None:
             raise ValueError("deposition curve requires tool and workpiece links")
         if not math.isfinite(tool_length_mm) or tool_length_mm < 0:
@@ -126,8 +130,12 @@ class DepositionCurveSampler:
         omega = sum(abs(delta[j.joint_id]) for j in (*self.tool, *self.workpiece)
                     if j.joint_type == "rotary")
         error = self._second_bound(a, delta, heights_mm, lo, hi)*width**2/8
+        differential = projection_speed_bounds(self.tool, self.workpiece, a, delta, heights_mm,
+                                               self.length, lo, hi)
         return DepositionCurve(tuple(self._knot(u, a, delta, heights_mm) for u in (lo, hi)),
-            (CurveInterval(lo, hi, error, omega**2*width**2/8),))
+            (CurveInterval(lo, hi, error, omega**2*width**2/8,
+                None if differential is None else differential.projection_speed_bounds_mm,
+                None if differential is None else differential.lateral_error),))
 
     def _knot(self, u: float, start: Mapping[str, float], delta: Mapping[str, float],
               heights: tuple[float, float]) -> CurveKnot:
