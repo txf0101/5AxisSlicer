@@ -52,6 +52,21 @@ def test_translation_and_height_change_need_no_curvature_subdivision():
     _verify(trace, lambda u: (np.array((1+10*u, 2-6*u, 3.9+2.8*u)), np.array((0, 0, 1))))
 
 
+def test_tool_rotary_chain_keeps_its_physical_axis_offset():
+    machine = _zero_centers()
+    joints = tuple(replace(j, parent_link_id='tool', motion_side='tool',
+                          rotation_center_mm=(2, 0, 0),
+                          T_parent_from_child_zero=replace(j.T_parent_from_child_zero,
+                                                           target_frame='tool'))
+                   if j.joint_id == 'C' else j for j in machine.joints)
+    machine = replace(machine, joints=joints, tool_link_id='c_table', workpiece_link_id='a_cradle')
+    sampler = DepositionCurveSampler(machine, 3)
+    trace = sampler.sample(dict(X=0, Y=0, Z=3.2, A=0, C=0),
+                           dict(X=0, Y=0, Z=3.2, A=0, C=math.pi), (0.4, 0.4))
+    _verify(trace, lambda u: (np.array((2-2*math.cos(math.pi*u), -2*math.sin(math.pi*u), 0)),
+                              np.array((0, 0, 1))))
+
+
 def test_simultaneous_translation_and_two_rotations_have_cross_terms():
     sampler = DepositionCurveSampler(_zero_centers(), 3)
     start = dict(X=11, Y=7, Z=21, A=-0.3, C=0.2)
