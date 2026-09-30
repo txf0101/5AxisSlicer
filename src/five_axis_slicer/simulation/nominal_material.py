@@ -18,6 +18,7 @@ from ..manufacturing.resources import NozzleProfile
 from .geometry import CollisionBody
 from .material import DepositedBead
 from .rounded_loft import rounded_ruled_solid
+from .overlap_witness import overlap_ball
 from .static_collision import CollisionBackend, StaticQuery
 
 DISTANCE_TOLERANCE_MM = 1e-7
@@ -27,7 +28,7 @@ OVERLAP_TOLERANCE_MM3 = 1e-9
 class NominalMaterialBackend:
     """Scoped to one material pair; preserves the shared FCL broad query cache."""
 
-    backend_id = "occt-7.8-nominal-material-v2"
+    backend_id = "occt-7.8-nominal-material-v3"
 
     def __init__(self, base: CollisionBackend, nozzle_id: str,
                  profile: NozzleProfile, bead: DepositedBead) -> None:
@@ -51,22 +52,34 @@ class NominalMaterialBackend:
             distance = float(tool.distance(material))
             if not math.isfinite(distance) or distance < 0:
                 raise ValueError("nominal solid distance unavailable")
-            if distance > max(clearance_mm, 0) + DISTANCE_TOLERANCE_MM:
-                return StaticQuery("separated", distance, DISTANCE_TOLERANCE_MM,
+            uncertainty = self.bead.curve_error_mm+DISTANCE_TOLERANCE_MM
+            if distance > max(clearance_mm, 0) + uncertainty:
+                return StaticQuery("separated", distance, uncertainty,
                                    "nominal_solid_distance")
             common = tool.intersect(material)
             if not common.isValid():
                 raise ValueError("nominal solid intersection invalid")
             volume = sum(s.Volume(1e-10) for s in common.Solids())
             if volume > OVERLAP_TOLERANCE_MM3:
-                point = common.Center().toTuple()
-                return StaticQuery("collision", 0, DISTANCE_TOLERANCE_MM,
-                                   "nominal_positive_solid_overlap", point)
-            return StaticQuery("indeterminate", distance, DISTANCE_TOLERANCE_MM,
+                return self._positive_overlap(tool, material, common, uncertainty)
+            return StaticQuery("indeterminate", distance, uncertainty,
                                "nominal_touch_or_subthreshold_overlap")
         except (ValueError, RuntimeError, TypeError):
             return StaticQuery("indeterminate", None, coarse.uncertainty_mm,
                                "nominal_solid_refinement_unavailable")
+
+    def _positive_overlap(self, tool: Any, material: Any, common: Any,
+                          uncertainty: float) -> StaticQuery:
+        if self.bead.curve_error_mm > 0:
+            point = overlap_ball(tool, material, common, self.bead.curve_error_mm,
+                                 DISTANCE_TOLERANCE_MM, OVERLAP_TOLERANCE_MM3)
+            if point is None:
+                return StaticQuery("indeterminate", 0, uncertainty,
+                                   "nominal_curve_overlap_inside_error_band")
+            return StaticQuery("collision", 0, uncertainty,
+                               "nominal_curve_robust_overlap_ball", point)
+        return StaticQuery("collision", 0, DISTANCE_TOLERANCE_MM,
+                           "nominal_positive_solid_overlap", common.Center().toTuple())
 
     def ccd_translation(self, first_start: CollisionBody, first_end: CollisionBody,
                         second_start: CollisionBody, second_end: CollisionBody) -> None:

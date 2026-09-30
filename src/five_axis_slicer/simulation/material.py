@@ -13,6 +13,7 @@ from ..manufacturing.coordinates import RigidTransform
 from .contracts import ContactRule, SimulationEvent
 from .geometry import CollisionBody, CollisionGeometry, Point3
 from .bead_geometry import BeadSweep, mesh_volume
+from .curved_deposit import CurvedDepositCell
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +32,7 @@ class DepositStep:
     start_height_mm: float | None = None
     start_normal_link: Point3 | None = None
     geometry_version: str = "box_v1"
+    curve_cells: tuple[CurvedDepositCell, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "start_link_mm", tuple(self.start_link_mm))
@@ -48,6 +50,21 @@ class DepositStep:
         if self.normal_link is not None:
             object.__setattr__(self, "normal_link", _checked_normal(self.normal_link))
         self._validate_endpoint_sections()
+        self._validate_curve_cells()
+
+    def _validate_curve_cells(self) -> None:
+        object.__setattr__(self, "curve_cells", tuple(self.curve_cells))
+        if self.geometry_version != "rounded_curve_v4":
+            if self.curve_cells:
+                raise ValueError("curve cells require rounded_curve_v4")
+            return
+        if not self.curve_cells or self.curve_cells[0].lo != 0 or self.curve_cells[-1].hi != 1:
+            raise ValueError("curved deposit must cover its original command")
+        if any(a.hi != b.lo for a, b in zip(self.curve_cells[:-1], self.curve_cells[1:])):
+            raise ValueError("curved deposit cells have a gap or overlap")
+        total = sum(c.sweep.nominal_material_mm3 or 0 for c in self.curve_cells)
+        if abs(total-self.material_mm3) > max(1e-9, self.material_mm3*1e-9):
+            raise ValueError("curved deposit changes original command material")
 
     def _validate_endpoint_sections(self) -> None:
         for value in (self.start_width_mm, self.start_height_mm):
@@ -55,7 +72,7 @@ class DepositStep:
                 raise ValueError("invalid start deposition dimensions")
         if self.start_normal_link is not None:
             object.__setattr__(self, "start_normal_link", _checked_normal(self.start_normal_link))
-        if self.geometry_version not in {"box_v1", "rounded_ruled_v2", "rounded_ruled_v3"}:
+        if self.geometry_version not in {"box_v1", "rounded_ruled_v2", "rounded_ruled_v3", "rounded_curve_v4"}:
             raise ValueError("unsupported deposited geometry version")
 
 
@@ -76,11 +93,13 @@ class DepositedBead:
     sweep: BeadSweep | None = None
     u_start: float = 0.0
     u_end: float = 1.0
+    curve_error_mm: float = 0.0
 
     @lru_cache(maxsize=1024)
     def collision_geometry(self) -> CollisionGeometry:
         if self.sweep is not None:
-            return self.sweep.geometry(self.u_start, self.u_end, self.T_link_from_bead())
+            shape = self.sweep.geometry(self.u_start, self.u_end, self.T_link_from_bead())
+            return dataclass_replace(shape, approximation_mm=shape.approximation_mm+self.curve_error_mm)
         length = math.dist(self.start_link_mm, self.end_link_mm)
         return CollisionGeometry(
             "box", (max(length, 1e-6), self.width_mm, self.height_mm),
@@ -178,6 +197,34 @@ class MaterialLedger:
     ) -> tuple[DepositedBead, ...]:
         if not math.isfinite(up_to_u) or not 0 <= up_to_u <= 1:
             raise ValueError("invalid deposition replay fraction")
+        if step.geometry_version == "rounded_curve_v4":
+            return self._apply_curve(step, check_existing, up_to_u)
+        return self._apply_linear(step, check_existing, up_to_u)
+
+    def _apply_curve(self, step: DepositStep,
+                     check_existing: Callable[[Sequence[DepositedBead], float, float], None] | None,
+                     up_to_u: float) -> tuple[DepositedBead, ...]:
+        created: list[DepositedBead] = []
+        for cell in step.curve_cells:
+            if cell.lo >= up_to_u:
+                break
+            sweep = cell.sweep
+            local = DepositStep(step.segment_index, sweep.start_mm, sweep.end_mm,
+                step.link_id, step.layer_id, step.event_type, sweep.nominal_material_mm3 or 0,
+                sweep.end_width_mm, sweep.end_height_mm, sweep.end_normal,
+                sweep.start_width_mm, sweep.start_height_mm, sweep.start_normal, "rounded_ruled_v3")
+            def check(old: Sequence[DepositedBead], lo: float, hi: float) -> None:
+                if check_existing is not None:
+                    check_existing(old, cell.lo+(cell.hi-cell.lo)*lo, cell.lo+(cell.hi-cell.lo)*hi)
+            created.extend(self._apply_linear(local, check,
+                min(1.0, (up_to_u-cell.lo)/(cell.hi-cell.lo)), substep_start=len(created),
+                curve_error_mm=cell.geometry_error_mm, uniform_material=True))
+        return tuple(created)
+
+    def _apply_linear(self, step: DepositStep,
+                      check_existing: Callable[[Sequence[DepositedBead], float, float], None] | None,
+                      up_to_u: float, *, substep_start: int = 0, curve_error_mm: float = 0,
+                      uniform_material: bool = False) -> tuple[DepositedBead, ...]:
         distance = math.dist(step.start_link_mm, step.end_link_mm)
         count = max(1, math.ceil(distance / self.max_substep_mm))
         sweep = _step_sweep(step)
@@ -192,8 +239,8 @@ class MaterialLedger:
             if step.event_type != "extrude" or step.material_mm3 == 0:
                 continue
             bead = DepositedBead(
-                f"bead:{step.segment_index}:{index}", step.link_id, step.layer_id,
-                step.segment_index, index,
+                f"bead:{step.segment_index}:{substep_start+index}", step.link_id, step.layer_id,
+                step.segment_index, substep_start+index,
                 _lerp(step.start_link_mm, step.end_link_mm, lo),
                 _lerp(step.start_link_mm, step.end_link_mm, hi),
                 step.width_mm if sweep is None else max(sweep.start_width_mm,
@@ -202,9 +249,9 @@ class MaterialLedger:
                     sweep.end_height_mm), step.material_mm3 * (hi - lo),
                 step.normal_link if sweep is None else _average_normal(
                     sweep.start_normal, sweep.end_normal),
-                sweep, lo, hi,
+                sweep, lo, hi, curve_error_mm,
             )
-            if sweep is not None and (count > 1 or up_to_u < 1):
+            if sweep is not None and not uniform_material and (count > 1 or up_to_u < 1):
                 if step.geometry_version == "rounded_ruled_v3":
                     bead = dataclass_replace(bead, material_mm3=sweep.nominal_volume(lo, hi))
                 else:
@@ -264,7 +311,7 @@ class MaterialLedger:
         self.maximum_collision_margin_mm = max(
             self.maximum_collision_margin_mm,
             (math.hypot(bead.width_mm, bead.height_mm)
-             + max(bead.width_mm, bead.height_mm)) / 2 + 5e-7,
+             + max(bead.width_mm, bead.height_mm)) / 2 + bead.curve_error_mm + 5e-7,
         )
         minimum, maximum = self._bead_bounds(bead)
         cells = self._cell_range(minimum, maximum)
@@ -274,7 +321,7 @@ class MaterialLedger:
                     self._cells.setdefault((bead.link_id, x, y, z), []).append(index)
 
     def _bead_bounds(self, bead: DepositedBead) -> tuple[Point3, Point3]:
-        pad = (math.hypot(bead.width_mm, bead.height_mm) / 2,) * 3
+        pad = (math.hypot(bead.width_mm, bead.height_mm) / 2+bead.curve_error_mm,) * 3
         minimum = tuple(min(bead.start_link_mm[i], bead.end_link_mm[i]) - pad[i]
                         for i in range(3))
         maximum = tuple(max(bead.start_link_mm[i], bead.end_link_mm[i]) + pad[i]

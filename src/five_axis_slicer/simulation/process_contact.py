@@ -48,7 +48,7 @@ def _allows_bottom_contact(validator: MotionValidator, tool: SceneInstance,
         tool_from_link = world_from_tool.inverse() @ fk[bead.link_id]
         if bead.sweep is not None:
             top = tool_from_link.translation[2] + bead.sweep.support_bound(
-                tool_from_link.rotation[2], bead.u_start, bead.u_end)
+                tool_from_link.rotation[2], bead.u_start, bead.u_end) + bead.curve_error_mm
         else:
             local = tool_from_link @ bead.T_link_from_bead()
             half = tuple(value / 2 for value in bead.collision_geometry().dimensions_mm)

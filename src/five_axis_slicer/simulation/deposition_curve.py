@@ -116,6 +116,19 @@ class DepositionCurveSampler:
         delta = {axis: b[axis] - a[axis] for axis in known}
         return a, delta
 
+    def certify_interval(self, start: Mapping[str, float], end: Mapping[str, float],
+                         heights_mm: tuple[float, float], lo: float, hi: float) -> DepositionCurve:
+        """One original-command interval; derivatives retain the original u scale."""
+        if not 0 <= lo < hi <= 1:
+            raise ValueError("invalid deposition curve parameter interval")
+        a, delta = self._inputs(start, end, heights_mm, 1, 1, 1)
+        width = hi-lo
+        omega = sum(abs(delta[j.joint_id]) for j in (*self.tool, *self.workpiece)
+                    if j.joint_type == "rotary")
+        error = self._second_bound(a, delta, heights_mm, lo, hi)*width**2/8
+        return DepositionCurve(tuple(self._knot(u, a, delta, heights_mm) for u in (lo, hi)),
+            (CurveInterval(lo, hi, error, omega**2*width**2/8),))
+
     def _knot(self, u: float, start: Mapping[str, float], delta: Mapping[str, float],
               heights: tuple[float, float]) -> CurveKnot:
         fk = self.machine.forward_kinematics({axis: value + u * delta[axis]

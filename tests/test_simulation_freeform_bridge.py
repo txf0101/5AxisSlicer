@@ -30,7 +30,7 @@ def test_complete_nc_includes_station_routes_and_material_births(freeform_case, 
     assert job.source.nc_sha256 == hashlib.sha256(result.gcode.encode()).hexdigest()
     assert "initial_axes_assumed_from_first_nc_move" in job.source.unresolved
     assert "service_extrusion_not_in_part_history" in job.source.unresolved
-    assert "rotary_deposition_centerline_chord_unqualified" in job.source.unresolved
+    assert "rotary_deposition_centerline_chord_unqualified" not in job.source.unresolved
     assert "event_order_unknown" not in job.source.unresolved
     for index, (move, segment, deposit, location) in enumerate(zip(
             moves, job.segments, job.deposit_steps, job.source.locations, strict=True)):
@@ -44,7 +44,7 @@ def test_complete_nc_includes_station_routes_and_material_births(freeform_case, 
         elif move.point.point_type == "deposition":
             assert deposit is not None
             assert deposit.segment_index == index
-            assert deposit.geometry_version == 'rounded_ruled_v3'
+            assert deposit.geometry_version == ('rounded_curve_v4' if move.extrusion_mm > 0 else 'rounded_ruled_v3')
             assert deposit.material_mm3 == pytest.approx(
                 move.extrusion_mm * filament_area_mm2(GENERIC_NOZZLE_0_4))
         else:

@@ -64,6 +64,23 @@ def test_changing_normal_retains_volume_in_nominal_solid():
     assert rounded_bead_solid(bead).Volume(1e-10) == pytest.approx(bead.sweep.volume(), abs=1e-8)
 
 
+def test_curved_boundary_error_blocks_near_overlap_and_gap_but_keeps_robust_witness():
+    bead, profile = replace(_bead(), curve_error_mm=0.02), _nozzle()
+    material = CollisionBody(bead.bead_id, 'w', 'workpiece', bead.collision_geometry(),
+                            replace(bead.T_link_from_bead(), target_frame='machine'))
+    def query(z):
+        tool = CollisionBody('nozzle', 'tool', 'tool', nozzle_collision_geometry(profile),
+            RigidTransform.from_translation((0, 0, z), source_frame='nozzle', target_frame='machine'))
+        return NominalMaterialBackend(FCLStaticBackend(), 'nozzle', profile, bead).query(tool, material)
+    assert query(-0.001).classification == 'indeterminate'
+    assert query(0.01).classification == 'indeterminate'
+    assert query(0.05).classification == 'separated'
+    robust = query(-0.08)
+    assert robust.classification == 'collision'
+    assert robust.reason == 'nominal_curve_robust_overlap_ball'
+    assert robust.contact_point_machine_mm is not None
+
+
 def test_json_list_endpoints_are_owned_immutable_cache_keys():
     start, end = [-1, 0, -0.1], [1, 0, -0.1]
     step = DepositStep(0, start, end, 'w', 'l', 'extrude', 0.2, 0.5, 0.2,
@@ -105,7 +122,7 @@ def test_service_routes_saved_nozzle_and_history_to_nominal_backend(tmp_path):
     assert result.report.outcome == 'collision'
     assert {'nozzle_orifice_solid_proxy', 'nozzle_profile_unmeasured'}.issubset(
         result.report.unknown_items)
-    assert 'occt-7.8-nominal-material-v2' in result.report.backend_id
+    assert 'occt-7.8-nominal-material-v3' in result.report.backend_id
     assert any(e.kind == 'collision' and e.segment_index == 1 and e.nc_line == 12
                for e in result.report.events)
     save_result(tmp_path, result, machine, geometry)

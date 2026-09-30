@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -14,6 +15,8 @@ from ..manufacturing.machine import MachineProfile
 from .contracts import SimulationReport, SimulationScene, SimulationSource
 from .geometry import CollisionGeometry
 from .material import DepositStep
+from .bead_geometry import BeadSweep
+from .curved_deposit import CurvedDepositCell
 from .service import SimulationResult, SimulationSegment, input_key
 
 
@@ -180,11 +183,21 @@ def _segment_from_json(item: Mapping[str, Any]) -> SimulationSegment:
 
 
 def _deposit_json(item: DepositStep | None) -> dict[str, Any] | None:
-    return None if item is None else {name: getattr(item, name) for name in item.__dataclass_fields__}
+    if item is None:
+        return None
+    payload = asdict(item)
+    if not item.curve_cells:
+        payload.pop("curve_cells")
+    return payload
 
 
 def _deposit_from_json(item: Mapping[str, Any] | None) -> DepositStep | None:
-    return None if item is None else DepositStep(**item)
+    if item is None:
+        return None
+    payload = dict(item)
+    payload["curve_cells"] = tuple(CurvedDepositCell(row["lo"], row["hi"],
+        BeadSweep(**row["sweep"]), row["geometry_error_mm"]) for row in payload.get("curve_cells", ()))
+    return DepositStep(**payload)
 
 
 def _geometry_json(item: CollisionGeometry) -> dict[str, Any]:

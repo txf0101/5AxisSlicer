@@ -7,8 +7,8 @@ import json
 import math
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
-from typing import Callable, Mapping
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Callable, Mapping
 
 from ..manufacturing.machine import MachineProfile
 from .contracts import SimulationEvent, SimulationReport, SimulationScene, SimulationSource
@@ -597,11 +597,20 @@ def input_key(scene: SimulationScene, profile: MachineProfile, source: Simulatio
                      for item in segments],
         "geometries": shape_fingerprints,
         "deposit_steps": [
-            None if item is None else {name: getattr(item, name)
-                                       for name in item.__dataclass_fields__
-                                       if name != "normal_link" or item.normal_link is not None}
+            _deposit_key(item)
             for item in deposit_steps
         ],
         "clearance_mm": clearance_mm,
     }
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _deposit_key(item: DepositStep | None) -> dict[str, Any] | None:
+    if item is None:
+        return None
+    payload = asdict(item)
+    if item.normal_link is None:
+        payload.pop("normal_link")
+    if not item.curve_cells:
+        payload.pop("curve_cells")
+    return payload
