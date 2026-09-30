@@ -58,11 +58,10 @@ def test_touch_is_unknown_positive_overlap_is_collision_and_gap_is_separate():
     assert backend.query(separate, material).classification == 'separated'
 
 
-def test_unsupported_changing_normal_cannot_become_clear_or_hard_collision():
+def test_changing_normal_retains_volume_in_nominal_solid():
     bead = _bead()
     bead = replace(bead, sweep=replace(bead.sweep, end_normal=(0.2, 0, 1)))
-    with pytest.raises(ValueError, match='changing endpoint normals'):
-        rounded_bead_solid(bead)
+    assert rounded_bead_solid(bead).Volume(1e-10) == pytest.approx(bead.sweep.volume(), abs=1e-8)
 
 
 def test_json_list_endpoints_are_owned_immutable_cache_keys():
@@ -106,7 +105,7 @@ def test_service_routes_saved_nozzle_and_history_to_nominal_backend(tmp_path):
     assert result.report.outcome == 'collision'
     assert {'nozzle_orifice_solid_proxy', 'nozzle_profile_unmeasured'}.issubset(
         result.report.unknown_items)
-    assert 'occt-7.8-nominal-material-v1' in result.report.backend_id
+    assert 'occt-7.8-nominal-material-v2' in result.report.backend_id
     assert any(e.kind == 'collision' and e.segment_index == 1 and e.nc_line == 12
                for e in result.report.events)
     save_result(tmp_path, result, machine, geometry)

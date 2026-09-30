@@ -55,7 +55,7 @@ class DepositStep:
                 raise ValueError("invalid start deposition dimensions")
         if self.start_normal_link is not None:
             object.__setattr__(self, "start_normal_link", _checked_normal(self.start_normal_link))
-        if self.geometry_version not in {"box_v1", "rounded_ruled_v2"}:
+        if self.geometry_version not in {"box_v1", "rounded_ruled_v2", "rounded_ruled_v3"}:
             raise ValueError("unsupported deposited geometry version")
 
 
@@ -205,9 +205,12 @@ class MaterialLedger:
                 sweep, lo, hi,
             )
             if sweep is not None and (count > 1 or up_to_u < 1):
-                geometry = bead.collision_geometry()
-                bead = dataclass_replace(bead, material_mm3=mesh_volume(
-                    geometry.vertices_mm, geometry.triangles))
+                if step.geometry_version == "rounded_ruled_v3":
+                    bead = dataclass_replace(bead, material_mm3=sweep.nominal_volume(lo, hi))
+                else:
+                    geometry = bead.collision_geometry()
+                    bead = dataclass_replace(bead, material_mm3=mesh_volume(
+                        geometry.vertices_mm, geometry.triangles))
             self._beads.append(bead)
             self._index(bead, len(self._beads) - 1)
             created.append(bead)
@@ -386,7 +389,8 @@ def _step_sweep(step: DepositStep) -> BeadSweep | None:
         return None
     if step.normal_link is None:
         raise ValueError("rounded deposition requires endpoint layer normals")
-    return BeadSweep.fitted(
+    fitter = BeadSweep.fitted_nominal if step.geometry_version == "rounded_ruled_v3" else BeadSweep.fitted
+    return fitter(
         step.start_link_mm, step.end_link_mm,
         (step.start_width_mm or step.width_mm, step.width_mm),
         (step.start_height_mm or step.height_mm, step.height_mm),

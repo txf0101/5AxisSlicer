@@ -107,7 +107,7 @@ def _motion_and_material(moves: tuple[NCMove, ...], machine: MachineProfile,
             assert machine.workpiece_link_id is not None
             step = DepositStep(index, a, b, machine.workpiece_link_id, point.layer_id, "extrude",
                 move.extrusion_mm * area, point.bead_width_mm, point.layer_height_mm, n1,
-                w0, h0, n0, "rounded_ruled_v2")
+                w0, h0, n0, "rounded_ruled_v3")
         deposits.append(step)
         previous, prior_point = move.positions, point
     return tuple(segments), tuple(deposits)

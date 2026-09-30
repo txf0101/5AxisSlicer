@@ -44,6 +44,7 @@ def test_complete_nc_includes_station_routes_and_material_births(freeform_case, 
         elif move.point.point_type == "deposition":
             assert deposit is not None
             assert deposit.segment_index == index
+            assert deposit.geometry_version == 'rounded_ruled_v3'
             assert deposit.material_mm3 == pytest.approx(
                 move.extrusion_mm * filament_area_mm2(GENERIC_NOZZLE_0_4))
         else:

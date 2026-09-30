@@ -17,6 +17,7 @@ from ..manufacturing.coordinates import RigidTransform
 from ..manufacturing.resources import NozzleProfile
 from .geometry import CollisionBody
 from .material import DepositedBead
+from .rounded_loft import rounded_ruled_solid
 from .static_collision import CollisionBackend, StaticQuery
 
 DISTANCE_TOLERANCE_MM = 1e-7
@@ -26,7 +27,7 @@ OVERLAP_TOLERANCE_MM3 = 1e-9
 class NominalMaterialBackend:
     """Scoped to one material pair; preserves the shared FCL broad query cache."""
 
-    backend_id = "occt-7.8-nominal-material-v1"
+    backend_id = "occt-7.8-nominal-material-v2"
 
     def __init__(self, base: CollisionBackend, nozzle_id: str,
                  profile: NozzleProfile, bead: DepositedBead) -> None:
@@ -56,7 +57,7 @@ class NominalMaterialBackend:
             common = tool.intersect(material)
             if not common.isValid():
                 raise ValueError("nominal solid intersection invalid")
-            volume = sum(s.Volume() for s in common.Solids())
+            volume = sum(s.Volume(1e-10) for s in common.Solids())
             if volume > OVERLAP_TOLERANCE_MM3:
                 point = common.Center().toTuple()
                 return StaticQuery("collision", 0, DISTANCE_TOLERANCE_MM,
@@ -97,6 +98,9 @@ def rounded_bead_solid(bead: DepositedBead) -> Any:
         raise ValueError("legacy bead has no nominal rounded definition")
     n0, n1 = np.asarray(sweep.start_normal), np.asarray(sweep.end_normal)
     n0, n1 = n0 / np.linalg.norm(n0), n1 / np.linalg.norm(n1)
+    if sweep.nominal_material_mm3 is not None or np.linalg.norm(n0-n1) > 1e-8:
+        return moved(rounded_ruled_solid(sweep, bead.u_start, bead.u_end),
+                     bead.T_link_from_bead().inverse())
     correction = sweep.nominal_width_adjustment()
     vector = np.asarray(sweep.end_mm) - np.asarray(sweep.start_mm)
     length = float(np.linalg.norm(vector))

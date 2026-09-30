@@ -10,6 +10,7 @@ import numpy as np
 
 from ..manufacturing.coordinates import RigidTransform
 from .geometry import CollisionGeometry, Point3, Triangle
+from .rounded_volume import ruled_round_volume, volume_width_correction
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +25,7 @@ class BeadSweep:
     end_normal: Point3
     width_adjust_mm: float
     arc_segments: int = 16
+    nominal_material_mm3: float | None = None
 
     def __post_init__(self) -> None:
         # JSON endpoints arrive as lists; immutable cache keys retain no aliases.
@@ -77,6 +79,19 @@ class BeadSweep:
             rings.append(y[:, None] * lateral + z[:, None] * n)
         return rings[0], rings[1]
 
+    @classmethod
+    def fitted_nominal(cls, start: Point3, end: Point3, widths: tuple[float, float],
+                       heights: tuple[float, float], normals: tuple[Point3, Point3],
+                       material_mm3: float, *, arc_segments: int = 16) -> BeadSweep:
+        if arc_segments < 4 or min(*heights, *widths) <= 0:
+            raise ValueError("invalid nominal rounded section dimensions")
+        if min(widths[i]-heights[i] for i in range(2)) < -1e-9:
+            raise ValueError("rounded bead width is smaller than layer thickness")
+        vector: Point3 = tuple(b-a for a, b in zip(start, end))  # type: ignore[assignment]
+        correction = volume_width_correction(vector, widths, heights, normals, material_mm3)
+        return cls(start, end, widths[0], heights[0], widths[1], heights[1],
+                   *normals, correction, arc_segments, material_mm3)
+
     def volume(self, delta: float | None = None) -> float:
         a, b = self.rings(delta)
         vector = np.asarray(self.end_mm) - np.asarray(self.start_mm)
@@ -84,26 +99,23 @@ class BeadSweep:
         return mesh_volume(vertices, triangles)
 
     def nominal_width_adjustment(self) -> float:
-        n0, n1 = _unit(np.asarray(self.start_normal)), _unit(np.asarray(self.end_normal))
-        if float(np.linalg.norm(n0 - n1)) > 1e-8:
-            raise ValueError("changing endpoint normals require a separate solid proof")
-        vector = np.asarray(self.end_mm) - np.asarray(self.start_mm)
-        lateral = _unit(np.cross(n0, _unit(vector)))
-        projected_length = float(vector @ np.cross(lateral, n0))
-        h0, h1, w0, w1 = (self.start_height_mm, self.end_height_mm,
-                          self.start_width_mm, self.end_width_mm)
-        mean_wh = (2*w0*h0 + w0*h1 + w1*h0 + 2*w1*h1) / 6
-        mean_h2 = (h0*h0 + h0*h1 + h1*h1) / 3
-        base = projected_length * (mean_wh - (1 - math.pi/4) * mean_h2)
-        correction = (self.volume() - base) / (projected_length * (h0+h1)/2)
-        if min(w0 + correction - h0, w1 + correction - h1) < 0:
-            raise ValueError("nominal round section cannot preserve material volume")
-        return correction
+        vector: Point3 = tuple(b-a for a, b in zip(self.start_mm, self.end_mm))  # type: ignore[assignment]
+        return volume_width_correction(vector, (self.start_width_mm, self.end_width_mm),
+            (self.start_height_mm, self.end_height_mm), (self.start_normal, self.end_normal),
+            self.volume() if self.nominal_material_mm3 is None else self.nominal_material_mm3)
+
+    def nominal_volume(self, lo: float = 0, hi: float = 1) -> float:
+        correction = self.nominal_width_adjustment()
+        vector: Point3 = tuple(b-a for a, b in zip(self.start_mm, self.end_mm))  # type: ignore[assignment]
+        return ruled_round_volume(vector,
+            (self.start_width_mm+correction, self.end_width_mm+correction),
+            (self.start_height_mm, self.end_height_mm), (self.start_normal, self.end_normal), lo, hi)
 
     def support_bound(self, direction: Point3, lo: float, hi: float) -> float:
         """Upper support of the continuous rounded loft in link coordinates."""
         d = np.asarray(direction)
         tangent = _unit(np.asarray(self.end_mm) - np.asarray(self.start_mm))
+        correction = max(self.width_adjust_mm, self.nominal_width_adjustment())
         supports = []
         for center, width, height, normal in (
             (self.start_mm, self.start_width_mm, self.start_height_mm, self.start_normal),
@@ -113,7 +125,7 @@ class BeadSweep:
             lateral = _unit(np.cross(n, tangent))
             side, thickness = float(d @ lateral), float(d @ n)
             supports.append(float(d @ np.asarray(center))
-                            + abs(side) * (width + self.width_adjust_mm - height) / 2
+                            + abs(side) * (width + correction - height) / 2
                             + height / 2 * math.hypot(side, thickness))
         return max((1 - u) * supports[0] + u * supports[1] for u in (lo, hi))
 
@@ -134,11 +146,8 @@ class BeadSweep:
         # surface. Keep that geometric error independently of time subdivision.
         edge_change = (b - np.roll(b, -1, axis=0)) - (a - np.roll(a, -1, axis=0))
         error += float(np.linalg.norm(edge_change, axis=1).max()) / 4
-        if np.linalg.norm(_unit(np.asarray(self.start_normal))
-                          - _unit(np.asarray(self.end_normal))) <= 1e-8:
-            # Polygon and circular caps require slightly different width fits.
-            # The mesh bounds include that displacement as well as chord error.
-            error += abs(self.width_adjust_mm - self.nominal_width_adjustment()) / 2
+        # The circular and polygonal volume fits differ even when normals change.
+        error += abs(self.width_adjust_mm - self.nominal_width_adjustment()) / 2
         return CollisionGeometry("mesh", vertices_mm=vertices, triangles=faces,
                                  approximation_mm=error)
 
