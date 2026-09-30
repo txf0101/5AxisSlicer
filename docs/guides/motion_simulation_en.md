@@ -82,3 +82,10 @@ Material volume follows the actual relative E commands. Layer thickness follows 
 New Freeform jobs use `rounded_ruled_v3`: NC material volume is fitted to the nominal rounded mother solid. Substeps and partial replay use analytic cuts of that same mother. The mesh is a screening proxy with an error bound. Solid refinement uses adaptive mass integration; invalid or self-intersecting mothers remain indeterminate. Existing `rounded_ruled_v2` jobs keep their saved version and must be rebuilt to use the new model.
 
 The current material history still uses a straight bead between FK endpoint centers. New jobs with rotary deposition explicitly retain `rotary_deposition_centerline_chord_unqualified`; the actual deposited curve and its error bound remain to be integrated. Logo witnesses show about 5 mm of arc/chord deviation, so these jobs cannot yet establish complete material geometry or collision acceptance.
+
+
+## Preparing a long replay seek (2026-10-01)
+
+When a seek requires material history that has not been built, the page shows its preparation progress and keeps the previous complete view. The selected position appears when preparation finishes. Use **Cancel seek** to return to the previous position. A later seek reuses the prepared cache. Playback pauses during preparation.
+
+Preparation includes every original material command before the selected position. Its progress is separate from collision verification. One complex curved command and final mesh assembly can still take time. Paths, NC and saved collision reports remain unchanged; video frames continue to contain complete chronological material.
