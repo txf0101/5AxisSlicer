@@ -30,6 +30,7 @@ def test_complete_nc_includes_station_routes_and_material_births(freeform_case, 
     assert job.source.nc_sha256 == hashlib.sha256(result.gcode.encode()).hexdigest()
     assert "initial_axes_assumed_from_first_nc_move" in job.source.unresolved
     assert "service_extrusion_not_in_part_history" in job.source.unresolved
+    assert "rotary_deposition_centerline_chord_unqualified" in job.source.unresolved
     assert "event_order_unknown" not in job.source.unresolved
     for index, (move, segment, deposit, location) in enumerate(zip(
             moves, job.segments, job.deposit_steps, job.source.locations, strict=True)):

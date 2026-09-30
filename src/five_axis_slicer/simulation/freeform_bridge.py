@@ -45,7 +45,7 @@ def job_from_freeform_nc(path: GeneratedToolpath, trajectory: MachineAxisTraject
     moves = spatial_moves(nc_text, path, machine)
     if not moves or machine.tool_link_id is None or machine.workpiece_link_id is None:
         raise ValueError("Freeform simulation requires complete tool and workpiece links")
-    source = _source(path, trajectory, controller, nc_text, moves)
+    source = _source(path, trajectory, controller, nc_text, moves, machine)
     radius = next((s.diameter_mm / 2 for s in machine.build_surfaces
                    if s.shape == "circle" and s.diameter_mm is not None), 75.0)
     segments, deposits = _motion_and_material(moves, machine, trajectory.tool_length_mm, nozzle)
@@ -56,10 +56,19 @@ def job_from_freeform_nc(path: GeneratedToolpath, trajectory: MachineAxisTraject
 
 
 def _source(path: GeneratedToolpath, trajectory: MachineAxisTrajectory,
-            controller: ControllerProfile, text: str, moves: tuple[NCMove, ...]) -> SimulationSource:
+            controller: ControllerProfile, text: str, moves: tuple[NCMove, ...],
+            machine: MachineProfile) -> SimulationSource:
     base = generated_source(path, trajectory, initial_positions=moves[0].positions)
     issues = [item for item in base.unresolved if item != "event_order_unknown"]
     issues.extend(("initial_axes_assumed_from_first_nc_move", "service_extrusion_not_in_part_history"))
+    rotary = tuple(j.joint_id for j in machine.joints if j.joint_type == "rotary")
+    if any(move.point is not None and move.point.point_type == "deposition"
+           and move.extrusion_mm > 0
+           and any(before.positions[axis] != move.positions[axis] for axis in rotary)
+           for before, move in zip(moves, moves[1:])):
+        # FK endpoints do not describe the deposited curve during rotary motion.
+        # Preserve this gap until that curve and its approximation bound exist.
+        issues.append("rotary_deposition_centerline_chord_unqualified")
     issues.extend(controller.qualification_issues)
     return replace(base, kind="imported_nc", source_sha256=hashlib.sha256(text.encode()).hexdigest(),
         nc_sha256=hashlib.sha256(text.encode()).hexdigest(), time_grade="geometry_only",
