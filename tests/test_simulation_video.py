@@ -237,6 +237,8 @@ def test_desktop_material_partial_rewind_highlight_and_jog(tmp_path, monkeypatch
         view.highlight(expected[0].bead_id)
         assert actor.GetProperty().GetColor() == pytest.approx((1, 0.25, 0.18))
         page.slider.setValue(1000)
+        assert page.material_preparation.timer.isActive()
+        page.material_preparation._tick()
         complete_count = view.bead_count
         page.slider.setValue(0)
         assert assembly.GetParts().GetNumberOfItems() == view.bead_count == 0

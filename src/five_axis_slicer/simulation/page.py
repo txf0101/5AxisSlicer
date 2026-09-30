@@ -27,6 +27,7 @@ from .page_layout import build_inputs, build_page_layout
 from .repair_page import SimulationRepairPanel
 from .replay_render import _vtk_actor, _vtk_matrix
 from .replay_material import MaterialReplayView
+from .replay_preparation import ReplayPreparation
 from .service import ReplayCursor, SimulationJobOwner, SimulationResult
 from .video_page import SimulationVideoPanel
 
@@ -91,6 +92,7 @@ class SimulationPage(QWidget):
         self._jog_positions: dict[str, float] = {}
         self._edited = False
         self.language = language
+        self.material_preparation = ReplayPreparation(self)
         self._build_ui(enable_vtk)
         self.play_timer = QTimer(self)
         self.play_timer.setInterval(50)
@@ -147,6 +149,7 @@ class SimulationPage(QWidget):
         playback.addWidget(self.position_label)
         layout.addWidget(self.slider)
         layout.addLayout(playback)
+        self.material_preparation.build(layout)
         self.events = QListWidget(self)
         self.events.setMaximumHeight(110)
         self.events.itemClicked.connect(self._focus_event)
@@ -309,6 +312,7 @@ class SimulationPage(QWidget):
         return self.state_json()
 
     def shutdown(self, timeout_ms: int = 100) -> bool:
+        self.material_preparation.stop()
         self.play_timer.stop()
         self.owner.cancel()
         video_stopped = self.video.shutdown(timeout_ms)
@@ -425,21 +429,9 @@ class SimulationPage(QWidget):
     def _seek_slider(self, value: int) -> None:
         if self.cursor is None:
             return
-        pose = self.cursor.seek(value / 1000)
-        index = min(int(self.cursor.position), len(self.cursor.result.segments) - 1)
-        line = self.cursor.result.segments[index].nc_line
-        axes = " ".join(f"{key}={position:.3f}" for key, position
-                        in sorted(pose.joint_positions.items()))
-        self._update_actors(pose.instance_transforms, pose.joint_positions)
-        material_count = (self._material_view.bead_count if self._material_view is not None
-                          else len(self.cursor.material_at_position()))
-        self.position_label.setText(sim_text(
-            self.language, "replay", index=index, line=line or "?",
-            material=material_count, axes=axes,
-        ))
-        focused = self.cursor.focused_events()
-        if focused:
-            self.events.setCurrentRow(self.cursor.result.report.events.index(focused[0]))
+        if self.material_preparation.request(value):
+            return
+        self.material_preparation.finish_seek(value)
 
     def _step(self, delta: int) -> None:
         if self.cursor is not None:
@@ -447,6 +439,8 @@ class SimulationPage(QWidget):
                                          len(self.cursor.result.segments)) * 1000))
 
     def _toggle_play(self) -> None:
+        if self.material_preparation.timer.isActive():
+            return
         if self.play_timer.isActive():
             self.play_timer.stop()
             self.play_button.setText(sim_text(self.language, "play"))
@@ -508,6 +502,7 @@ class SimulationPage(QWidget):
             self._vtk_view.GetRenderWindow().Render()
 
     def _build_actors(self) -> None:
+        self.material_preparation.stop()
         if self._renderer is None or self.job is None:
             return
         self._renderer.RemoveAllViewProps()
@@ -562,6 +557,7 @@ class SimulationPage(QWidget):
             "outcome": self.result.report.outcome if self.result is not None else None,
             "events": self.result.report.collision_events if self.result is not None else 0,
             "position": self.cursor.position if self.cursor is not None else 0,
+            "material_preparing": self.material_preparation.timer.isActive(),
             "stale": self.result is not None and (
                 self._edited or self.result.report.tolerance_mm != self.clearance.value()
             ),

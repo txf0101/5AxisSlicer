@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any, Mapping
+import time
 
 from ..manufacturing.machine import MachineProfile
 from .material import DepositStep, DepositedBead, MaterialLedger
@@ -40,12 +41,7 @@ class MaterialReplayView:
             assembly.RemovePart(actor)
         self.partial_actors.clear()
         completed = min(int(position), len(self.result.segments))
-        for index in range(self.built_steps, completed):
-            step = self._step(index)
-            if step is not None:
-                self._append_complete(self.ledger.apply(step))
-            self.checkpoints.append(self.ledger.checkpoint())
-        self.built_steps = max(self.built_steps, completed)
+        self.prepare_cache(completed)
         self.completed_steps = completed
         for link, batches in self.batches.items():
             for batch in batches:
@@ -60,6 +56,23 @@ class MaterialReplayView:
         for link, assembly in self.assemblies.items():
             assembly.SetUserMatrix(_vtk_matrix(transforms[link]))
         self.highlight(self.selected_bead)
+
+    def prepare_cache(self, completed: int, *, budget_s: float | None = None) -> bool:
+        """Build original commands without changing the displayed replay position.
+
+        A budget yields between commands; a single curved command is indivisible.
+        Video callers omit the budget and retain synchronous complete frames.
+        """
+        began = time.monotonic()
+        for index in range(self.built_steps, min(completed, len(self.result.segments))):
+            step = self._step(index)
+            if step is not None:
+                self._append_complete(self.ledger.apply(step))
+            self.checkpoints.append(self.ledger.checkpoint())
+            self.built_steps = index+1
+            if budget_s is not None and time.monotonic()-began >= budget_s:
+                break
+        return self.built_steps >= completed
 
     def highlight(self, bead_id: str | None) -> None:
         self.selected_bead = bead_id

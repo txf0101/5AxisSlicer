@@ -82,3 +82,22 @@ def test_box_mesh_normals_follow_bead_rotation():
     normals = vtk_to_numpy(original.GetOutput().GetPointData().GetNormals())
     actual = vtk_to_numpy(_bead_mesh(bead).GetPointData().GetNormals())
     assert actual == pytest.approx(normals @ np.asarray(bead.T_link_from_bead().rotation).T)
+
+
+def test_preparation_yields_without_changing_visible_history(monkeypatch):
+    from vtkmodules.vtkRenderingCore import vtkRenderer
+
+    result, profile, _ = _result()
+    steps = tuple(DepositStep(i, (i, 0, 0), (i+0.5, 0, 0), profile.workpiece_link_id,
+        "L0", "extrude", .05, .5, .3) for i in range(3))
+    result = replace(result, segments=(result.segments[0],)*3, deposit_steps=steps)
+    view = MaterialReplayView(result, profile, vtkRenderer())
+    assert not view.prepare_cache(3, budget_s=0)
+    assert view.built_steps == 1
+    assert view.completed_steps == view.bead_count == 0
+    view.update(0, {})
+    assert view.assemblies[profile.workpiece_link_id].GetParts().GetNumberOfItems() == 0
+    assert view.prepare_cache(3)
+    monkeypatch.setattr(view.ledger, "apply", lambda _step: pytest.fail("prepared history rebuilt"))
+    view.update(3, {})
+    assert view.bead_count == 3
