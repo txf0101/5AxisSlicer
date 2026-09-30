@@ -4,7 +4,11 @@ This guide covers the offline reference implementation through steps 3–14. A r
 
 ## Open, check, and locate an event
 
-Open **Motion simulation** from the **Slicing** menu and load `simulation_job.json`. Review each part's link, role, and offset; jog one axis at a time to check its direction. Save changed bindings as a new job and run **Check**. The event list names the pair, segment and NC line. Click an event to seek; the slider, Play/Pause and single step use the same cursor. Changing geometry, bindings, clearance or the path makes the previous report stale. Camera motion and replay speed leave the collision result unchanged.
+After **Generate** in the Tube workbench, click **Motion Simulation (Illustrative)** below the path preview controls. The current operation's axis trajectory, tool length, and deposition dimensions are passed to a nominal nozzle, carriage, table, and base. The illustrative TCP is placed at the recorded distance below the tool mount. The page opens and starts the check automatically. **Back to Tube slicing** returns to the operation. Regenerate the path after changing operation or setup inputs.
+
+For long paths, this shortcut checks up to 256 segments in windows spread from the beginning through the end. The page states the selected count and fraction. Other moves and material deposited between windows remain unchecked. “Selected segment coverage” in the report applies only to that sample. The job and result are saved under the system temporary directory's `5AxisSclicer/simulation_sessions/` folder; save a copy if you need to keep them. Nominal geometry, unmeasured TCP, and omitted motion remain qualification gaps, so an `indeterminate` report cannot release the real machine.
+
+Open **Machine Motion Simulation** from the **Tools** menu and load `simulation_job.json`. Review each part's link, role, and offset; jog one axis at a time to check its direction. Save changed bindings as a new job and run **Check**. The event list names the pair, segment and NC line. Click an event to seek; the slider, Play/Pause and single step use the same cursor. Changing geometry, bindings, clearance or the path makes the previous report stale. Camera motion and replay speed leave the collision result unchanged.
 
 ![Native VTK view and collision event](assets/motion_simulation/ui_en_1280x720_top.png)
 
@@ -12,7 +16,7 @@ The [analytic sample job](assets/motion_simulation/analytic_collision_job.json) 
 
 ## No machine assets: illustrative setup
 
-Use **Create illustrative machine** after loading a source job with axis motion. Enter the simplified nozzle, carriage, table and base dimensions; a workpiece STL is optional. The generated job saves its dimensions, source and asset hashes. It is useful for quick model iteration. Its `nominal_unverified` setup and `default_unmeasured` TCP keep the result indeterminate for real machine release.
+Use **Create illustrative machine** after loading a source job with axis motion. Enter the simplified nozzle, carriage, table and base dimensions; a workpiece STL is optional. The generated job saves its dimensions, source and asset hashes. It is useful for quick model iteration. A standalone illustrative job puts the default TCP at the tool link origin; the Tube shortcut uses the recorded tool length. Neither TCP is measured. The `nominal_unverified` setup and `default_unmeasured` TCP keep the result indeterminate for real machine release.
 
 ## Correction candidates
 
@@ -36,3 +40,29 @@ The HTTP adapter provides `/simulation/video/export`, `/simulation/video/state`,
 ## Qualification and limits
 
 The B01–B16 checks use analytic cases and the supported offline NC dialect. Existing tube, emblem, fan and impeller products have path and NC evidence, but their full measured machine bindings are unavailable. The report does not prove controller behavior, machine dynamics, material bead shape or on-machine clearance.
+
+## Process contact correction (2026-09-29)
+
+New illustrative jobs distinguish nominal nozzle end-face tangency during extrusion and report its interval count separately. Side/upper-body penetration and coplanar travel remain checked. Approach/departure tangency is permitted only at one endpoint with a whole-interval non-penetration proof. Rotary intervals and unproven tangency retain the ordinary checks. Bead approximation remains an explicit qualification gap. Tube bead thickness follows the nozzle axis, consistent with the TCP half-height offset.
+
+Existing jobs and results are preserved. Recreate the illustrative job from the current slicing result to use the updated model and policy; reopening an old result displays its historical conclusion. Neither the policy nor the default nozzle supplies measured machine calibration.
+
+### Counts and validation scope
+
+**Refined review (SIM09H):** All 564 flagged descending segments retain a positive solid intersection at their landing endpoint under the project's nominal nozzle and variable rounded bead model. Review landing positions and seam order; increasing the intermediate lift does not remove endpoint contact. Extrusion alarms also include geometry-model differences. Full-segment refinement of 24 selected object pairs found seven separated, 16 colliding, and one indeterminate. This diagnosis does not replace the full report below, and a clear static sample does not establish interval clearance. See the [refined review and action list](../reviews/2026-09-29_simulation_refined_geometry_review.md).
+
+The end-face process contact count represents pair intervals satisfying the allowance policy, not distinct physical contacts or hard collisions. Read collision events, unresolved material intervals, and allowed contact intervals separately. Zero collision events with unresolved items still means an indeterminate result.
+
+SIM09F passed 83 automated regression tests and checks of 321 reference segments. SIM09G then recomputed all 91,516 segments with complete deposition history on 2026-09-29: 17,214 collision events across 5,396 path segments, 1,282,081 allowed end-face process contact intervals, and 9,383,092 unresolved material intervals. The old report's 485,803 collision events no longer describe the current result. The outcome remains **Review / Collision found**, with illustrative nozzle geometry, approximate beads, and unmeasured TCP limitations.
+
+Real desktop clicks verified regeneration, the illustrative simulation shortcut, return to Tube, event seeking, play/pause/stepping, check cancellation, reopening the full result, and Chinese/English switching. A stale replay position after changing jobs was fixed; 15 relevant regression tests passed. The full result reaches segment 91,515 (zero-based), with 86,718 deposited material elements. See the [SIM09G review](../reviews/2026-09-29_simulation_full_gui_review.md) for current screenshots and evidence. The older screenshots and three window-size checks above are not new size-validation evidence.
+
+To use the new policy, regenerate a valid path for the current Tube operation, click **Motion Simulation (Illustrative)**, wait for the new check, and review collisions, process contact, and unresolved counts. Reopening an old result does not recompute it or update its historical conclusion.
+
+The shortcut currently creates a quick sampled job: 256/91,516 segments (0.28%) in this example. Its seven collision events do not represent the full path. Full checks require every original segment and the complete deposition history. This full run used the shared simulation service through an eight-process, 32-chunk script; the desktop **Check** button does not yet use that parallel execution. To inspect the completed full report, click **Reopen result** and select `docs/reviews/evidence/2026-09-29_sim_full_gui/full/simulation_results` inside the project. Read quick and full results separately; interpret “selected segment coverage 100%” together with the original segment count.
+
+## Selected nozzle and deposited geometry (2026-09-30, work in progress)
+
+New Tube jobs use the complete R-Z outer profile of the selected Setup nozzle. Rounded beads retain both endpoint widths, layer thicknesses and thickness directions, while fitting the commanded material volume. Partial replay clips the same parent geometry. Existing jobs keep their saved geometry version; rebuild the job to use this correction.
+
+The orifice is still represented by a solid outer proxy, and an unmeasured profile retains its qualification gap after saving and reopening. Near-contact mesh results still require exact solid review. Full collision acceptance of all four model families remains unfinished; historical full reports do not qualify the new geometry or a revised path.

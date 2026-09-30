@@ -71,6 +71,7 @@ from .selection_list import SelectionList, SelectionRow
 from .simulation.shell import (
     install_simulation_action,
     open_simulation_page,
+    open_tube_simulation_page,
     simulation_shutdown,
 )
 from .step_loader import StepLoadCancelled, StepLoadError
@@ -1867,6 +1868,9 @@ class MainWindow(QMainWindow):
         self.tube_page.update_source_requested.connect(self._update_model_from_source_ui)
         self.tube_page.save_requested.connect(self.save_project_dialog)
         self.tube_page.error_raised.connect(self.show_error)
+        self.tube_page.simulation_requested.connect(
+            lambda operation_id: open_tube_simulation_page(self, operation_id)
+        )
         self.planar_page = planar_shell.install_planar_page(self)
         self.planar_command_service = self.planar_page.commands
         self.curve_page = curve_shell.install_curve_page(self)

@@ -11,11 +11,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..manufacturing.coordinates import RigidTransform
-from ..manufacturing.machine import GENERIC_XYZAC_REFERENCE
+from ..manufacturing.machine import GENERIC_XYZAC_REFERENCE, MachineProfile
+from ..manufacturing.resources import NozzleProfile
 from .assets import inspect_stl
-from .contracts import SceneAsset, SceneInstance, SimulationScene, SimulationSource
+from .contracts import ContactRule, SceneAsset, SceneInstance, SimulationScene, SimulationSource
 from .geometry import CollisionGeometry, mesh_is_watertight
 from .job_io import SimulationJobInput, save_job
+from .material import DepositStep
+from .nozzle_geometry import nozzle_collision_geometry, nozzle_stl
 from .service import SimulationSegment
 
 
@@ -46,81 +49,157 @@ def create_illustrative_job(
     workpiece_stl: str | Path | None = None,
     workpiece_source_unit: str = "mm",
     workpiece_offset_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    profile: MachineProfile = GENERIC_XYZAC_REFERENCE,
+    deposit_steps: tuple[DepositStep | None, ...] = (),
+    tool_length_mm: float = 0.0,
+    nozzle_profile: NozzleProfile | None = None,
 ) -> SimulationJobInput:
     """Save a portable nominal scene; a clear path remains unqualified for a real machine."""
 
-    _validate_motion(segments)
-    profile = GENERIC_XYZAC_REFERENCE
     path = Path(destination)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    assets, instances, geometries = _generated_parts(path, dimensions)
-    if workpiece_stl is not None:
-        _provided_workpiece(assets, instances, geometries, workpiece_stl,
-                            workpiece_source_unit, workpiece_offset_mm)
-    scene = SimulationScene(
-        "illustrative-xyzac-v1", profile.profile_id, tuple(assets), tuple(instances),
-        tcp_basis="default_unmeasured", reference_positions={joint.joint_id: 0.0
-                                                        for joint in profile.joints},
-        T_machine_from_source=RigidTransform(
-            RigidTransform.identity("machine").matrix,
-            source_frame="assembly_source", target_frame="machine"),
-        setup_basis="nominal_unverified",
+    job = build_illustrative_job(
+        path, source, segments, dimensions=dimensions, workpiece_stl=workpiece_stl,
+        workpiece_source_unit=workpiece_source_unit,
+        workpiece_offset_mm=workpiece_offset_mm, profile=profile,
+        deposit_steps=deposit_steps, tool_length_mm=tool_length_mm,
+        nozzle_profile=nozzle_profile,
     )
-    job = SimulationJobInput(scene, profile, source, segments, geometries, (), ())
     save_job(path, job)
-    _write_manifest(path, source, dimensions, workpiece_stl, workpiece_offset_mm)
+    _write_manifest(path, source, dimensions, workpiece_stl, workpiece_offset_mm,
+                    profile, nozzle_profile)
     return job
 
 
-def _validate_motion(segments: tuple[SimulationSegment, ...]) -> None:
+def build_illustrative_job(
+    destination: str | Path,
+    source: SimulationSource,
+    segments: tuple[SimulationSegment, ...],
+    *,
+    dimensions: IllustrativeDimensions = IllustrativeDimensions(),
+    workpiece_stl: str | Path | None = None,
+    workpiece_source_unit: str = "mm",
+    workpiece_offset_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    profile: MachineProfile = GENERIC_XYZAC_REFERENCE,
+    deposit_steps: tuple[DepositStep | None, ...] = (),
+    tool_length_mm: float = 0.0,
+    nozzle_profile: NozzleProfile | None = None,
+) -> SimulationJobInput:
+    """Prepare nominal machine geometry without serializing a large path."""
+    _validate_motion(segments, profile)
+    if deposit_steps and len(deposit_steps) != len(segments):
+        raise ValueError("deposit step count differs from motion path")
+    if not math.isfinite(tool_length_mm) or tool_length_mm < 0:
+        raise ValueError("illustrative tool length must be finite and non-negative")
+    if profile.tool_link_id is None or profile.workpiece_link_id is None:
+        raise ValueError("illustrative scene requires tool and workpiece links")
+    path = Path(destination)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assets, instances, geometries = _generated_parts(
+        path, dimensions, profile, tool_length_mm, nozzle_profile
+    )
+    if workpiece_stl is not None:
+        _provided_workpiece(assets, instances, geometries, workpiece_stl,
+                            workpiece_source_unit, workpiece_offset_mm,
+                            profile.workpiece_link_id)
+    scene = SimulationScene(
+        "illustrative-xyzac-v1", profile.profile_id, tuple(assets), tuple(instances),
+        contact_rules=(ContactRule(
+            "nozzle", "deposited_material", 0, True,
+            "Nominal extrusion tangency at TCP-aligned nozzle bottom; penetration excluded",
+            "extrude", "nozzle:bottom_face",
+        ), ContactRule(
+            "nozzle", "deposited_material", 0, True,
+            "Bottom-face endpoint tangency during a proven separating approach or departure",
+            "travel", "nozzle:bottom_face",
+        )),
+        tcp_basis="default_unmeasured", reference_positions={
+            joint.joint_id: float(source.initial_positions.get(joint.joint_id, 0.0))
+            for joint in profile.joints
+        },
+        T_machine_from_source=RigidTransform(
+            RigidTransform.identity("machine").matrix,
+            source_frame="assembly_source", target_frame="machine"),
+        T_tool_from_tcp=RigidTransform.from_translation(
+            (0.0, 0.0, -tool_length_mm), source_frame="tcp",
+            target_frame=profile.tool_link_id,
+        ),
+        setup_basis="nominal_unverified",
+    )
+    return SimulationJobInput(scene, profile, source, segments, geometries, deposit_steps, ())
+
+
+def _validate_motion(segments: tuple[SimulationSegment, ...],
+                     profile: MachineProfile) -> None:
     if not segments:
         raise ValueError("illustrative job needs a motion path")
     for segment in segments:
         for positions in (segment.start_positions, segment.end_positions):
-            for joint in GENERIC_XYZAC_REFERENCE.joints:
+            for joint in profile.joints:
                 joint.effective_position(float(positions.get(joint.joint_id, 0.0)))
 
 
-def _generated_parts(path: Path, dimensions: IllustrativeDimensions
+def _generated_parts(path: Path, dimensions: IllustrativeDimensions,
+                     profile: MachineProfile, tool_length_mm: float,
+                     nozzle_profile: NozzleProfile | None = None,
                      ) -> tuple[list[SceneAsset], list[SceneInstance],
                                 dict[str, CollisionGeometry]]:
+    assert profile.tool_link_id is not None and profile.workpiece_link_id is not None
     assets: list[SceneAsset] = []
     instances: list[SceneInstance] = []
     geometries: dict[str, CollisionGeometry] = {}
     shapes = (
-        ("nozzle", "tool", "tool", "cylinder",
-         (dimensions.nozzle_radius_mm, dimensions.nozzle_height_mm), (0.0, 0.0, 4.0)),
-        ("carriage", "tool", "tool", "box",
+        ("nozzle", "tool", profile.tool_link_id, "cylinder",
+         (dimensions.nozzle_radius_mm, dimensions.nozzle_height_mm),
+         (0.0, 0.0, -tool_length_mm + dimensions.nozzle_height_mm / 2)),
+        ("carriage", "tool", profile.tool_link_id, "box",
          (dimensions.carriage_width_mm, dimensions.carriage_depth_mm,
           dimensions.carriage_height_mm), (0.0, 0.0, 14.0)),
-        ("table", "workpiece", "c_table", "cylinder",
+        ("table", "workpiece", profile.workpiece_link_id, "cylinder",
          (dimensions.table_radius_mm, dimensions.table_height_mm), (0.0, 0.0, -4.0)),
-        ("base", "machine", "machine", "box",
+        ("base", "machine", profile.root_link_id, "box",
          (dimensions.base_width_mm, dimensions.base_depth_mm,
-          dimensions.base_height_mm), (250.0, 250.0, -16.0)),
+          dimensions.base_height_mm),
+         (0.0, 0.0, -(dimensions.table_radius_mm + dimensions.table_height_mm
+                      + dimensions.base_height_mm + 8.0))),
     )
     for name, role, link, kind, size, center in shapes:
-        data = _stl_box_or_cylinder(name, kind, size)
+        selected = name == "nozzle" and nozzle_profile is not None and bool(
+            nozzle_profile.outer_profile_rz_mm)
+        geometry = None
+        if selected:
+            assert nozzle_profile is not None
+            geometry = nozzle_collision_geometry(nozzle_profile)
+        data = nozzle_stl(geometry) if geometry is not None else _stl_box_or_cylinder(
+            name, kind, size)
         asset_path = path.parent / f"{path.stem}_illustrative_{name}.stl"
         asset_path.write_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
         for purpose in ("visual", "collision"):
             assets.append(SceneAsset(f"{name}_{purpose}", str(asset_path.resolve()),
-                                     digest, "stl", "mm", purpose))
+                                     digest, "stl", "mm", purpose,
+                                     approximation_mm=(geometry.approximation_mm
+                                                       if geometry is not None else None)))
+        source_selector = f"generated:{name}"
+        if geometry is not None and nozzle_profile is not None:
+            identity = json.dumps(nozzle_profile.to_json(), sort_keys=True,
+                                  ensure_ascii=False, separators=(",", ":"))
+            source_selector = "selected_nozzle:" + hashlib.sha256(
+                identity.encode("utf-8")).hexdigest()
+            center = (0.0, 0.0, -tool_length_mm)
         instances.append(SceneInstance(
             name, name, role, link, f"{name}_visual", f"{name}_collision",
-            f"generated:{name}",
+            source_selector,
             RigidTransform.from_translation(center, source_frame=name, target_frame=link),
             "bound_nominal",
         ))
-        geometries[name] = CollisionGeometry(kind, size)
+        geometries[name] = geometry if geometry is not None else CollisionGeometry(kind, size)
     return assets, instances, geometries
 
 
 def _provided_workpiece(assets: list[SceneAsset], instances: list[SceneInstance],
                         geometries: dict[str, CollisionGeometry],
                         workpiece_stl: str | Path, source_unit: str,
-                        offset: tuple[float, float, float]) -> None:
+                        offset: tuple[float, float, float], link_id: str) -> None:
     model_path = Path(workpiece_stl).resolve(strict=True)
     digest, _ = inspect_stl(model_path, source_unit=source_unit)
     scale = 1.0 if source_unit == "mm" else 25.4
@@ -133,10 +212,10 @@ def _provided_workpiece(assets: list[SceneAsset], instances: list[SceneInstance]
             source_unit=source_unit, source_scale_to_mm=scale,
         ))
     instances.append(SceneInstance(
-        "workpiece_model", "workpiece_model", "workpiece", "c_table",
+        "workpiece_model", "workpiece_model", "workpiece", link_id,
         "workpiece_visual", "workpiece_collision", "provided:workpiece_stl",
         RigidTransform.from_translation(offset, source_frame="workpiece_model",
-                                        target_frame="c_table"),
+                                        target_frame=link_id),
         "bound_nominal",
     ))
     geometries["workpiece_model"] = geometry
@@ -144,15 +223,18 @@ def _provided_workpiece(assets: list[SceneAsset], instances: list[SceneInstance]
 
 def _write_manifest(path: Path, source: SimulationSource,
                     dimensions: IllustrativeDimensions, workpiece_stl: str | Path | None,
-                    workpiece_offset_mm: tuple[float, float, float]) -> None:
+                    workpiece_offset_mm: tuple[float, float, float],
+                    profile: MachineProfile,
+                    nozzle_profile: NozzleProfile | None = None) -> None:
     manifest = {
         "schema_version": 1,
         "mode": "illustrative_only",
-        "machine_profile_id": GENERIC_XYZAC_REFERENCE.profile_id,
+        "machine_profile_id": profile.profile_id,
         "tcp_basis": "default_unmeasured",
         "dimensions_mm": asdict(dimensions),
         "job_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "source_sha256": source.source_sha256,
+        "nozzle_profile": None if nozzle_profile is None else nozzle_profile.to_json(),
         "workpiece_stl": None if workpiece_stl is None else str(Path(workpiece_stl).resolve()),
         "workpiece_offset_mm": list(workpiece_offset_mm),
     }

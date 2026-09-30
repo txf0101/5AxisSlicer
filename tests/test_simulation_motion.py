@@ -90,3 +90,16 @@ def test_b06_both_bodies_move_and_budget_is_explicit() -> None:
     unresolved = _check(scene, {"X": 0, "C": 0}, {"X": 10, "C": math.pi}, max_queries=1)
     assert unresolved.outcome == "indeterminate"
     assert all(cell.reason == "query_budget" for cell in unresolved.cells)
+
+
+def test_near_clearance_is_certified_unknown_without_64_duplicate_queries() -> None:
+    scene = _scene("tool", (0, 0, 0), "machine", (0.9, 0, 0))
+    validator = MotionValidator(scene, GENERIC_XYZAC_REFERENCE, {
+        "moving": CollisionGeometry("sphere", (0.4,), approximation_mm=0.12),
+        "obstacle": CollisionGeometry("sphere", (0.4,), approximation_mm=0.12),
+    }, minimum_u_span=1 / 64)
+    result = validator.check_pair("moving", "obstacle", {"X": 0}, {"X": 0.01})
+    assert result.outcome == "indeterminate"
+    assert len(result.cells) == 1
+    assert result.cells[0].reason == "interval_within_uncertainty"
+    assert result.queries <= 2

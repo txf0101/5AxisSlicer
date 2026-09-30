@@ -11,10 +11,11 @@ import math
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from ..manufacturing.machine import JointSpec, MachineProfile
+from ..manufacturing.machine import MachineProfile
 from .contracts import SimulationScene
 from .geometry import CollisionBody, CollisionGeometry
-from .kinematics import evaluate_scene_pose
+from .motion_pose import MotionPoseCache
+from .motion_bounds import displacement_bound
 from .static_collision import FCLStaticBackend, StaticQuery
 
 
@@ -59,6 +60,7 @@ class MotionValidator:
         backend: FCLStaticBackend | None = None,
         minimum_u_span: float = 1 / 4096,
         max_queries: int = 20000,
+        pose_cache: MotionPoseCache | None = None,
     ) -> None:
         if scene.machine_profile_id != profile.profile_id:
             raise ValueError("scene and machine profile differ")
@@ -71,6 +73,14 @@ class MotionValidator:
         self.minimum_u_span = minimum_u_span
         self.max_queries = max_queries
         self._instance = {item.instance_id: item for item in scene.instances}
+        if pose_cache is not None and pose_cache.profile is not profile:
+            raise ValueError("pose cache belongs to a different machine profile")
+        self.pose_cache = pose_cache or MotionPoseCache(profile)
+        links = {profile.root_link_id, *(joint.child_link_id for joint in profile.joints)}
+        self._invalid_pose = (any(item.link_id not in links for item in scene.instances)
+                              or (profile.tool_link_id is not None
+                                  and scene.T_tool_from_tcp is not None
+                                  and scene.T_tool_from_tcp.target_frame != profile.tool_link_id))
 
     def check_pair(
         self,
@@ -102,32 +112,8 @@ class MotionValidator:
     def _displacement_bound(
         self, instance_id: str, start: Mapping[str, float], end: Mapping[str, float], width: float
     ) -> float:
-        instance = self._instance[instance_id]
-        radius = self.geometries[instance_id].radius_bound_mm
-        radius += _translation_norm(instance.T_link_from_part.matrix)
-        child = instance.link_id
-        total = 0.0
-        by_child = {joint.child_link_id: joint for joint in self.profile.joints}
-        while child in by_child:
-            joint: JointSpec = by_child[child]
-            assert joint.T_parent_from_child_zero is not None
-            radius += _translation_norm(joint.T_parent_from_child_zero.matrix)
-            delta = abs(end[joint.joint_id] - start[joint.joint_id]) * width
-            if joint.joint_type == "rotary":
-                centre = math.sqrt(sum(v * v for v in joint.rotation_center_mm))
-                total += delta * (radius + centre)
-                radius += 2 * centre
-            else:
-                axis_norm = math.sqrt(sum(v * v for v in joint.axis_direction))
-                total += delta * axis_norm
-                radius += max(abs(start[joint.joint_id] + joint.zero_offset),
-                              abs(end[joint.joint_id] + joint.zero_offset)) * axis_norm
-            child = joint.parent_link_id
-        return total + 1e-9
-
-
-def _translation_norm(matrix: tuple[tuple[float, float, float, float], ...]) -> float:
-    return math.sqrt(sum(row[3] * row[3] for row in matrix[:3]))
+        return displacement_bound(self.profile, self._instance[instance_id],
+                                  self.geometries[instance_id], start, end, width)
 
 
 class _PairCheck:
@@ -142,9 +128,11 @@ class _PairCheck:
         self.clearance = clearance
         self.cancel = cancel
         self.poses: dict[float, dict[str, CollisionBody]] = {}
+        self.static_queries: dict[float, StaticQuery] = {}
         self.queries = 0
         self.leaves: list[MotionCell] = []
         self.cancelled = False
+        self.bounds: dict[float, float] = {}
 
     def _cell(self, lo: float, hi: float, kind: str, distance: float | None,
               reason: str, point: tuple[float, float, float] | None = None) -> None:
@@ -154,23 +142,34 @@ class _PairCheck:
     def _bodies(self, u: float) -> dict[str, CollisionBody]:
         if u not in self.poses:
             v = self.validator
+            if v._invalid_pose:
+                raise ValueError("scene pose has an unknown link or invalid TCP target")
             q = {key: self.start[key] + u * (self.end[key] - self.start[key])
                  for key in v.profile.joint_map}
-            pose = evaluate_scene_pose(v.scene, v.profile, q)
+            fk = v.pose_cache.fk(q)
             self.poses[u] = {
                 key: CollisionBody(
                     key, v._instance[key].link_id, v._instance[key].role,
-                    v.geometries[key], pose.instance_transforms[key],
+                    v.geometries[key], v.pose_cache.transform(v.scene, v._instance[key], fk),
                     v._instance[key].placement_status,
                 ) for key in (self.first, self.second)
             }
         return self.poses[u]
 
+    def _bound(self, width: float) -> float:
+        if width not in self.bounds:
+            self.bounds[width] = sum(self.validator._displacement_bound(
+                key, self.start, self.end, width) for key in (self.first, self.second))
+        return self.bounds[width]
+
     def _query(self, u: float) -> StaticQuery:
-        self.queries += 1
-        pair = self._bodies(u)
-        return self.validator.backend.query(pair[self.first], pair[self.second],
-                                            clearance_mm=self.clearance)
+        if u not in self.static_queries:
+            pair = self._bodies(u)
+            self.static_queries[u] = self.validator.backend.query(
+                pair[self.first], pair[self.second], clearance_mm=self.clearance
+            )
+            self.queries += 1
+        return self.static_queries[u]
 
     def _leaf(self, lo: float, hi: float, left: StaticQuery,
               middle: StaticQuery) -> None:
@@ -185,6 +184,23 @@ class _PairCheck:
         else:
             self._cell(lo, hi, "indeterminate", middle.distance_mm, "minimum_interval")
 
+    def _certify(self, lo: float, hi: float, query: StaticQuery,
+                 bound: float) -> bool:
+        if (query.classification == "separated" and query.distance_mm is not None
+                and query.distance_mm > self.clearance + query.uncertainty_mm + bound):
+            self._cell(lo, hi, "separated", query.distance_mm, "interval_bound")
+            return True
+        if (query.classification == "indeterminate" and query.distance_mm is not None
+                and query.distance_mm > bound
+                and query.distance_mm + bound <= query.uncertainty_mm):
+            # The proxy bodies cannot touch anywhere in this interval, yet
+            # the entire distance range stays inside the geometry error
+            # budget. Refining time cannot qualify that uncertainty.
+            self._cell(lo, hi, "indeterminate", query.distance_mm,
+                       "interval_within_uncertainty")
+            return True
+        return False
+
     def _visit(self, lo: float, hi: float) -> None:
         if self.cancel is not None and self.cancel():
             self.cancelled = True
@@ -195,14 +211,13 @@ class _PairCheck:
             return
         try:
             left = self._query(lo)
-            bound = sum(self.validator._displacement_bound(key, self.start, self.end,
-                                                            hi - lo)
-                        for key in (self.first, self.second))
-            if (left.classification == "separated" and left.distance_mm is not None
-                    and left.distance_mm > self.clearance + left.uncertainty_mm + bound):
-                self._cell(lo, hi, "separated", left.distance_mm, "interval_bound")
+            bound = self._bound(hi - lo)
+            if self._certify(lo, hi, left, bound):
                 return
             middle = self._query((lo + hi) / 2)
+            half_bound = self._bound((hi - lo) / 2)
+            if self._certify(lo, hi, middle, half_bound):
+                return
         except (ValueError, RuntimeError, OverflowError) as exc:
             self._cell(lo, hi, "indeterminate", None,
                        f"query_failed:{type(exc).__name__}")
@@ -235,6 +250,11 @@ class _PairCheck:
             pass
 
     def run(self) -> MotionCheck:
-        self._ccd_witness()
         self._visit(0.0, 1.0)
+        # A distance greater than the entire interval's conservative motion
+        # bound already certifies separation; CCD cannot add a contact there.
+        if not (len(self.leaves) == 1
+                and self.leaves[0].classification == "separated"
+                and self.leaves[0].reason == "interval_bound"):
+            self._ccd_witness()
         return MotionCheck(tuple(self.leaves), self.queries, self.cancelled)

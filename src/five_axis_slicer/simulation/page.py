@@ -9,8 +9,9 @@ from typing import Any, Mapping
 
 from PyQt5.QtCore import QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton,
-    QScrollArea, QSlider, QDoubleSpinBox, QVBoxLayout, QWidget,
+    QFileDialog, QHBoxLayout, QLabel,
+    QListWidget, QPushButton, QSlider,
+    QVBoxLayout, QWidget,
 )
 from PyQt5.QtCore import Qt
 
@@ -21,6 +22,7 @@ from .kinematics import evaluate_scene_pose
 from .persistence import load_result, save_result
 from .page_i18n import retranslate_page
 from .page_controls import build_binding
+from .page_layout import build_inputs, build_page_layout
 from .repair_page import SimulationRepairPanel
 from .replay_render import _vtk_geometry, _vtk_matrix
 from .service import ReplayCursor, SimulationJobOwner, SimulationResult
@@ -61,6 +63,8 @@ class _RunThread(QThread):
 
 
 class SimulationPage(QWidget):
+    return_requested = pyqtSignal()
+
     def __init__(self, parent: QWidget | None = None, *, enable_vtk: bool = True,
                  language: str = "zh") -> None:
         super().__init__(parent)
@@ -84,64 +88,16 @@ class SimulationPage(QWidget):
         self.set_language(language)
 
     def _build_ui(self, enable_vtk: bool) -> None:
-        application = QApplication.instance()
-        if application is not None and application.platformName() == "offscreen":
-            enable_vtk = False
-        outer = QVBoxLayout(self)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        self.content = QWidget(scroll)
-        layout = QVBoxLayout(self.content)
-        self._build_inputs(layout)
-        self._build_binding(layout)
-        layout.addWidget(self.repairs)
-        self._build_replay(layout, enable_vtk)
-        layout.addWidget(self.video)
-        scroll.setWidget(self.content)
-        outer.addWidget(scroll)
+        build_page_layout(self, enable_vtk)
+
+    def _toggle_advanced(self, visible: bool) -> None:
+        self.advanced_tabs.setVisible(visible)
 
     def set_language(self, language: str) -> None:
         retranslate_page(self, language)
 
     def _build_inputs(self, layout: QVBoxLayout) -> None:
-        inputs = QHBoxLayout()
-        self.job_path = QLineEdit(self)
-        self.job_path.setPlaceholderText("simulation_job.json")
-        self.open_button = QPushButton("打开作业", self)
-        self.open_button.clicked.connect(self._choose_job)
-        self.load_button = QPushButton("载入", self)
-        self.load_button.clicked.connect(lambda: self.open_job(self.job_path.text()))
-        inputs.addWidget(self.job_path)
-        inputs.addWidget(self.open_button)
-        inputs.addWidget(self.load_button)
-        layout.addLayout(inputs)
-        controls = QHBoxLayout()
-        self.clearance = QDoubleSpinBox(self)
-        self.clearance.setRange(0, 100)
-        self.clearance.setDecimals(3)
-        self.clearance.setSuffix(" mm 间隙")
-        self.clearance.valueChanged.connect(self._mark_stale)
-        self.run_button = QPushButton("检查", self)
-        self.run_button.clicked.connect(self.start_check)
-        self.cancel_button = QPushButton("取消", self)
-        self.cancel_button.clicked.connect(self.cancel_check)
-        self.reopen_button = QPushButton("重开结果", self)
-        self.reopen_button.clicked.connect(self._choose_result)
-        for widget in (self.clearance, self.run_button, self.cancel_button, self.reopen_button):
-            controls.addWidget(widget)
-        layout.addLayout(controls)
-        jog = QHBoxLayout()
-        self.joint_selector = QComboBox(self)
-        self.jog_delta = QDoubleSpinBox(self)
-        self.jog_delta.setRange(-1000, 1000)
-        self.jog_delta.setDecimals(3)
-        self.jog_delta.setValue(1)
-        self.jog_button = QPushButton("逐轴试动", self)
-        self.jog_button.clicked.connect(self._jog)
-        jog.addWidget(self.joint_selector)
-        jog.addWidget(self.jog_delta)
-        jog.addWidget(self.jog_button)
-        layout.addLayout(jog)
+        build_inputs(self, layout)
 
     def _build_binding(self, layout: QVBoxLayout) -> None:
         build_binding(self, layout)
@@ -182,6 +138,7 @@ class SimulationPage(QWidget):
         layout.addWidget(self.slider)
         layout.addLayout(playback)
         self.events = QListWidget(self)
+        self.events.setMaximumHeight(110)
         self.events.itemClicked.connect(self._focus_event)
         layout.addWidget(self.events, 1)
 
@@ -195,13 +152,21 @@ class SimulationPage(QWidget):
     def open_job(self, path: str) -> dict[str, object]:
         if _thread_running(self._worker) or self.repairs.running or self.video.running:
             raise RuntimeError("simulation is still running")
-        self.job = load_job(path)
+        return self.open_input(load_job(path), path)
+
+    def open_input(self, job: SimulationJobInput, path: str | Path) -> dict[str, object]:
+        if _thread_running(self._worker) or self.repairs.running or self.video.running:
+            raise RuntimeError("simulation is still running")
+        self.job = job
         self.job_path.setText(str(Path(path).resolve()))
         self.result = None
         self.play_timer.stop()
         self.video.set_result()
         self.repairs.clear()
         self.cursor = None
+        self.slider.setRange(0, 0)
+        self.position_label.setText(sim_text(self.language, "position"))
+        self.play_button.setText(sim_text(self.language, "play"))
         self._edited = False
         self.events.clear()
         self.instance_selector.blockSignals(True)
@@ -223,7 +188,28 @@ class SimulationPage(QWidget):
             sim_text(self.language, "loaded", instances=len(self.job.scene.instances),
                      segments=len(self.job.segments), issues=len(self.job.asset_issues))
         )
+        self._show_scope()
         return self.state_json()
+
+    def _show_scope(self) -> None:
+        scope = next(
+            (item for item in self.job.source.unresolved if item.startswith("path_sampled:")),
+            None,
+        ) if self.job is not None else None
+        if scope is None:
+            self.scope_label.hide()
+            return
+        try:
+            checked, total = (int(value) for value in scope.partition(":")[2].split("/"))
+            fraction = checked / total
+        except (ValueError, ZeroDivisionError):
+            self.scope_label.hide()
+            return
+        self.scope_label.setText(sim_text(
+            self.language, "sampled_scope", checked=checked, total=total,
+            fraction=fraction,
+        ))
+        self.scope_label.show()
 
     def _jog(self) -> None:
         if self.job is None:
@@ -361,10 +347,14 @@ class SimulationPage(QWidget):
         assert self.result is not None
         report = self.result.report
         self.summary.setText(sim_text(
-            self.language, "report", job=report.job_status, outcome=report.outcome,
+            self.language, "report",
+            job=sim_text(self.language, f"job_{report.job_status}"),
+            outcome=sim_text(self.language, f"outcome_{report.outcome}"),
             collisions=report.collision_events, clearance=report.clearance_events,
-            unknown=report.unresolved_intervals, coverage=report.coverage_fraction or 0,
-            setup=self.result.scene.setup_basis, tcp=self.result.scene.tcp_basis,
+            unknown=report.unresolved_intervals + report.material_unresolved_intervals, issues=len(report.unknown_items),
+            coverage=report.coverage_fraction or 0, allowed=report.material_allowed_contact_intervals,
+            setup=sim_text(self.language, f"setup_{self.result.scene.setup_basis}"),
+            tcp=sim_text(self.language, f"tcp_{self.result.scene.tcp_basis}"),
         ))
         if self._edited or report.tolerance_mm != self.clearance.value():
             self.summary.setText(self.summary.text() + "；" + sim_text(self.language, "stale"))
@@ -406,6 +396,7 @@ class SimulationPage(QWidget):
         self._jog_positions = dict(result.scene.reference_positions)
         self._show_binding()
         self._show_report()
+        self._show_scope()
         self._build_actors()
         self.slider.setRange(0, len(result.segments) * 1000)
         self.slider.setValue(0)
@@ -522,6 +513,14 @@ class SimulationPage(QWidget):
             self._renderer.AddActor(actor)
             self._actors[instance.instance_id] = actor
         self._update_actors(self._actor_transforms())
+        self._renderer.ResetCamera()
+        camera = self._renderer.GetActiveCamera()
+        focal = camera.GetFocalPoint()
+        distance = camera.GetDistance()
+        camera.SetPosition(
+            focal[0] + distance, focal[1] - distance, focal[2] + distance
+        )
+        camera.SetViewUp(0, 0, 1)
         self._renderer.ResetCamera()
         self._vtk_view.GetRenderWindow().Render()
 

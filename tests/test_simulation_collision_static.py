@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import cadquery as cq
 import pytest
+from dataclasses import replace
 
 from five_axis_slicer.manufacturing.coordinates import RigidTransform
 from five_axis_slicer.simulation.geometry import (
@@ -68,3 +69,21 @@ def test_mesh_error_band_and_missing_face_cannot_pass() -> None:
     a, b, c = flipped[0]
     flipped[0] = (a, c, b)
     assert not mesh_is_watertight(mesh.vertices_mm, tuple(flipped))
+
+
+def test_cached_objects_do_not_reuse_old_pose_shape_or_uncertainty() -> None:
+    backend = FCLStaticBackend()
+    fixed = _body("fixed", CollisionGeometry("box", (2, 2, 2)), (0, 0, 0))
+    for size, x, error, clearance in (
+        (0.4, 4, 0, 0), (0.4, 1, 0, 0), (0.8, 1.5, 0, 0),
+        (0.4, 1.5, 0.2, 0), (0.4, 1.5, 0, 0.3), (0.4, 4, 0, 0),
+    ):
+        moving = _body("moving", CollisionGeometry("sphere", (size,), approximation_mm=error), (x, 0, 0))
+        expected = FCLStaticBackend().query(fixed, moving, clearance_mm=clearance)
+        assert backend.query(fixed, moving, clearance_mm=clearance) == expected
+    old_object = backend._object(fixed)
+    assert backend._object(replace(fixed)) is old_object
+    for x in range(1030):
+        backend._object(_body("many", fixed.geometry, (x, 0, 0)))
+    assert len(backend._objects) == 1024
+    assert backend.query(fixed, moving) == FCLStaticBackend().query(fixed, moving)

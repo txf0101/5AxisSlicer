@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from typing import Callable, Iterable, overload
 
 from ..manufacturing.coordinates import RigidTransform
 from .contracts import ContactRule, SimulationEvent
 from .geometry import CollisionBody, CollisionGeometry, Point3
+from .bead_geometry import BeadSweep, mesh_volume
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,11 @@ class DepositStep:
     material_mm3: float
     width_mm: float
     height_mm: float
+    normal_link: Point3 | None = None
+    start_width_mm: float | None = None
+    start_height_mm: float | None = None
+    start_normal_link: Point3 | None = None
+    geometry_version: str = "box_v1"
 
     def __post_init__(self) -> None:
         if self.segment_index < 0 or not self.link_id or not self.layer_id:
@@ -35,6 +41,19 @@ class DepositStep:
             raise ValueError("invalid deposit dimensions")
         if self.material_mm3 > 0 and self.event_type != "extrude":
             raise ValueError("material increment requires extrusion event")
+        if self.normal_link is not None:
+            object.__setattr__(self, "normal_link", _checked_normal(self.normal_link))
+        self._validate_endpoint_sections()
+
+    def _validate_endpoint_sections(self) -> None:
+        for value in (self.start_width_mm, self.start_height_mm):
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise ValueError("invalid start deposition dimensions")
+        if self.start_normal_link is not None:
+            object.__setattr__(self, "start_normal_link", _checked_normal(self.start_normal_link))
+        if self.geometry_version not in {"box_v1", "rounded_ruled_v2"}:
+            raise ValueError("unsupported deposited geometry version")
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,8 +68,14 @@ class DepositedBead:
     width_mm: float
     height_mm: float
     material_mm3: float
+    normal_link: Point3 | None = None
+    sweep: BeadSweep | None = None
+    u_start: float = 0.0
+    u_end: float = 1.0
 
     def collision_geometry(self) -> CollisionGeometry:
+        if self.sweep is not None:
+            return self.sweep.geometry(self.u_start, self.u_end, self.T_link_from_bead())
         length = math.dist(self.start_link_mm, self.end_link_mm)
         return CollisionGeometry(
             "box", (max(length, 1e-6), self.width_mm, self.height_mm),
@@ -64,10 +89,20 @@ class DepositedBead:
         x_axis: Point3 = ((vector[0] / norm, vector[1] / norm, vector[2] / norm)
                           if norm > 1e-12 else (1.0, 0.0, 0.0))
         reference = (0.0, 0.0, 1.0) if abs(x_axis[2]) < 0.9 else (0.0, 1.0, 0.0)
+        if self.normal_link is not None:
+            reference = self.normal_link
+            if norm <= 1e-12:
+                x_axis = (1.0, 0.0, 0.0) if abs(reference[0]) < 0.9 * math.dist(reference, (0, 0, 0)) else (0.0, 1.0, 0.0)
         y_raw = _cross(reference, x_axis)
         y_norm = math.sqrt(sum(v * v for v in y_raw))
+        if y_norm < 1e-12:
+            raise ValueError("deposition normal is parallel to bead tangent")
         y_axis: Point3 = (y_raw[0] / y_norm, y_raw[1] / y_norm, y_raw[2] / y_norm)
         z_axis = _cross(x_axis, y_axis)
+        if norm <= 1e-12 and self.normal_link is not None:
+            z_norm = math.dist(reference, (0, 0, 0))
+            z_axis = tuple(v / z_norm for v in reference)  # type: ignore[assignment]
+            x_axis = _cross(y_axis, z_axis)
         rotation = tuple((x_axis[i], y_axis[i], z_axis[i]) for i in range(3))
         midpoint = tuple((a[i] + b[i]) / 2 for i in range(3))
         return RigidTransform.from_rotation_translation(
@@ -117,8 +152,14 @@ class MaterialLedger:
             raise ValueError("invalid maximum deposition substep")
         self.max_substep_mm = max_substep_mm
         self._beads: list[DepositedBead] = []
+        self.maximum_collision_margin_mm = 0.0
         self._cell_mm = max(5.0, 4 * max_substep_mm)
         self._cells: dict[tuple[str, int, int, int], list[int]] = {}
+        self._links: set[str] = set()
+
+    @property
+    def link_ids(self) -> frozenset[str]:
+        return frozenset(self._links)
 
     @property
     def beads(self) -> tuple[DepositedBead, ...]:
@@ -128,12 +169,19 @@ class MaterialLedger:
         self,
         step: DepositStep,
         check_existing: Callable[[Sequence[DepositedBead], float, float], None] | None = None,
+        *, up_to_u: float = 1.0,
     ) -> tuple[DepositedBead, ...]:
+        if not math.isfinite(up_to_u) or not 0 <= up_to_u <= 1:
+            raise ValueError("invalid deposition replay fraction")
         distance = math.dist(step.start_link_mm, step.end_link_mm)
         count = max(1, math.ceil(distance / self.max_substep_mm))
+        sweep = _step_sweep(step)
         created: list[DepositedBead] = []
         for index in range(count):
             lo, hi = index / count, (index + 1) / count
+            if lo >= up_to_u:
+                break
+            hi = min(hi, up_to_u)
             if check_existing is not None:
                 check_existing(BeadSnapshot(self._beads), lo, hi)
             if step.event_type != "extrude" or step.material_mm3 == 0:
@@ -143,8 +191,18 @@ class MaterialLedger:
                 step.segment_index, index,
                 _lerp(step.start_link_mm, step.end_link_mm, lo),
                 _lerp(step.start_link_mm, step.end_link_mm, hi),
-                step.width_mm, step.height_mm, step.material_mm3 / count,
+                step.width_mm if sweep is None else max(sweep.start_width_mm,
+                    sweep.end_width_mm) + sweep.width_adjust_mm,
+                step.height_mm if sweep is None else max(sweep.start_height_mm,
+                    sweep.end_height_mm), step.material_mm3 * (hi - lo),
+                step.normal_link if sweep is None else _average_normal(
+                    sweep.start_normal, sweep.end_normal),
+                sweep, lo, hi,
             )
+            if sweep is not None and (count > 1 or up_to_u < 1):
+                geometry = bead.collision_geometry()
+                bead = dataclass_replace(bead, material_mm3=mesh_volume(
+                    geometry.vertices_mm, geometry.triangles))
             self._beads.append(bead)
             self._index(bead, len(self._beads) - 1)
             created.append(bead)
@@ -158,6 +216,8 @@ class MaterialLedger:
             raise ValueError("invalid material checkpoint")
         del self._beads[checkpoint:]
         self._cells.clear()
+        self._links.clear()
+        self.maximum_collision_margin_mm = 0.0
         for index, bead in enumerate(self._beads):
             self._index(bead, index)
 
@@ -189,6 +249,15 @@ class MaterialLedger:
         return indices
 
     def _index(self, bead: DepositedBead, index: int) -> None:
+        self._links.add(bead.link_id)
+        # Full oriented cross-section radius plus its approximation band.
+        # Expanding a query by this margin makes the existing centreline index
+        # conservative even when a rectangular bead rotates about its tangent.
+        self.maximum_collision_margin_mm = max(
+            self.maximum_collision_margin_mm,
+            (math.hypot(bead.width_mm, bead.height_mm)
+             + max(bead.width_mm, bead.height_mm)) / 2 + 5e-7,
+        )
         minimum, maximum = self._bead_bounds(bead)
         cells = self._cell_range(minimum, maximum)
         for x in cells[0]:
@@ -197,7 +266,7 @@ class MaterialLedger:
                     self._cells.setdefault((bead.link_id, x, y, z), []).append(index)
 
     def _bead_bounds(self, bead: DepositedBead) -> tuple[Point3, Point3]:
-        pad = (max(bead.width_mm, bead.height_mm) / 2,) * 3
+        pad = (math.hypot(bead.width_mm, bead.height_mm) / 2,) * 3
         minimum = tuple(min(bead.start_link_mm[i], bead.end_link_mm[i]) - pad[i]
                         for i in range(3))
         maximum = tuple(max(bead.start_link_mm[i], bead.end_link_mm[i]) + pad[i]
@@ -286,3 +355,28 @@ def _bounds_overlap(a_min: Point3, a_max: Point3,
 
 def _lerp(a: Point3, b: Point3, u: float) -> Point3:
     return tuple(a[i] + (b[i] - a[i]) * u for i in range(3))  # type: ignore[return-value]
+
+
+def _checked_normal(value: Point3) -> Point3:
+    normal = tuple(float(v) for v in value)
+    if len(normal) != 3 or not all(math.isfinite(v) for v in normal) or math.dist(normal, (0, 0, 0)) < 1e-12:
+        raise ValueError("invalid deposition normal")
+    return normal  # type: ignore[return-value]
+
+
+def _step_sweep(step: DepositStep) -> BeadSweep | None:
+    if (step.geometry_version == "box_v1" or step.event_type != "extrude"
+            or step.material_mm3 == 0):
+        return None
+    if step.normal_link is None:
+        raise ValueError("rounded deposition requires endpoint layer normals")
+    return BeadSweep.fitted(
+        step.start_link_mm, step.end_link_mm,
+        (step.start_width_mm or step.width_mm, step.width_mm),
+        (step.start_height_mm or step.height_mm, step.height_mm),
+        (step.start_normal_link or step.normal_link, step.normal_link), step.material_mm3,
+    )
+
+
+def _average_normal(a: Point3, b: Point3) -> Point3:
+    return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2)

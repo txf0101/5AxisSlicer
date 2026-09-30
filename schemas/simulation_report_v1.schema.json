@@ -17,6 +17,7 @@
     "material_pairs_checked": {"type": "integer", "minimum": 0},
     "material_pairs_pruned": {"type": "integer", "minimum": 0},
     "material_unresolved_intervals": {"type": "integer", "minimum": 0},
+    "material_allowed_contact_intervals": {"type": "integer", "minimum": 0},
     "ignored_pairs": {"type": "array", "items": {"type": "string"}},
     "unknown_items": {"type": "array", "items": {"type": "string"}},
     "checked_pairs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}},

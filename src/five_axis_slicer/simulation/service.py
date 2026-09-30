@@ -16,6 +16,8 @@ from .geometry import CollisionGeometry
 from .kinematics import ScenePose, evaluate_scene_pose
 from .material import DepositStep, DepositedBead, MaterialLedger, merge_events
 from .motion import MotionValidator
+from .process_contact import allows_bottom_contact
+from .material_sweep import collision_tools, rotary_sweep_bounds
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +118,7 @@ class SimulationService:
         candidates, pairs, ignored = self._scene_pairs(scene, geometries)
         unknown = self._initial_unknown(scene, source, geometries, input_issues)
         return _RunState(validator, candidates, pairs, ignored, unknown, [],
-                         MaterialLedger(), [0, 0, 0])
+                         MaterialLedger(), [0, 0, 0, 0])
 
     @staticmethod
     def _scene_pairs(scene: SimulationScene,
@@ -164,6 +166,8 @@ class SimulationService:
             unknown.append("tcp_visually_set")
         if source.kind == "imported_nc" and source.unresolved:
             unknown.extend(f"nc:{item}" for item in source.unresolved)
+        if source.kind == "generated_toolpath":
+            unknown.extend(_generated_geometry_issues(source))
         return unknown
 
     def _check_segment(
@@ -264,33 +268,44 @@ class SimulationService:
         existing: Sequence[DepositedBead],
         stats: list[int],
     ) -> Sequence[DepositedBead]:
-        if any(joint.joint_type == "rotary" and
-               segment.start_positions.get(joint.joint_id, 0.0)
-               != segment.end_positions.get(joint.joint_id, 0.0)
-               for joint in profile.joints):
+        tool_items = collision_tools(scene, geometries)
+        if not tool_items or material.link_ids != {link_id}:
             return existing
-        tool_items = [item for item in scene.instances if item.role == "tool"
-                      and item.instance_id in geometries]
-        if not tool_items:
-            return existing
+        tool_count = sum(item.link_id != link_id for item in tool_items)
         positions = (_mix(segment.start_positions, segment.end_positions, lo),
                      _mix(segment.start_positions, segment.end_positions, hi))
-        endpoints = []
-        radius = 0.0
+        if any(joint.joint_type == "rotary" and
+               positions[0].get(joint.joint_id, 0.0) != positions[1].get(joint.joint_id, 0.0)
+               for joint in profile.joints):
+            minimum_rotary, maximum_rotary = rotary_sweep_bounds(
+                scene, profile, geometries, tool_items, *positions, link_id,
+                material.maximum_collision_margin_mm,
+            )
+            candidates = material.query_aabb(link_id, minimum_rotary, maximum_rotary)
+            stats[1] += (len(existing) - len(candidates)) * tool_count
+            return candidates
+        minimum = [float("inf")] * 3
+        maximum = [float("-inf")] * 3
         for q in positions:
             pose = evaluate_scene_pose(scene, profile, q)
-            if pose.tcp_transform is None:
-                return existing
             link_from_world = profile.forward_kinematics(q)[link_id].inverse()
-            endpoints.append(link_from_world.transform_point(pose.tcp_transform.translation))
             for tool in tool_items:
-                center = pose.instance_transforms[tool.instance_id].translation
-                radius = max(radius, geometries[tool.instance_id].radius_bound_mm
-                             + math.dist(center, pose.tcp_transform.translation))
-        minimum = tuple(min(a, b) - radius for a, b in zip(*endpoints, strict=True))
-        maximum = tuple(max(a, b) + radius for a, b in zip(*endpoints, strict=True))
-        candidates = material.query_aabb(link_id, minimum, maximum)
-        stats[1] += len(existing) - len(candidates)
+                link_from_tool = link_from_world @ pose.instance_transforms[tool.instance_id]
+                extent = _axis_aligned_extent(geometries[tool.instance_id],
+                                              link_from_tool.matrix)
+                for axis in range(3):
+                    center = link_from_tool.translation[axis]
+                    minimum[axis] = min(minimum[axis], center - extent[axis] - 1e-6)
+                    maximum[axis] = max(maximum[axis], center + extent[axis] + 1e-6)
+        # With fixed rotary axes, prismatic FK translates every tool body
+        # linearly in the workpiece frame. The union of endpoint AABBs therefore
+        # contains its complete swept volume. Rotary motion uses displacement bounds.
+        candidates = material.query_aabb(
+            link_id,
+            (minimum[0], minimum[1], minimum[2]),
+            (maximum[0], maximum[1], maximum[2]),
+        )
+        stats[1] += (len(existing) - len(candidates)) * tool_count
         return candidates
 
     def _check_material(
@@ -306,8 +321,6 @@ class SimulationService:
         # The public full-motion validator only accepts saved scene instances.
         # A bead is a temporary workpiece-linked instance in the same FK chain.
         from .contracts import SceneInstance
-        count = max(1, math.ceil(math.dist(step.start_link_mm, step.end_link_mm)))
-        current_substep = round(lo * count)
         for bead in existing:
             if cancel is not None and cancel():
                 raise _Cancelled()
@@ -321,6 +334,7 @@ class SimulationService:
             child = MotionValidator(temporary, profile,
                                     {**geometries, bead.bead_id: bead_geometry},
                                     backend=validator.backend,
+                                    pose_cache=validator.pose_cache,
                                     minimum_u_span=max(self.minimum_u_span, 1 / 64),
                                     max_queries=self.max_queries_per_pair)
             for tool in scene.instances:
@@ -328,6 +342,12 @@ class SimulationService:
                     continue
                 q0 = _mix(segment.start_positions, segment.end_positions, lo)
                 q1 = _mix(segment.start_positions, segment.end_positions, hi)
+                if allows_bottom_contact(child, tool, bead, q0, q1, segment.event_type):
+                    stats[0] += 1
+                    stats[3] += 1
+                    if bead.sweep is None and "allowed_contact_uses_bead_proxy" not in unresolved:
+                        unresolved.append("allowed_contact_uses_bead_proxy")
+                    continue
                 motion = child.check_pair(tool.instance_id, bead.bead_id, q0, q1,
                                           cancel=cancel)
                 stats[0] += 1
@@ -337,10 +357,6 @@ class SimulationService:
                         unresolved.append(f"material:{index}:{tool.instance_id}:{bead.bead_id}")
                         continue
                     if cell.classification != "collision":
-                        continue
-                    if (segment.event_type == "extrude" and bead.born_segment_index == index
-                            and bead.substep_index == current_substep - 1
-                            and _allowed_material_tip(scene, tool.instance_id)):
                         continue
                     raw.append(SimulationEvent(
                         f"raw:{index}:{tool.instance_id}:{bead.bead_id}:{len(raw)}",
@@ -353,6 +369,35 @@ class SimulationService:
 
 class _Cancelled(Exception):
     pass
+
+
+def _axis_aligned_extent(
+    geometry: CollisionGeometry,
+    matrix: tuple[tuple[float, float, float, float], ...],
+) -> tuple[float, float, float]:
+    if geometry.kind == "sphere":
+        radius = geometry.dimensions_mm[0]
+        return (radius, radius, radius)
+    if geometry.kind == "box":
+        half = tuple(value / 2 for value in geometry.dimensions_mm)
+        extent = [sum(abs(matrix[axis][column]) * half[column]
+                      for column in range(3)) for axis in range(3)]
+        return (extent[0], extent[1], extent[2])
+    if geometry.kind == "cylinder":
+        radius, height = geometry.dimensions_mm
+        extent = [radius * math.hypot(matrix[axis][0], matrix[axis][1])
+                  + height / 2 * abs(matrix[axis][2]) for axis in range(3)]
+        return (extent[0], extent[1], extent[2])
+    bound = geometry.radius_bound_mm
+    return (bound, bound, bound)
+
+
+def _generated_geometry_issues(source: SimulationSource) -> tuple[str, ...]:
+    geometric = {"intervening_material_not_checked", "initial_axes_assumed_from_first_sample",
+                 "nozzle_orifice_solid_proxy", "nozzle_profile_unmeasured",
+                 "selected_nozzle_envelope_missing"}
+    return tuple(item for item in source.unresolved
+                 if item.startswith("path_sampled:") or item in geometric)
 
 
 def _nondeposit_step(scene: SimulationScene, profile: MachineProfile,
@@ -379,13 +424,6 @@ def _allowed_pair(scene: SimulationScene, first: str, second: str, event_type: s
     return any(rule.allowed and {rule.first_instance_id, rule.second_instance_id}
                == {first, second} and rule.event_type == event_type
                and rule.local_region_id in {first, second}
-               for rule in scene.contact_rules)
-
-
-def _allowed_material_tip(scene: SimulationScene, tip_id: str) -> bool:
-    return any(rule.allowed and tip_id in {rule.first_instance_id, rule.second_instance_id}
-               and "deposited_material" in {rule.first_instance_id, rule.second_instance_id}
-               and rule.event_type == "extrude" and rule.local_region_id == tip_id
                for rule in scene.contact_rules)
 
 
@@ -432,16 +470,7 @@ class ReplayCursor:
                 u = self.position - index if self.position < len(self.result.segments) else 1
                 if u <= 0:
                     continue
-                partial = replace(
-                    step,
-                    end_link_mm=(
-                        step.start_link_mm[0] + u * (step.end_link_mm[0] - step.start_link_mm[0]),
-                        step.start_link_mm[1] + u * (step.end_link_mm[1] - step.start_link_mm[1]),
-                        step.start_link_mm[2] + u * (step.end_link_mm[2] - step.start_link_mm[2]),
-                    ),
-                    material_mm3=step.material_mm3 * u,
-                )
-                ledger.apply(partial)
+                ledger.apply(step, up_to_u=u)
             else:
                 ledger.apply(step)
         return ledger.beads
@@ -532,7 +561,8 @@ def input_key(scene: SimulationScene, profile: MachineProfile, source: Simulatio
         "geometries": shape_fingerprints,
         "deposit_steps": [
             None if item is None else {name: getattr(item, name)
-                                       for name in item.__dataclass_fields__}
+                                       for name in item.__dataclass_fields__
+                                       if name != "normal_link" or item.normal_link is not None}
             for item in deposit_steps
         ],
         "clearance_mm": clearance_mm,

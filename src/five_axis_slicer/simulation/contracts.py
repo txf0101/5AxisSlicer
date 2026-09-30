@@ -388,6 +388,7 @@ class SimulationReport:
     material_pairs_checked: int = 0
     material_pairs_pruned: int = 0
     material_unresolved_intervals: int = 0
+    material_allowed_contact_intervals: int = 0
 
     def __post_init__(self) -> None:
         if self.job_status not in _JOBS or self.outcome not in _OUTCOMES:
@@ -417,6 +418,7 @@ class SimulationReport:
             "material_pairs_checked": self.material_pairs_checked,
             "material_pairs_pruned": self.material_pairs_pruned,
             "material_unresolved_intervals": self.material_unresolved_intervals,
+            "material_allowed_contact_intervals": self.material_allowed_contact_intervals,
         }
 
     @classmethod
@@ -442,6 +444,7 @@ class SimulationReport:
             material_pairs_checked=int(data.get("material_pairs_checked", 0)),
             material_pairs_pruned=int(data.get("material_pairs_pruned", 0)),
             material_unresolved_intervals=int(data.get("material_unresolved_intervals", 0)),
+            material_allowed_contact_intervals=int(data.get("material_allowed_contact_intervals", 0)),
         )
 
 
@@ -449,7 +452,7 @@ def _validate_report_coverage(report: SimulationReport) -> None:
     if min(report.checked_intervals, report.unresolved_intervals,
            report.collision_events, report.clearance_events,
            report.material_pairs_checked, report.material_pairs_pruned,
-           report.material_unresolved_intervals) < 0:
+           report.material_unresolved_intervals, report.material_allowed_contact_intervals) < 0:
         raise ValueError("report counts cannot be negative")
     if report.tolerance_mm is not None and (
         not math.isfinite(report.tolerance_mm) or report.tolerance_mm < 0

@@ -127,6 +127,7 @@ class TubeSetupPage(QWidget):
     save_requested = pyqtSignal()
     state_changed = pyqtSignal(dict)
     error_raised = pyqtSignal(str)
+    simulation_requested = pyqtSignal(str)
 
     def __init__(
         self,
@@ -180,7 +181,6 @@ class TubeSetupPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
-
         body = QHBoxLayout()
         body.setSpacing(10)
         body.addWidget(self._build_tree_panel())

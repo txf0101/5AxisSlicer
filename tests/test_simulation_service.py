@@ -120,6 +120,24 @@ def test_material_contact_rule_can_name_generated_material() -> None:
     assert replace(scene, contact_rules=(rule,)).contact_rules == (rule,)
 
 
+def test_generated_nozzle_qualifications_survive_job_reload(tmp_path) -> None:
+    from five_axis_slicer.simulation.job_io import load_job
+
+    scene, profile, geometry, source, segments = _input()
+    qualifications = ("nozzle_orifice_solid_proxy", "nozzle_profile_unmeasured",
+                      "selected_nozzle_envelope_missing")
+    source = replace(source, unresolved=qualifications)
+    path = tmp_path / "qualified_job.json"
+    save_job(path, SimulationJobInput(scene, profile, source, segments, geometry, (), ()))
+    reopened = load_job(path)
+    result = SimulationService().run(
+        reopened.scene, reopened.profile, reopened.geometries, reopened.source,
+        reopened.segments,
+    )
+    assert result.report.outcome == "indeterminate"
+    assert set(qualifications).issubset(result.report.unknown_items)
+
+
 def test_material_is_added_incrementally_and_later_travel_hits_history() -> None:
     scene, profile, geometry, source, _ = _input(obstacle_x=40)
     scene = replace(scene, contact_rules=(ContactRule(
@@ -238,6 +256,10 @@ def test_qt_page_uses_same_service_and_marks_setting_change_stale(tmp_path,
         router.dispatch("/simulation/illustrative", {"output": str(illustrative)})
         assert page.job is not None and page.job.scene.setup_basis == "nominal_unverified"
         assert illustrative.exists()
+        assert page.cursor is None and page.result is None
+        assert page.slider.maximum() == page.slider.value() == 0
+        assert page.position_label.text() == "路径 0"
+        assert page.play_button.text() == "播放"
     finally:
         assert page.shutdown(1000)
         page.close()

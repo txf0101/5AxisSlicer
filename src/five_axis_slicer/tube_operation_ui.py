@@ -112,16 +112,24 @@ def build_editor(page: Any) -> QWidget:
     page.operation_cancel_button = QPushButton()
     page.operation_preview_button = QPushButton()
     page.operation_export_button = QPushButton()
+    page.operation_simulation_button = QPushButton()
+    page.operation_simulation_button.setObjectName("primaryButton")
     actions.addWidget(page.operation_generate_button, 0, 0)
     actions.addWidget(page.operation_cancel_button, 0, 1)
     actions.addWidget(page.operation_preview_button, 1, 0)
     actions.addWidget(page.operation_export_button, 1, 1)
+    actions.addWidget(page.operation_simulation_button, 2, 0, 1, 2)
     page.operation_generate_button.clicked.connect(
         lambda _checked=False, owner=page: generate(owner)
     )
     page.operation_cancel_button.clicked.connect(lambda _checked=False, owner=page: cancel(owner))
     page.operation_preview_button.clicked.connect(lambda _checked=False, owner=page: preview(owner))
     page.operation_export_button.clicked.connect(lambda _checked=False, owner=page: export(owner))
+    page.operation_simulation_button.clicked.connect(
+        lambda _checked=False, owner=page: owner.simulation_requested.emit(
+            owner._selected_operation_id
+        )
+    )
     page.operation_generation_status = QLabel()
     page.operation_generation_status.setWordWrap(True)
     page._operation_generation_status_key = None
@@ -369,6 +377,7 @@ def retranslate(page: Any, translate: Callable[[str], str]) -> None:
     page.operation_cancel_button.setText(translate("cancel_generation"))
     page.operation_preview_button.setText(translate("preview_result"))
     page.operation_export_button.setText(translate("export_result"))
+    page.operation_simulation_button.setText(translate("simulation_check"))
     if page._operation_feedback_key is not None:
         page.operation_feedback.setText(translate(page._operation_feedback_key))
     if page.editor_stack.currentWidget() is page.operation_editor:
@@ -446,8 +455,11 @@ def _refresh_product_status(page: Any, *, preserve_message: bool = False) -> Non
         page._operation_generation_status_key = f"generation_{status}"
         page.operation_generation_status.setText(message)
     applied = not page._operation_apply_failed
-    page.operation_preview_button.setEnabled(applied and status in {"ready", "warning"})
-    page.operation_export_button.setEnabled(applied and status in {"ready", "warning"})
+    has_result = page.controller.product_result(page._selected_operation_id) is not None
+    current = applied and has_result and status in {"ready", "warning"}
+    page.operation_preview_button.setEnabled(current)
+    page.operation_export_button.setEnabled(current)
+    page.operation_simulation_button.setEnabled(current)
     page.operation_generate_button.setEnabled(
         applied and page.model is not None and page.controller.setup_ready and not page.controller.has_drafts
     )
@@ -492,6 +504,7 @@ def _set_generation_busy(page: Any, busy: bool) -> None:
     if busy:
         page.operation_preview_button.setEnabled(False)
         page.operation_export_button.setEnabled(False)
+        page.operation_simulation_button.setEnabled(False)
     page.operation_cancel_button.setEnabled(busy)
 
 

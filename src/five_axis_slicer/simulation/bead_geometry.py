@@ -1,0 +1,213 @@
+"""Volume-preserving ruled bead meshes with explicit endpoint sections."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+
+from ..manufacturing.coordinates import RigidTransform
+from .geometry import CollisionGeometry, Point3, Triangle
+
+
+@dataclass(frozen=True, slots=True)
+class BeadSweep:
+    start_mm: Point3
+    end_mm: Point3
+    start_width_mm: float
+    start_height_mm: float
+    end_width_mm: float
+    end_height_mm: float
+    start_normal: Point3
+    end_normal: Point3
+    width_adjust_mm: float
+    arc_segments: int = 16
+
+    @classmethod
+    def fitted(cls, start: Point3, end: Point3, widths: tuple[float, float],
+               heights: tuple[float, float], normals: tuple[Point3, Point3],
+               material_mm3: float, *, arc_segments: int = 16) -> BeadSweep:
+        if arc_segments < 4:
+            raise ValueError("rounded bead requires at least four chords per semicircle")
+        if math.dist(start, end) < 1e-9:
+            raise ValueError("rounded bead requires a nonzero deposition move")
+        sweep = cls(start, end, widths[0], heights[0], widths[1], heights[1],
+                    *normals, 0.0, arc_segments)
+        if min(widths[i] - heights[i] for i in range(2)) < -1e-9:
+            raise ValueError("rounded bead width is smaller than layer thickness")
+        # Every vertex is affine in the width correction. Its cubic volume
+        # coefficient vanishes because all width directions are perpendicular
+        # to the common tangent. Three volumes therefore determine the quadratic.
+        volumes = [sweep.volume(delta) for delta in (0.0, 1.0, 2.0)]
+        quadratic = (volumes[2] - 2 * volumes[1] + volumes[0]) / 2
+        linear = volumes[1] - volumes[0] - quadratic
+        constant = volumes[0] - material_mm3
+        candidates = _volume_roots(quadratic, linear, constant)
+        minimum = max(heights[i] - widths[i] for i in range(2))
+        candidates = [value for value in candidates if math.isfinite(value)
+                      and value >= minimum - 1e-9]
+        if not candidates:
+            raise ValueError("material volume cannot fit the declared bead thickness")
+        delta = min(candidates, key=abs)
+        if abs(sweep.volume(delta) - material_mm3) > max(1e-9, material_mm3 * 1e-8):
+            raise ValueError("rounded bead volume fit failed")
+        return cls(start, end, widths[0], heights[0], widths[1], heights[1],
+                   *normals, delta, arc_segments)
+
+    def rings(self, delta: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+        correction = self.width_adjust_mm if delta is None else delta
+        tangent = _unit(np.asarray(self.end_mm) - np.asarray(self.start_mm))
+        rings = []
+        for width, height, normal in (
+            (self.start_width_mm, self.start_height_mm, self.start_normal),
+            (self.end_width_mm, self.end_height_mm, self.end_normal),
+        ):
+            n = _unit(np.asarray(normal))
+            lateral = _unit(np.cross(n, tangent))
+            cosine, sine, signs = _arc_parameters(self.arc_segments)
+            y = signs * (width + correction - height) / 2 + cosine * height / 2
+            z = sine * height / 2
+            rings.append(y[:, None] * lateral + z[:, None] * n)
+        return rings[0], rings[1]
+
+    def volume(self, delta: float | None = None) -> float:
+        a, b = self.rings(delta)
+        vector = np.asarray(self.end_mm) - np.asarray(self.start_mm)
+        vertices, triangles = _closed_loft(a - vector / 2, b + vector / 2)
+        return mesh_volume(vertices, triangles)
+
+    def support_bound(self, direction: Point3, lo: float, hi: float) -> float:
+        """Upper support of the continuous rounded loft in link coordinates."""
+        d = np.asarray(direction)
+        tangent = _unit(np.asarray(self.end_mm) - np.asarray(self.start_mm))
+        supports = []
+        for center, width, height, normal in (
+            (self.start_mm, self.start_width_mm, self.start_height_mm, self.start_normal),
+            (self.end_mm, self.end_width_mm, self.end_height_mm, self.end_normal),
+        ):
+            n = _unit(np.asarray(normal))
+            lateral = _unit(np.cross(n, tangent))
+            side, thickness = float(d @ lateral), float(d @ n)
+            supports.append(float(d @ np.asarray(center))
+                            + abs(side) * (width + self.width_adjust_mm - height) / 2
+                            + height / 2 * math.hypot(side, thickness))
+        return max((1 - u) * supports[0] + u * supports[1] for u in (lo, hi))
+
+    def geometry(self, lo: float, hi: float,
+                 link_from_bead: RigidTransform) -> CollisionGeometry:
+        a, b = self.rings()
+        vector = np.asarray(self.end_mm) - np.asarray(self.start_mm)
+        vertices, faces = (_closed_loft(a - vector / 2, b + vector / 2)
+                           if lo == 0 and hi == 1 else
+                           _slice_loft(a - vector / 2, b + vector / 2, lo, hi))
+        rotation = np.asarray(link_from_bead.rotation)
+        center = vector * ((lo + hi) / 2 - 0.5)
+        local = (np.asarray(vertices) - center) @ rotation
+        vertices = tuple((float(p[0]), float(p[1]), float(p[2])) for p in local)
+        error = max(self.start_height_mm, self.end_height_mm) / 2 * (
+            1 - math.cos(math.pi / (2 * self.arc_segments)))
+        # The two triangles of a nonplanar side approximate its bilinear ruled
+        # surface. Keep that geometric error independently of time subdivision.
+        edge_change = (b - np.roll(b, -1, axis=0)) - (a - np.roll(a, -1, axis=0))
+        error += float(np.linalg.norm(edge_change, axis=1).max()) / 4
+        return CollisionGeometry("mesh", vertices_mm=vertices, triangles=faces,
+                                 approximation_mm=error)
+
+
+def _volume_roots(quadratic: float, linear: float, constant: float) -> list[float]:
+    if abs(quadratic) < 1e-10 * max(abs(linear), 1e-12):
+        return [-constant / linear] if abs(linear) > 1e-12 else []
+    discriminant = linear * linear - 4 * quadratic * constant
+    return ([] if discriminant < 0 else
+            [(-linear + sign * math.sqrt(discriminant)) / (2 * quadratic)
+             for sign in (-1, 1)])
+
+
+def mesh_volume(vertices: tuple[Point3, ...], faces: tuple[Triangle, ...]) -> float:
+    points = np.asarray(vertices)
+    indices = np.asarray(faces)
+    a, b, c = (points[indices[:, i]] for i in range(3))
+    return abs(float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum())) / 6
+
+
+def _unit(vector: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vector))
+    if not math.isfinite(norm) or norm < 1e-10:
+        raise ValueError("bead section normal is parallel to the deposition tangent")
+    return vector / norm
+
+
+@lru_cache(maxsize=8)
+def _arc_parameters(segments: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    angles = np.concatenate((np.linspace(-math.pi / 2, math.pi / 2, segments + 1),
+                             np.linspace(math.pi / 2, 3 * math.pi / 2, segments + 1)))
+    signs = np.concatenate((np.ones(segments + 1), -np.ones(segments + 1)))
+    return np.cos(angles), np.sin(angles), signs
+
+
+def _closed_loft(a: np.ndarray, b: np.ndarray
+                 ) -> tuple[tuple[Point3, ...], tuple[Triangle, ...]]:
+    count = len(a)
+    points = np.concatenate((a, b, a.mean(axis=0)[None, :], b.mean(axis=0)[None, :]))
+    faces: list[Triangle] = []
+    for i in range(count):
+        j = (i + 1) % count
+        faces.extend(((i, j, j + count), (i, j + count, i + count),
+                      (2 * count, j, i), (2 * count + 1, i + count, j + count)))
+    return tuple((float(p[0]), float(p[1]), float(p[2])) for p in points), tuple(faces)
+
+
+def _slice_loft(a: np.ndarray, b: np.ndarray, lo: float, hi: float
+                ) -> tuple[tuple[Point3, ...], tuple[Triangle, ...]]:
+    """Clip the parent's triangles, keeping identical surfaces at every split."""
+    vertices: list[Point3] = []
+    indices: dict[Point3, int] = {}
+    faces: list[Triangle] = []
+
+    def add_face(points: list[np.ndarray]) -> None:
+        ids = []
+        for point in points:
+            key = (round(float(point[0]), 12), round(float(point[1]), 12),
+                   round(float(point[2]), 12))
+            if key not in indices:
+                indices[key] = len(vertices)
+                vertices.append((float(point[0]), float(point[1]), float(point[2])))
+            ids.append(indices[key])
+        for i in range(1, len(ids) - 1):
+            if len({ids[0], ids[i], ids[i + 1]}) == 3:
+                faces.append((ids[0], ids[i], ids[i + 1]))
+
+    count = len(a)
+    for i in range(count):
+        j = (i + 1) % count
+        for triangle in (((a[i], 0.0), (a[j], 0.0), (b[j], 1.0)),
+                         ((a[i], 0.0), (b[j], 1.0), (b[i], 1.0))):
+            polygon = _clip_parameter(list(triangle), lo, True)
+            polygon = _clip_parameter(polygon, hi, False)
+            add_face([point for point, _ in polygon])
+    for u, reverse in ((lo, True), (hi, False)):
+        ring: list[np.ndarray] = []
+        for i in range(count):
+            ring.extend(((1 - u) * a[i] + u * b[i],
+                         (1 - u) * a[i] + u * b[(i + 1) % count]))
+        center = np.mean(ring, axis=0)
+        for i in range(len(ring)):
+            edge = [ring[i], ring[(i + 1) % len(ring)]]
+            add_face([center, *(reversed(edge) if reverse else edge)])
+    return tuple(vertices), tuple(faces)
+
+
+def _clip_parameter(polygon: list[tuple[np.ndarray, float]], boundary: float,
+                    greater: bool) -> list[tuple[np.ndarray, float]]:
+    result = []
+    for current, following in zip(polygon, polygon[1:] + polygon[:1]):
+        inside = current[1] >= boundary if greater else current[1] <= boundary
+        next_inside = following[1] >= boundary if greater else following[1] <= boundary
+        if inside:
+            result.append(current)
+        if inside != next_inside:
+            fraction = (boundary - current[1]) / (following[1] - current[1])
+            result.append(((1 - fraction) * current[0] + fraction * following[0], boundary))
+    return result

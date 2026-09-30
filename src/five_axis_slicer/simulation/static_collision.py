@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.TopAbs import TopAbs_IN, TopAbs_ON
 from OCP.gp import gp_Pnt
 
+from ..manufacturing.coordinates import RigidTransform
 from .geometry import CollisionBody, CollisionGeometry, Point3
 
 
@@ -39,6 +41,8 @@ class FCLStaticBackend:
         self._fcl: Any = fcl
         self._geometry_cache: dict[tuple[Any, ...], Any] = {}
         self._mesh_owners: dict[int, CollisionGeometry] = {}
+        self._objects: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._inverses: OrderedDict[RigidTransform, RigidTransform] = OrderedDict()
 
     def query(
         self, first: CollisionBody, second: CollisionBody, *, clearance_mm: float = 0.0
@@ -54,7 +58,7 @@ class FCLStaticBackend:
         if collision:
             return StaticQuery("collision", 0.0, uncertainty,
                                contact_point_machine_mm=point)
-        containment, contained_point = _contained(first, second)
+        containment, contained_point = _contained(first, second, self._inverse)
         if containment is True:
             return StaticQuery("collision", 0.0, uncertainty,
                                "solid_containment", contained_point)
@@ -82,11 +86,28 @@ class FCLStaticBackend:
 
     def _object(self, body: CollisionBody) -> Any:
         matrix = body.T_machine_from_body.matrix
+        shape = self._shape(body.geometry)
+        key = (id(shape), matrix)
+        if key in self._objects:
+            self._objects.move_to_end(key)
+            return self._objects[key]
         transform = self._fcl.Transform(
             np.asarray([row[:3] for row in matrix[:3]], dtype=np.float64),
             np.asarray([row[3] for row in matrix[:3]], dtype=np.float64),
         )
-        return self._fcl.CollisionObject(self._shape(body.geometry), transform)
+        obj = self._fcl.CollisionObject(shape, transform)
+        self._objects[key] = obj
+        if len(self._objects) > 1024:
+            self._objects.popitem(last=False)
+        return obj
+
+    def _inverse(self, transform: RigidTransform) -> RigidTransform:
+        if transform not in self._inverses:
+            self._inverses[transform] = transform.inverse()
+            if len(self._inverses) > 1024:
+                self._inverses.popitem(last=False)
+        self._inverses.move_to_end(transform)
+        return self._inverses[transform]
 
     def ccd_translation(
         self, first_start: CollisionBody, first_end: CollisionBody,
@@ -160,12 +181,13 @@ def _classify_distance(distance: float, uncertainty: float,
     return StaticQuery("separated", distance, uncertainty)
 
 
-def _contained(first: CollisionBody, second: CollisionBody) -> tuple[bool | None,
-                                                                     Point3 | None]:
+def _contained(first: CollisionBody, second: CollisionBody,
+               inverse: Callable[[RigidTransform], RigidTransform] | None = None,
+               ) -> tuple[bool | None, Point3 | None]:
     uncertain = False
     for container, candidate in ((second, first), (first, second)):
         for point in _sample_points(candidate):
-            result = _inside(container, point)
+            result = _inside(container, point, inverse)
             if result is True:
                 return True, point
             uncertain |= result is None
@@ -181,8 +203,11 @@ def _sample_points(body: CollisionBody) -> tuple[Point3, ...]:
     return tuple(body.T_machine_from_body.transform_point(point) for point in points)
 
 
-def _inside(body: CollisionBody, point_machine: Point3) -> bool | None:
-    point = body.T_machine_from_body.inverse().transform_point(point_machine)
+def _inside(body: CollisionBody, point_machine: Point3,
+            inverse: Callable[[RigidTransform], RigidTransform] | None = None) -> bool | None:
+    transform = (body.T_machine_from_body.inverse() if inverse is None
+                 else inverse(body.T_machine_from_body))
+    point = transform.transform_point(point_machine)
     geometry = body.geometry
     if geometry.kind == "sphere":
         return math.sqrt(sum(v * v for v in point)) < geometry.dimensions_mm[0] - 1e-8

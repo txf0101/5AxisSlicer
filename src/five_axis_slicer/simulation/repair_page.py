@@ -189,7 +189,9 @@ class SimulationRepairPanel(QWidget):
             return
         try:
             create_illustrative_job(path, self.host.job.source, self.host.job.segments,
-                                    dimensions=dimensions, workpiece_stl=model or None)
+                                    dimensions=dimensions, workpiece_stl=model or None,
+                                    profile=self.host.job.profile,
+                                    deposit_steps=self.host.job.deposit_steps)
             self.host.open_job(path)
             self.host.summary.setText(self.host.summary.text()
                                       + sim_text(self.language, "illustrative_note"))

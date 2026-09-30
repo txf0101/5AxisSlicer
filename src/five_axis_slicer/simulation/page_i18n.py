@@ -13,6 +13,20 @@ if TYPE_CHECKING:
 def retranslate_page(page: SimulationPage, language: str) -> None:
     page.language = language if language in {"zh", "en"} else "zh"
     for control, key in (
+        (page.page_title, "page_title"),
+        (page.page_subtitle, "page_subtitle"),
+        (page.return_workbench_button, "back_workbench"),
+        (page.source_title, "source_title"),
+        (page.binding_title, "binding_title"),
+        (page.scene_title, "scene_title"),
+        (page.advanced_button, "advanced"),
+    ):
+        control.setText(sim_text(page.language, key))
+    for label, key in zip(
+        page.binding_labels, ("binding_part", "binding_link", "binding_role"), strict=True
+    ):
+        label.setText(sim_text(page.language, key))
+    for control, key in (
         (page.open_button, "open_job"), (page.load_button, "load"),
         (page.run_button, "check"), (page.cancel_button, "cancel"),
         (page.reopen_button, "reopen_result"), (page.jog_button, "jog"),
@@ -26,6 +40,7 @@ def retranslate_page(page: SimulationPage, language: str) -> None:
     page.clearance.setSuffix(sim_text(page.language, "clearance_unit"))
     page.repairs.set_language(page.language)
     page.video.set_language(page.language)
+    page._show_scope()
     if page.result is not None:
         page._show_report()
         page._seek_slider(page.slider.value())
