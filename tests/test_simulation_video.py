@@ -199,6 +199,64 @@ def test_native_curved_material_partial_frame_uses_original_command_prefix():
         renderer.window.Finalize()
 
 
+def test_desktop_material_partial_rewind_highlight_and_jog(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5.QtWidgets import QApplication
+    from five_axis_slicer.simulation.page import SimulationPage
+    from five_axis_slicer.simulation.material import MaterialLedger
+    from types import SimpleNamespace
+    from vtkmodules.vtkRenderingCore import vtkRenderer, vtkRenderWindow
+
+    app = QApplication.instance() or QApplication([])
+    result, profile, geometries = _result()
+    step = DepositStep(0, (0, 0, 0), (2, 0, 0), profile.workpiece_link_id,
+                       "L0", "extrude", 0.2, 0.5, 0.3,
+                       normal_link=(0, 0, 1), geometry_version="rounded_ruled_v3")
+    result = replace(result, segments=(replace(result.segments[0], event_type="extrude"),
+                                       result.segments[1]), deposit_steps=(step, None))
+    save_result(tmp_path / "result", result, profile, geometries)
+    page = SimulationPage(enable_vtk=False)
+    window = vtkRenderWindow()
+    window.SetOffScreenRendering(1)
+    page._renderer = vtkRenderer()
+    window.AddRenderer(page._renderer)
+    page._vtk_view = SimpleNamespace(GetRenderWindow=lambda: window)
+    try:
+        page.open_result(str(tmp_path / "result"))
+        view = page._material_view
+        assert view is not None
+        assembly = view.assemblies[step.link_id]
+        assert assembly.GetParts().GetNumberOfItems() == 0
+        page.slider.setValue(500)
+        expected = MaterialLedger(machine=profile).apply(step, up_to_u=0.5)
+        assert view.bead_count == len(expected) > 0
+        actor = view.actors[expected[0].bead_id]
+        actor.GetMapper().Update()
+        assert actor.GetMapper().GetInput().GetNumberOfPoints() == len(
+            expected[0].collision_geometry().vertices_mm)
+        view.highlight(expected[0].bead_id)
+        assert actor.GetProperty().GetColor() == pytest.approx((1, 0.25, 0.18))
+        page.slider.setValue(1000)
+        complete_count = view.bead_count
+        page.slider.setValue(0)
+        assert assembly.GetParts().GetNumberOfItems() == view.bead_count == 0
+        page.slider.setValue(1000)
+        assert view.bead_count == complete_count
+        page.joint_selector.setCurrentText("A")
+        page.jog_delta.setValue(0.25)
+        page._jog()
+        expected_transform = profile.forward_kinematics(page._jog_positions)[step.link_id]
+        matrix = assembly.GetUserMatrix()
+        for row in range(4):
+            for column in range(4):
+                assert matrix.GetElement(row, column) == pytest.approx(
+                    expected_transform.matrix[row][column])
+        app.processEvents()
+    finally:
+        page.close()
+        window.Finalize()
+
+
 def test_qt_http_video_export_and_english_controls(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr("five_axis_slicer.simulation.video_export._find_ffmpeg",

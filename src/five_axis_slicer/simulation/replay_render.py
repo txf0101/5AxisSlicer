@@ -9,7 +9,7 @@ from ..manufacturing.coordinates import RigidTransform
 from ..manufacturing.machine import MachineProfile
 from .geometry import CollisionGeometry
 from .kinematics import evaluate_scene_pose
-from .material import DepositStep, DepositedBead, MaterialLedger
+from .replay_material import MaterialReplayView
 from .service import ReplayCursor, SimulationResult
 
 
@@ -31,12 +31,9 @@ class SceneFrameRenderer:
         self.renderer.SetBackground(0.07, 0.10, 0.16)
         self.window.AddRenderer(self.renderer)
         self.actors: dict[str, Any] = {}
-        self.material_assemblies: dict[str, Any] = {}
-        self._ledger = MaterialLedger(machine=profile)
-        self._completed_steps = 0
-        self._partial_actors: list[tuple[Any, Any]] = []
         self._build_actors(geometries)
-        self._build_material()
+        self.material_view = MaterialReplayView(result, profile, self.renderer)
+        self.material_assemblies = self.material_view.assemblies
         self.label = vtkTextActor()
         self.label.GetTextProperty().SetFontSize(12)
         self.label.GetTextProperty().SetColor(1.0, 1.0, 1.0)
@@ -81,22 +78,11 @@ class SceneFrameRenderer:
         return tuple(value for low, high in limits for value in (low, high))  # type: ignore[return-value]
 
     def _build_actors(self, geometries: Mapping[str, CollisionGeometry]) -> None:
-        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
-
         for instance in self.result.scene.instances:
             geometry = geometries.get(instance.instance_id)
             if geometry is None:
                 continue
-            source = _vtk_geometry(geometry)
-            mapper = vtkPolyDataMapper()
-            if geometry.kind == "mesh":
-                mapper.SetInputData(source)
-            else:
-                mapper.SetInputConnection(source.GetOutputPort())
-            actor = vtkActor()
-            actor.SetMapper(mapper)
-            if geometry.kind == "cylinder":
-                actor.RotateX(90)
+            actor = _vtk_actor(geometry)
             actor.GetProperty().SetColor(
                 *((0.96, 0.47, 0.20) if instance.role == "tool" else
                   (0.38, 0.73, 0.95) if instance.role == "workpiece" else
@@ -104,16 +90,6 @@ class SceneFrameRenderer:
             )
             self.renderer.AddActor(actor)
             self.actors[instance.instance_id] = actor
-
-    def _build_material(self) -> None:
-        from vtkmodules.vtkRenderingCore import vtkAssembly
-
-        for step in self.result.deposit_steps:
-            if step is None or step.link_id in self.material_assemblies:
-                continue
-            assembly = vtkAssembly()
-            self.material_assemblies[step.link_id] = assembly
-            self.renderer.AddActor(assembly)
 
     def render_position(self, position: float, source_time_s: float) -> None:
         pose = self.cursor.seek(position)
@@ -126,53 +102,12 @@ class SceneFrameRenderer:
         )
         self.window.Render()
 
+    @property
+    def _partial_actors(self) -> list[tuple[Any, Any]]:
+        return [(assembly, actor) for assembly, actor, _ in self.material_view.partial_actors]
+
     def _update_material(self, position: float, positions: Mapping[str, float]) -> None:
-        for assembly, actor in self._partial_actors:
-            assembly.RemovePart(actor)
-        self._partial_actors.clear()
-        completed = min(int(position), len(self.result.segments))
-        if completed < self._completed_steps:
-            self._ledger = MaterialLedger(machine=self.profile)
-            self._completed_steps = 0
-            for assembly in self.material_assemblies.values():
-                assembly.GetParts().RemoveAllItems()
-        for index in range(self._completed_steps, completed):
-            step = self._step(index)
-            if step is not None:
-                self._add_beads(self._ledger.apply(step))
-        self._completed_steps = completed
-        if completed < len(self.result.segments) and position > completed:
-            step = self._step(completed)
-            if step is not None and step.event_type == "extrude":
-                fraction = position - completed
-                temporary = MaterialLedger(machine=self.profile)
-                self._partial_actors = self._add_beads(temporary.apply(step, up_to_u=fraction))
-        transforms = self.profile.forward_kinematics(positions)
-        for link, assembly in self.material_assemblies.items():
-            assembly.SetUserMatrix(_vtk_matrix(transforms[link]))
-
-    def _step(self, index: int) -> DepositStep | None:
-        return self.result.deposit_steps[index] if index < len(self.result.deposit_steps) else None
-
-    def _add_beads(self, beads: tuple[DepositedBead, ...]) -> list[tuple[Any, Any]]:
-        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
-
-        added: list[tuple[Any, Any]] = []
-        for bead in beads:
-            shape = _vtk_geometry(bead.collision_geometry())
-            mapper = vtkPolyDataMapper()
-            if hasattr(shape, "GetOutputPort"):
-                mapper.SetInputConnection(shape.GetOutputPort())
-            else:
-                mapper.SetInputData(shape)
-            actor = vtkActor()
-            actor.SetMapper(mapper)
-            actor.SetUserMatrix(_vtk_matrix(bead.T_link_from_bead()))
-            actor.GetProperty().SetColor(0.95, 0.82, 0.22)
-            assembly = self.material_assemblies[bead.link_id]
-            assembly.AddPart(actor)
-            added.append((assembly, actor))
-        return added
+        self.material_view.update(position, positions)
 
     def write_png(self, path: Path) -> None:
         from vtkmodules.vtkIOImage import vtkPNGWriter
@@ -226,6 +161,22 @@ def _vtk_geometry(geometry: CollisionGeometry) -> Any:
     mesh.SetPoints(points)
     mesh.SetPolys(faces)
     return mesh
+
+
+def _vtk_actor(geometry: CollisionGeometry) -> Any:
+    from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
+
+    source = _vtk_geometry(geometry)
+    mapper = vtkPolyDataMapper()
+    if geometry.kind == "mesh":
+        mapper.SetInputData(source)
+    else:
+        mapper.SetInputConnection(source.GetOutputPort())
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    if geometry.kind == "cylinder":
+        actor.RotateX(90)
+    return actor
 
 
 def _vtk_matrix(transform: RigidTransform) -> Any:

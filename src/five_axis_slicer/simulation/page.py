@@ -25,7 +25,8 @@ from .page_i18n import retranslate_page
 from .page_controls import build_binding
 from .page_layout import build_inputs, build_page_layout
 from .repair_page import SimulationRepairPanel
-from .replay_render import _vtk_geometry, _vtk_matrix
+from .replay_render import _vtk_actor, _vtk_matrix
+from .replay_material import MaterialReplayView
 from .service import ReplayCursor, SimulationJobOwner, SimulationResult
 from .video_page import SimulationVideoPanel
 
@@ -86,6 +87,7 @@ class SimulationPage(QWidget):
         self._actors: dict[str, Any] = {}
         self._renderer: Any = None
         self._vtk_view: Any = None
+        self._material_view: MaterialReplayView | None = None
         self._jog_positions: dict[str, float] = {}
         self._edited = False
         self.language = language
@@ -227,7 +229,7 @@ class SimulationPage(QWidget):
             return
         self._jog_positions[joint] = self._jog_positions.get(joint, 0.0) + self.jog_delta.value()
         pose = evaluate_scene_pose(self.job.scene, self.job.profile, self._jog_positions)
-        self._update_actors(pose.instance_transforms)
+        self._update_actors(pose.instance_transforms, pose.joint_positions)
         self.summary.setText(
             f"试动 {joint} = {self._jog_positions[joint]:.3f}；参考资格 {self.job.scene.setup_basis}"
         )
@@ -428,11 +430,13 @@ class SimulationPage(QWidget):
         line = self.cursor.result.segments[index].nc_line
         axes = " ".join(f"{key}={position:.3f}" for key, position
                         in sorted(pose.joint_positions.items()))
+        self._update_actors(pose.instance_transforms, pose.joint_positions)
+        material_count = (self._material_view.bead_count if self._material_view is not None
+                          else len(self.cursor.material_at_position()))
         self.position_label.setText(sim_text(
             self.language, "replay", index=index, line=line or "?",
-            material=len(self.cursor.material_at_position()), axes=axes,
+            material=material_count, axes=axes,
         ))
-        self._update_actors(pose.instance_transforms)
         focused = self.cursor.focused_events()
         if focused:
             self.events.setCurrentRow(self.cursor.result.report.events.index(focused[0]))
@@ -487,6 +491,8 @@ class SimulationPage(QWidget):
         self.slider.setValue(round((event.segment_index + event.u_start) * 1000))
         self.instance_selector.setCurrentText(event.first_instance_id)
         if self._vtk_view is not None and self.job is not None:
+            if self._material_view is not None:
+                self._material_view.highlight(event.second_instance_id)
             for instance in self.job.scene.instances:
                 actor = self._actors.get(instance.instance_id)
                 if actor is None:
@@ -504,28 +510,20 @@ class SimulationPage(QWidget):
     def _build_actors(self) -> None:
         if self._renderer is None or self.job is None:
             return
-        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
-
         self._renderer.RemoveAllViewProps()
         self._actors.clear()
+        self._material_view = None
         for instance in self.job.scene.instances:
             geometry = self.job.geometries.get(instance.instance_id)
             if geometry is None:
                 continue
-            source = _vtk_geometry(geometry)
-            mapper = vtkPolyDataMapper()
-            if geometry.kind == "mesh":
-                mapper.SetInputData(source)
-            else:
-                mapper.SetInputConnection(source.GetOutputPort())
-            actor = vtkActor()
-            actor.SetMapper(mapper)
-            if geometry.kind == "cylinder":
-                actor.RotateX(90)
+            actor = _vtk_actor(geometry)
             actor.GetProperty().SetColor(*(0.95, 0.45, 0.28) if instance.role == "tool"
                                            else (0.45, 0.72, 0.9))
             self._renderer.AddActor(actor)
             self._actors[instance.instance_id] = actor
+        if self.result is not None:
+            self._material_view = MaterialReplayView(self.result, self.job.profile, self._renderer)
         self._update_actors(self._actor_transforms())
         self._renderer.ResetCamera()
         camera = self._renderer.GetActiveCamera()
@@ -545,11 +543,15 @@ class SimulationPage(QWidget):
         return evaluate_scene_pose(self.job.scene, self.job.profile,
                                    self._jog_positions).instance_transforms
 
-    def _update_actors(self, transforms: Mapping[str, RigidTransform]) -> None:
+    def _update_actors(self, transforms: Mapping[str, RigidTransform],
+                       positions: Mapping[str, float] | None = None) -> None:
         if self._vtk_view is None:
             return
         for name, actor in self._actors.items():
             actor.SetUserMatrix(_vtk_matrix(transforms[name]))
+        if self._material_view is not None and self.cursor is not None:
+            self._material_view.update(self.cursor.position, positions if positions is not None
+                                      else self.cursor.seek(self.cursor.position).joint_positions)
         self._vtk_view.GetRenderWindow().Render()
 
     def state_json(self) -> dict[str, object]:
