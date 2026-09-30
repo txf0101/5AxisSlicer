@@ -96,3 +96,6 @@ Preparation includes every original material command before the selected positio
 ## Tube wedge layers and complete bead width (2026-10-01, work in progress)
 
 The current Tube case’s complete boundary audit found that a rounded bead can extend beyond its region boundary even when center-column endpoints lie on that boundary. Endpoint and thickness-range checks do not establish complete width, material coverage or support. A nozzle lift or pose change alone does not guarantee a repair: uniform height changes affect material volume, and orientation changes affect the bottom interface. Revised paths, extrusion, axis trajectories and complete material history must be checked again. Final collision acceptance of this case remains open.
+
+
+An actual-tangent indexing candidate is under validation. It shares layer boundaries along the tube centerline, covers both exact ends, and reuses bead flow and connection actions. The default slicer has not switched. Complete axis motion, chronological collision and NC checks are required before integration. Nominal interlayer gaps of single-digit micrometres are recorded as process uncertainty for subsequent flow calibration or measurement; nozzle solid-collision criteria are unchanged.
