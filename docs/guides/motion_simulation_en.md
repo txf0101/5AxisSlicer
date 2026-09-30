@@ -59,7 +59,9 @@ Real desktop clicks verified regeneration, the illustrative simulation shortcut,
 
 To use the new policy, regenerate a valid path for the current Tube operation, click **Motion Simulation (Illustrative)**, wait for the new check, and review collisions, process contact, and unresolved counts. Reopening an old result does not recompute it or update its historical conclusion.
 
-The shortcut currently creates a quick sampled job: 256/91,516 segments (0.28%) in this example. Its seven collision events do not represent the full path. Full checks require every original segment and the complete deposition history. This full run used the shared simulation service through an eight-process, 32-chunk script; the desktop **Check** button does not yet use that parallel execution. To inspect the completed full report, click **Reopen result** and select `docs/reviews/evidence/2026-09-29_sim_full_gui/full/simulation_results` inside the project. Read quick and full results separately; interpret “selected segment coverage 100%” together with the original segment count.
+The September 29 shortcut created a 256/91,516-segment (0.28%) quick job; its seven collision events do not represent the full path. The current September 30 shortcut creates every original segment and checks the complete deposition history through the shared service. The page displays completed segments and the full denominator, and supports cancellation. Progress and cancellation were exercised on the native page with the 91,516-segment job. Desktop checking remains serial in a background thread; the earlier eight-process, 32-chunk execution is not yet integrated.
+
+The old full report remains at `docs/reviews/evidence/2026-09-29_sim_full_gui/full/simulation_results` and can be read with **Reopen result**. It uses old geometry and does not qualify the current path. Full recomputation and final acceptance with new geometry remain in progress. Interpret coverage together with the original segment count and qualification gaps. Events split at motion-type and layer boundaries to distinguish descent from extrusion.
 
 ## Selected nozzle and deposited geometry (2026-09-30, work in progress)
 

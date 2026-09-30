@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace as dataclass_replace
 from functools import lru_cache
@@ -313,13 +314,15 @@ class MergedEvent:
     contact_point_machine_mm: Point3 | None = None
 
 
-def merge_events(events: Iterable[SimulationEvent], *, gap_u: float = 1e-6) -> tuple[MergedEvent, ...]:
+def merge_events(events: Iterable[SimulationEvent], *, gap_u: float = 1e-6,
+                 split_before: Iterable[int] = ()) -> tuple[MergedEvent, ...]:
     if gap_u < 0 or not math.isfinite(gap_u):
         raise ValueError("invalid merge gap")
     ordered = sorted(events, key=lambda event: (
         event.kind, event.first_instance_id, event.second_instance_id or "",
         event.segment_index + event.u_start,
     ))
+    boundaries = sorted(set(split_before))
     merged: list[MergedEvent] = []
     for event in ordered:
         previous = merged[-1] if merged else None
@@ -327,6 +330,8 @@ def merge_events(events: Iterable[SimulationEvent], *, gap_u: float = 1e-6) -> t
         if (previous is not None and previous.kind == event.kind
                 and previous.first_instance_id == event.first_instance_id
                 and previous.second_instance_id == event.second_instance_id
+                and bisect_right(boundaries, previous.end_segment)
+                == bisect_right(boundaries, event.segment_index)
                 and start <= previous.end_segment + previous.end_u + gap_u):
             minima = [v for v in (previous.minimum_clearance_mm, event.minimum_clearance_mm)
                       if v is not None]

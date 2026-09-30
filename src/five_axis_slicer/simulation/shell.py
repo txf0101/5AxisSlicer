@@ -31,7 +31,7 @@ class _PrepareTubeJob(QThread):
         try:
             job = job_from_tube_product(
                 self.product, self.profile, self.destination,
-                max_segments=256, nozzle_profile=self.nozzle_profile,
+                nozzle_profile=self.nozzle_profile,
             )
             save_job(self.destination, job)
             self.completed.emit(job, None)

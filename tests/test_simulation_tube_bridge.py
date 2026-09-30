@@ -196,7 +196,7 @@ def test_quick_scan_keeps_provenance_and_discloses_omissions(tmp_path) -> None:
         replace(deposition, point_id=f"deposit-{index}",
                 position=(float(index), 0, 5),
                 material_volume_mm3=0.6 if index == 1 else 0.12)
-        for index in range(1, 40)
+        for index in range(1, 300)
     )
     path = replace(product.toolpath, points=points)
     samples = tuple(
@@ -215,7 +215,7 @@ def test_quick_scan_keeps_provenance_and_discloses_omissions(tmp_path) -> None:
     assert job.source.locations[0].point_id == points[0].point_id
     assert job.source.locations[-1].point_id == points[-1].point_id
     assert [item.segment_index for item in job.source.locations] == list(range(16))
-    assert "path_sampled:16/40" in job.asset_issues
+    assert "path_sampled:16/300" in job.asset_issues
     assert "intervening_material_not_checked" in job.asset_issues
     assert job.scene.setup_basis == "nominal_unverified"
     save_job(tmp_path / "quick.json", job)
@@ -225,5 +225,18 @@ def test_quick_scan_keeps_provenance_and_discloses_omissions(tmp_path) -> None:
         loaded.segments, deposit_steps=loaded.deposit_steps,
         input_issues=loaded.asset_issues,
     )
-    assert "path_sampled:16/40" in result.report.unknown_items
+    assert "path_sampled:16/300" in result.report.unknown_items
     assert "intervening_material_not_checked" in result.report.unknown_items
+    from five_axis_slicer.simulation.shell import _PrepareTubeJob
+
+    completed = []
+    worker = _PrepareTubeJob(product, profile, None, tmp_path / 'full.json', None)
+    worker.completed.connect(lambda job, error: completed.append((job,error)))
+    worker.run()
+    full, error = completed[0]
+    assert error is None
+    assert len(full.segments) == len(full.deposit_steps) == 300
+    assert not any(item.startswith('path_sampled:') for item in full.source.unresolved)
+    saved = load_job(tmp_path / 'full.json')
+    assert len(saved.segments) == 300
+    assert saved.segments[-1].end_positions['X'] == 299

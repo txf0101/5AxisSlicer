@@ -104,6 +104,8 @@ def test_service_routes_saved_nozzle_and_history_to_nominal_backend(tmp_path):
     result = SimulationService().run(scene, machine, geometry, source, segments,
                                      deposit_steps=steps)
     assert result.report.outcome == 'collision'
+    assert {'nozzle_orifice_solid_proxy', 'nozzle_profile_unmeasured'}.issubset(
+        result.report.unknown_items)
     assert 'occt-7.8-nominal-material-v1' in result.report.backend_id
     assert any(e.kind == 'collision' and e.segment_index == 1 and e.nc_line == 12
                for e in result.report.events)

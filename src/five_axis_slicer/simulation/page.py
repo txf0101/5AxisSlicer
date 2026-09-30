@@ -40,6 +40,7 @@ def _thread_running(worker: QThread | None) -> bool:
 
 class _RunThread(QThread):
     completed = pyqtSignal(object, object)
+    progress = pyqtSignal(int, int)
 
     def __init__(self, owner: SimulationJobOwner, job: SimulationJobInput,
                  clearance_mm: float, parent: QWidget) -> None:
@@ -56,6 +57,7 @@ class _RunThread(QThread):
                 deposit_steps=self.job.deposit_steps,
                 input_issues=self.job.asset_issues,
                 clearance_mm=self.clearance_mm,
+                progress=self.progress.emit,
             )
             self.completed.emit(result, None)
         except Exception as exc:
@@ -283,10 +285,15 @@ class SimulationPage(QWidget):
         worker = _RunThread(self.owner, self.job, self.clearance.value(), self)
         self._worker = worker
         worker.completed.connect(self._on_completed)
+        worker.progress.connect(self._on_progress)
         worker.finished.connect(worker.deleteLater)
         worker.finished.connect(lambda: setattr(self, "_worker", None))
         worker.start()
         return self.state_json()
+
+    def _on_progress(self, checked: int, total: int) -> None:
+        self.summary.setText(sim_text(self.language, "checking_progress",
+                                      checked=checked, total=total))
 
     def cancel_check(self) -> dict[str, object]:
         self.owner.cancel()

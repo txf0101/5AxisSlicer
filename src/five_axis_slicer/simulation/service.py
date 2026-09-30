@@ -7,7 +7,7 @@ import json
 import math
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Callable, Mapping
 
 from ..manufacturing.machine import MachineProfile
@@ -17,7 +17,7 @@ from .kinematics import ScenePose, evaluate_scene_pose
 from .material import DepositStep, DepositedBead, MaterialLedger, merge_events
 from .motion import MotionValidator
 from .process_contact import allows_bottom_contact
-from .material_sweep import collision_tools, rotary_sweep_bounds
+from .material_sweep import collision_tools, rotary_sweep_bounds, transformed_geometry_bounds
 from .nominal_material import NominalMaterialBackend
 
 
@@ -70,6 +70,20 @@ class _RunState:
     unresolved: int = 0
     checked: int = 0
     cancelled: bool = False
+    event_boundaries: set[int] = field(default_factory=set)
+    previous_event_type: str | None = None
+
+    def note_event_boundary(self, index: int, event_type: str,
+                            steps: tuple[DepositStep | None, ...]) -> None:
+        if index:
+            if event_type != self.previous_event_type:
+                self.event_boundaries.add(index)
+            if steps:
+                previous, current = steps[index - 1:index + 1]
+                if (previous is not None and current is not None
+                        and previous.layer_id != current.layer_id):
+                    self.event_boundaries.add(index)
+        self.previous_event_type = event_type
 
 
 class SimulationService:
@@ -90,6 +104,7 @@ class SimulationService:
         input_issues: tuple[str, ...] = (),
         clearance_mm: float = 0.0,
         cancel: Callable[[], bool] | None = None,
+        progress: Callable[[int, int], None] | None = None,
     ) -> SimulationResult:
         if scene.machine_profile_id != profile.profile_id or not segments:
             raise ValueError("machine profile and nonempty segments are required")
@@ -99,6 +114,8 @@ class SimulationService:
             raise ValueError("invalid clearance")
         state = self._prepare(scene, profile, geometries, source, input_issues)
         for index, segment in enumerate(segments):
+            if progress is not None:
+                progress(index, len(segments))
             if cancel is not None and cancel():
                 state.cancelled = True
                 break
@@ -106,6 +123,8 @@ class SimulationService:
                                 deposit_steps, clearance_mm, cancel)
             if state.cancelled:
                 break
+            if progress is not None:
+                progress(index + 1, len(segments))
         report = self._report(state, scene, source, segments, clearance_mm)
         return SimulationResult(report, len(state.material.beads), source, scene, segments,
                                 deposit_steps)
@@ -171,6 +190,7 @@ class SimulationService:
             unknown.extend(f"nc:{item}" for item in source.unresolved)
         if source.kind == "generated_toolpath":
             unknown.extend(_generated_geometry_issues(source))
+        unknown.extend(_nozzle_geometry_issues(geometries))
         return unknown
 
     def _check_segment(
@@ -179,6 +199,7 @@ class SimulationService:
         index: int, deposit_steps: tuple[DepositStep | None, ...], clearance_mm: float,
         cancel: Callable[[], bool] | None,
     ) -> None:
+        state.note_event_boundary(index, segment.event_type, deposit_steps)
         for first, second in state.pairs:
             motion = state.validator.check_pair(first, second, segment.start_positions,
                                                 segment.end_positions,
@@ -235,7 +256,8 @@ class SimulationService:
     def _report(self, state: _RunState, scene: SimulationScene, source: SimulationSource,
                 segments: tuple[SimulationSegment, ...], clearance_mm: float
                 ) -> SimulationReport:
-        merged = merge_events(state.raw, gap_u=self.minimum_u_span + 1e-9)
+        merged = merge_events(state.raw, gap_u=self.minimum_u_span + 1e-9,
+                              split_before=state.event_boundaries)
         events = tuple(SimulationEvent(
             f"event:{number}", item.kind, item.first_instance_id,
             item.second_instance_id, item.start_segment, item.start_u, item.end_u,
@@ -294,12 +316,12 @@ class SimulationService:
             link_from_world = profile.forward_kinematics(q)[link_id].inverse()
             for tool in tool_items:
                 link_from_tool = link_from_world @ pose.instance_transforms[tool.instance_id]
-                extent = _axis_aligned_extent(geometries[tool.instance_id],
-                                              link_from_tool.matrix)
+                geometry = geometries[tool.instance_id]
+                lower, upper = transformed_geometry_bounds(geometry, link_from_tool)
+                pad = geometry.approximation_mm + 1e-6
                 for axis in range(3):
-                    center = link_from_tool.translation[axis]
-                    minimum[axis] = min(minimum[axis], center - extent[axis] - 1e-6)
-                    maximum[axis] = max(maximum[axis], center + extent[axis] + 1e-6)
+                    minimum[axis] = min(minimum[axis], lower[axis] - pad)
+                    maximum[axis] = max(maximum[axis], upper[axis] + pad)
         # With fixed rotary axes, prismatic FK translates every tool body
         # linearly in the workpiece frame. The union of endpoint AABBs therefore
         # contains its complete swept volume. Rotary motion uses displacement bounds.
@@ -387,33 +409,23 @@ class _Cancelled(Exception):
     pass
 
 
-def _axis_aligned_extent(
-    geometry: CollisionGeometry,
-    matrix: tuple[tuple[float, float, float, float], ...],
-) -> tuple[float, float, float]:
-    if geometry.kind == "sphere":
-        radius = geometry.dimensions_mm[0]
-        return (radius, radius, radius)
-    if geometry.kind == "box":
-        half = tuple(value / 2 for value in geometry.dimensions_mm)
-        extent = [sum(abs(matrix[axis][column]) * half[column]
-                      for column in range(3)) for axis in range(3)]
-        return (extent[0], extent[1], extent[2])
-    if geometry.kind == "cylinder":
-        radius, height = geometry.dimensions_mm
-        extent = [radius * math.hypot(matrix[axis][0], matrix[axis][1])
-                  + height / 2 * abs(matrix[axis][2]) for axis in range(3)]
-        return (extent[0], extent[1], extent[2])
-    bound = geometry.radius_bound_mm
-    return (bound, bound, bound)
-
-
 def _generated_geometry_issues(source: SimulationSource) -> tuple[str, ...]:
     geometric = {"intervening_material_not_checked", "initial_axes_assumed_from_first_sample",
                  "nozzle_orifice_solid_proxy", "nozzle_profile_unmeasured",
                  "selected_nozzle_envelope_missing"}
     return tuple(item for item in source.unresolved
                  if item.startswith("path_sampled:") or item in geometric)
+
+
+def _nozzle_geometry_issues(geometries: Mapping[str, CollisionGeometry]) -> tuple[str, ...]:
+    profiles = [shape.nozzle_profile for shape in geometries.values()
+                if shape.nozzle_profile is not None]
+    if not profiles:
+        return ()
+    issues = ["nozzle_orifice_solid_proxy"]
+    if any(profile.source is None for profile in profiles):
+        issues.append("nozzle_profile_unmeasured")
+    return tuple(issues)
 
 
 def _nondeposit_step(scene: SimulationScene, profile: MachineProfile,
@@ -513,7 +525,8 @@ class SimulationJobOwner:
             segments: tuple[SimulationSegment, ...], *,
             deposit_steps: tuple[DepositStep | None, ...] = (),
             input_issues: tuple[str, ...] = (),
-            clearance_mm: float = 0.0) -> SimulationResult:
+            clearance_mm: float = 0.0,
+            progress: Callable[[int, int], None] | None = None) -> SimulationResult:
         self._cancel = threading.Event()
         key = input_key(scene, profile, source, segments,
                         geometries=geometries, deposit_steps=deposit_steps,
@@ -522,7 +535,7 @@ class SimulationJobOwner:
                                   cancel=self._cancel.is_set,
                                   deposit_steps=deposit_steps,
                                   input_issues=input_issues,
-                                  clearance_mm=clearance_mm)
+                                  clearance_mm=clearance_mm, progress=progress)
         with self._lock:
             if result.report.job_status != "cancelled":
                 self.current = result

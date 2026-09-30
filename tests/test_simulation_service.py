@@ -120,6 +120,48 @@ def test_material_contact_rule_can_name_generated_material() -> None:
     assert replace(scene, contact_rules=(rule,)).contact_rules == (rule,)
 
 
+def test_events_split_at_layer_and_motion_type_boundaries() -> None:
+    scene, profile, geometry, source, _ = _input(obstacle_x=0)
+    segments = tuple(SimulationSegment({'X': 0}, {'X': 0}, event, nc_line=i+10)
+                     for i, event in enumerate(('extrude', 'extrude', 'travel')))
+    steps = tuple(DepositStep(i, (0,0,0), (0,0,0), 'c_table', layer,
+                             segment.event_type, 0, 0.5, 0.2)
+                  for i, (layer, segment) in enumerate(zip(('L0', 'L1', 'L1'), segments)))
+    result = SimulationService().run(scene, profile, geometry, source, segments,
+                                     deposit_steps=steps)
+    assert result.report.collision_events == 3
+    assert [(e.segment_index, e.end_segment_index, e.nc_line)
+            for e in result.report.events] == [(0,0,10), (1,1,11), (2,2,12)]
+    same_layer = tuple(replace(step, layer_id='L0') for step in steps)
+    again = SimulationService().run(scene, profile, geometry, source, segments,
+                                    deposit_steps=same_layer)
+    assert again.report.collision_events == 2
+    assert [(e.segment_index, e.end_segment_index) for e in again.report.events] == [(0,1), (2,2)]
+
+
+def test_progress_cancellation_retains_previous_owner_result() -> None:
+    scene, profile, geometry, source, segments = _input()
+    owner = SimulationJobOwner()
+    previous = owner.run(scene, profile, geometry, source, segments)
+    observed = []
+
+    def progress(checked, total):
+        observed.append((checked, total))
+        if checked == 1:
+            owner.cancel()
+
+    cancelled = owner.run(scene, profile, geometry, source, segments * 3, progress=progress)
+    assert cancelled.report.job_status == 'cancelled'
+    assert cancelled.report.checked_intervals == 1
+    assert observed == [(0,3), (1,3), (1,3)]
+    assert owner.current is previous
+    finished = []
+    again = owner.run(scene, profile, geometry, source, segments,
+                      progress=lambda checked, total: finished.append((checked,total)))
+    assert again.report.outcome == 'passed'
+    assert finished == [(0,1), (1,1)]
+
+
 def test_generated_nozzle_qualifications_survive_job_reload(tmp_path) -> None:
     from five_axis_slicer.simulation.job_io import load_job
 

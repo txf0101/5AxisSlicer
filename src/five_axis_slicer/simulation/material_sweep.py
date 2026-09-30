@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 from typing import Mapping
 
 from ..manufacturing.machine import MachineProfile
+from ..manufacturing.coordinates import RigidTransform
 from .contracts import SceneInstance, SimulationScene
 from .geometry import CollisionGeometry, Point3
 from .kinematics import evaluate_scene_pose
@@ -43,9 +45,31 @@ def rotary_sweep_bounds(
         bound = displacement_bound(profile, reference, geometry, start, end, 1.0)
         if tool.placement_status != "baked_source" or scene.T_machine_from_source is None:
             bound += displacement_bound(profile, tool, geometry, start, end, 1.0)
-        pad = bound + geometry.radius_bound_mm + geometry.approximation_mm
+        lower, upper = transformed_geometry_bounds(geometry, local)
+        pad = bound + geometry.approximation_mm
         pad += material_margin_mm + 1e-6
         for axis in range(3):
-            minimum[axis] = min(minimum[axis], local.translation[axis] - pad)
-            maximum[axis] = max(maximum[axis], local.translation[axis] + pad)
+            minimum[axis] = min(minimum[axis], lower[axis] - pad)
+            maximum[axis] = max(maximum[axis], upper[axis] + pad)
     return (minimum[0], minimum[1], minimum[2]), (maximum[0], maximum[1], maximum[2])
+
+
+def transformed_geometry_bounds(geometry: CollisionGeometry, transform: RigidTransform,
+                                ) -> tuple[Point3, Point3]:
+    """Exact support bounds for the saved proxy before motion/error expansion."""
+    if geometry.kind == "mesh":
+        points = tuple(transform.transform_point(p) for p in geometry.vertices_mm)
+        return (tuple(min(p[i] for p in points) for i in range(3)),
+                tuple(max(p[i] for p in points) for i in range(3)))  # type: ignore[return-value]
+    extent: tuple[float, ...]
+    if geometry.kind == "sphere":
+        extent = (geometry.dimensions_mm[0],) * 3
+    elif geometry.kind == "box":
+        extent = tuple(sum(abs(transform.matrix[i][j]) * geometry.dimensions_mm[j]/2
+                           for j in range(3)) for i in range(3))
+    else:
+        radius, height = geometry.dimensions_mm
+        extent = tuple(radius * math.hypot(transform.matrix[i][0], transform.matrix[i][1])
+                       + height/2 * abs(transform.matrix[i][2]) for i in range(3))
+    return (tuple(transform.translation[i] - extent[i] for i in range(3)),
+            tuple(transform.translation[i] + extent[i] for i in range(3)))  # type: ignore[return-value]

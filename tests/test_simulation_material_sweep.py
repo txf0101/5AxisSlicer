@@ -58,6 +58,36 @@ def test_sweep_contains_sampled_points_with_both_chains_and_offset_rotation():
                     assert all(lower[i] <= p[i] <= upper[i] for i in range(3))
 
 
+def test_tip_based_nozzle_mesh_bounds_keep_contact_and_prune_far_below_tip():
+    from five_axis_slicer.manufacturing.resources import GENERIC_NOZZLE_0_4
+    from five_axis_slicer.simulation.nozzle_geometry import nozzle_collision_geometry
+
+    profile = GENERIC_XYZAC_REFERENCE
+    scene = _scene('tool', (5,0,0), 'machine', (200,0,0))
+    nozzle = replace(GENERIC_NOZZLE_0_4, length_mm=18,
+                     outer_profile_rz_mm=((0.9,0), (2,18)))
+    geometry = nozzle_collision_geometry(nozzle, sides=16)
+    ledger = MaterialLedger()
+    for index, point in enumerate(((5,0,0.1), (5,0,-10))):
+        ledger.apply(DepositStep(index, point, point, 'c_table', 'L', 'extrude',
+                                 1, 0.4, 0.2))
+    stats = [0,0,0]
+    candidates = SimulationService()._material_candidates(ledger, scene, profile,
+        {'moving':geometry}, SimulationSegment({'A':0}, {'A':0.01}),
+        'c_table', 0, 1, ledger.beads, stats)
+    assert candidates == (ledger.beads[0],)
+    assert stats[1] == 1
+    lower, upper = rotary_sweep_bounds(scene, profile, {'moving':geometry},
+        [scene.instances[0]], {'A':0}, {'A':0.01}, 'c_table', 0)
+    for index in range(11):
+        q = {'A':index/1000}
+        pose = evaluate_scene_pose(scene, profile, q)
+        transform = profile.forward_kinematics(q)['c_table'].inverse() @ pose.instance_transforms['moving']
+        for vertex in geometry.vertices_mm:
+            point = transform.transform_point(vertex)
+            assert all(lower[i] <= point[i] <= upper[i] for i in range(3))
+
+
 @pytest.mark.parametrize("angle", [math.pi, 2 * math.pi])
 def test_rotary_report_matches_exhaustive_material_pairs(angle):
     class ExhaustiveService(SimulationService):
