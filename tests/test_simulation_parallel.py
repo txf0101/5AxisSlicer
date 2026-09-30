@@ -110,3 +110,28 @@ def test_nested_contact_witness_never_shortens_event_interval():
     assert len(merged) == 1
     assert (merged[0].start_u, merged[0].end_u) == (0,1)
     assert SimulationEvent.from_json(events[0].to_json()) == events[0]
+
+
+def test_compact_curved_commands_preserve_spawn_prefix_history(tmp_path):
+    import math
+    from test_simulation_curved_ledger import _step
+    from test_simulation_curved_deposit import _sampler
+    from five_axis_slicer.manufacturing.coordinates import RigidTransform
+    from five_axis_slicer.simulation.curved_command import CurvedCommand
+    base = _job(tmp_path)
+    machine = _sampler().machine
+    start = dict(X=20, Y=0, Z=3.1, A=0, C=0)
+    end = {**start, 'C': math.pi/2}
+    command = CurvedCommand(tuple(start.items()), tuple(end.items()), 3, 0.005)
+    step = replace(_step(), segment_index=0, curve_cells=(), curve_command=command)
+    scene = replace(base.scene, machine_profile_id=machine.profile_id,
+        T_tool_from_tcp=RigidTransform.from_translation((0, 0, -3),
+            source_frame='tcp', target_frame=machine.tool_link_id))
+    job = replace(base, profile=machine, scene=scene, geometries={},
+        segments=(SimulationSegment(start, end, 'extrude'), SimulationSegment(end, end)),
+        deposit_steps=(step, None))
+    direct = run_job(job)
+    spawned = run_job(job, workers=2, chunks=2, working_directory=tmp_path)
+    assert spawned.report.to_json() == direct.report.to_json()
+    assert spawned.material_count == direct.material_count > 1
+    assert spawned.deposit_steps == direct.deposit_steps

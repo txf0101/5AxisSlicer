@@ -16,8 +16,7 @@ from ..postprocessing.gcode_contract import filament_area_mm2
 from ..postprocessing.own_ac import readback_own_ac
 from ..postprocessing.thermal_program import ThermalProgramParameters, unwrap_checked_thermal_program
 from .contracts import SimulationSource, SourceLocation
-from .curved_deposit import curved_deposit_cells
-from .deposition_curve import DepositionCurveSampler
+from .curved_command import CurvedCommand
 from .freeform_nc_moves import NCMove, spatial_moves
 from .geometry import Point3
 from .illustrative import IllustrativeDimensions, build_illustrative_job
@@ -100,7 +99,6 @@ def _motion_and_material(moves: tuple[NCMove, ...], machine: MachineProfile,
     prior_point = moves[0].point
     segments, deposits = [], []
     area = filament_area_mm2(nozzle)
-    sampler = DepositionCurveSampler(machine, length) if curved_material else None
     for index, move in enumerate(moves):
         point = move.point
         extrusion = point is not None and point.point_type == "deposition"
@@ -119,10 +117,9 @@ def _motion_and_material(moves: tuple[NCMove, ...], machine: MachineProfile,
             step = DepositStep(index, a, b, machine.workpiece_link_id, point.layer_id, "extrude",
                 move.extrusion_mm * area, point.bead_width_mm, point.layer_height_mm, n1,
                 w0, h0, n0, "rounded_ruled_v3")
-            if sampler is not None and step.material_mm3 > 0:
-                cells = curved_deposit_cells(sampler, previous, move.positions,
-                    (w0, point.bead_width_mm), (h0, point.layer_height_mm), step.material_mm3)
-                step = replace(step, geometry_version="rounded_curve_v4", curve_cells=cells)
+            if curved_material and step.material_mm3 > 0:
+                command = CurvedCommand(tuple(previous.items()), tuple(move.positions.items()), length)
+                step = replace(step, geometry_version="rounded_curve_v4", curve_command=command)
         deposits.append(step)
         previous, prior_point = move.positions, point
     return tuple(segments), tuple(deposits)

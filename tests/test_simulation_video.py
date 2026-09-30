@@ -174,6 +174,31 @@ def test_native_frame_material_seek_and_rewind() -> None:
         renderer.window.Finalize()
 
 
+def test_native_curved_material_partial_frame_uses_original_command_prefix():
+    from test_simulation_curved_ledger import _step
+    from test_simulation_curved_deposit import _sampler
+    from five_axis_slicer.simulation.material import MaterialLedger
+    result, _, geometries = _result()
+    profile = _sampler().machine
+    step = replace(_step(), segment_index=0)
+    result = replace(result, scene=replace(result.scene, machine_profile_id=profile.profile_id),
+        segments=(replace(result.segments[0], event_type="extrude"), result.segments[1]),
+        deposit_steps=(step, None))
+    renderer = SceneFrameRenderer(result, profile, geometries, 320, 240)
+    try:
+        renderer.render_position(0.5, 1)
+        expected = MaterialLedger().apply(step, up_to_u=0.5)
+        assert len(renderer._partial_actors) == len(expected)
+        for (_, actor), bead in zip(renderer._partial_actors, expected, strict=True):
+            mapper = actor.GetMapper()
+            mapper.Update()
+            assert mapper.GetInput().GetNumberOfPoints() == len(bead.collision_geometry().vertices_mm)
+        renderer.render_position(0, 0)
+        assert renderer.material_assemblies[step.link_id].GetParts().GetNumberOfItems() == 0
+    finally:
+        renderer.window.Finalize()
+
+
 def test_qt_http_video_export_and_english_controls(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr("five_axis_slicer.simulation.video_export._find_ffmpeg",

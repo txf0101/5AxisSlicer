@@ -50,6 +50,12 @@ def check_chunk(number: int, start: int, stop: int, clearance: float) -> ChunkRe
             state.cancelled = True
             break
         if step is not None:
+            if step.curve_command is not None:
+                if job.scene.T_tool_from_tcp is None:
+                    raise ValueError("curved command requires a saved TCP offset")
+                segment = job.segments[step.segment_index]
+                step.curve_command.validate_motion(segment.start_positions, segment.end_positions,
+                                                    job.scene.T_tool_from_tcp.translation)
             state.material.apply(step)
     if start:
         state.previous_event_type = job.segments[start-1].event_type

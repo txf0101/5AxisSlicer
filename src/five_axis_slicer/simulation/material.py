@@ -10,10 +10,12 @@ from functools import lru_cache
 from typing import Callable, Iterable, overload
 
 from ..manufacturing.coordinates import RigidTransform
+from ..manufacturing.machine import MachineProfile
 from .contracts import ContactRule, SimulationEvent
 from .geometry import CollisionBody, CollisionGeometry, Point3
 from .bead_geometry import BeadSweep, mesh_volume
 from .curved_deposit import CurvedDepositCell
+from .curved_command import CurvedCommand
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +35,7 @@ class DepositStep:
     start_normal_link: Point3 | None = None
     geometry_version: str = "box_v1"
     curve_cells: tuple[CurvedDepositCell, ...] = ()
+    curve_command: CurvedCommand | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "start_link_mm", tuple(self.start_link_mm))
@@ -55,8 +58,14 @@ class DepositStep:
     def _validate_curve_cells(self) -> None:
         object.__setattr__(self, "curve_cells", tuple(self.curve_cells))
         if self.geometry_version != "rounded_curve_v4":
-            if self.curve_cells:
+            if self.curve_cells or self.curve_command is not None:
                 raise ValueError("curve cells require rounded_curve_v4")
+            return
+        if self.curve_command is not None:
+            if self.curve_cells:
+                raise ValueError("curved deposit has both command and cells")
+            if self.material_mm3 <= 0:
+                raise ValueError("curved command requires positive material")
             return
         if not self.curve_cells or self.curve_cells[0].lo != 0 or self.curve_cells[-1].hi != 1:
             raise ValueError("curved deposit must cover its original command")
@@ -171,10 +180,12 @@ class BeadSnapshot(Sequence[DepositedBead]):
 class MaterialLedger:
     """Replayable material state; the callback sees only previously formed beads."""
 
-    def __init__(self, *, max_substep_mm: float = 1.0) -> None:
+    def __init__(self, *, max_substep_mm: float = 1.0,
+                 machine: MachineProfile | None = None) -> None:
         if not math.isfinite(max_substep_mm) or max_substep_mm <= 0:
             raise ValueError("invalid maximum deposition substep")
         self.max_substep_mm = max_substep_mm
+        self.machine = machine
         self._beads: list[DepositedBead] = []
         self.maximum_collision_margin_mm = 0.0
         self._cell_mm = max(5.0, 4 * max_substep_mm)
@@ -205,7 +216,14 @@ class MaterialLedger:
                      check_existing: Callable[[Sequence[DepositedBead], float, float], None] | None,
                      up_to_u: float) -> tuple[DepositedBead, ...]:
         created: list[DepositedBead] = []
-        for cell in step.curve_cells:
+        cells = step.curve_cells
+        if step.curve_command is not None:
+            if self.machine is None:
+                raise ValueError("curved command requires the saved machine profile")
+            cells = step.curve_command.resolve(self.machine,
+                (step.start_width_mm or step.width_mm, step.width_mm),
+                (step.start_height_mm or step.height_mm, step.height_mm), step.material_mm3)
+        for cell in cells:
             if cell.lo >= up_to_u:
                 break
             sweep = cell.sweep

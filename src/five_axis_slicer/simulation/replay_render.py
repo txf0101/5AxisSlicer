@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from dataclasses import replace
 from typing import Any, Mapping
 
 from ..manufacturing.coordinates import RigidTransform
@@ -33,7 +32,7 @@ class SceneFrameRenderer:
         self.window.AddRenderer(self.renderer)
         self.actors: dict[str, Any] = {}
         self.material_assemblies: dict[str, Any] = {}
-        self._ledger = MaterialLedger()
+        self._ledger = MaterialLedger(machine=profile)
         self._completed_steps = 0
         self._partial_actors: list[tuple[Any, Any]] = []
         self._build_actors(geometries)
@@ -133,7 +132,7 @@ class SceneFrameRenderer:
         self._partial_actors.clear()
         completed = min(int(position), len(self.result.segments))
         if completed < self._completed_steps:
-            self._ledger = MaterialLedger()
+            self._ledger = MaterialLedger(machine=self.profile)
             self._completed_steps = 0
             for assembly in self.material_assemblies.values():
                 assembly.GetParts().RemoveAllItems()
@@ -146,13 +145,8 @@ class SceneFrameRenderer:
             step = self._step(completed)
             if step is not None and step.event_type == "extrude":
                 fraction = position - completed
-                end = tuple(step.start_link_mm[axis] + fraction * (
-                    step.end_link_mm[axis] - step.start_link_mm[axis]
-                ) for axis in range(3))
-                partial = replace(step, end_link_mm=(end[0], end[1], end[2]),
-                                  material_mm3=step.material_mm3 * fraction)
-                temporary = MaterialLedger()
-                self._partial_actors = self._add_beads(temporary.apply(partial))
+                temporary = MaterialLedger(machine=self.profile)
+                self._partial_actors = self._add_beads(temporary.apply(step, up_to_u=fraction))
         transforms = self.profile.forward_kinematics(positions)
         for link, assembly in self.material_assemblies.items():
             assembly.SetUserMatrix(_vtk_matrix(transforms[link]))
@@ -161,20 +155,16 @@ class SceneFrameRenderer:
         return self.result.deposit_steps[index] if index < len(self.result.deposit_steps) else None
 
     def _add_beads(self, beads: tuple[DepositedBead, ...]) -> list[tuple[Any, Any]]:
-        from vtkmodules.vtkFiltersSources import vtkCubeSource
         from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
 
         added: list[tuple[Any, Any]] = []
         for bead in beads:
-            length = max(1e-6, sum((a - b) ** 2 for a, b in zip(
-                bead.start_link_mm, bead.end_link_mm, strict=True
-            )) ** 0.5)
-            cube = vtkCubeSource()
-            cube.SetXLength(length)
-            cube.SetYLength(bead.width_mm)
-            cube.SetZLength(bead.height_mm)
+            shape = _vtk_geometry(bead.collision_geometry())
             mapper = vtkPolyDataMapper()
-            mapper.SetInputConnection(cube.GetOutputPort())
+            if hasattr(shape, "GetOutputPort"):
+                mapper.SetInputConnection(shape.GetOutputPort())
+            else:
+                mapper.SetInputData(shape)
             actor = vtkActor()
             actor.SetMapper(mapper)
             actor.SetUserMatrix(_vtk_matrix(bead.T_link_from_bead()))

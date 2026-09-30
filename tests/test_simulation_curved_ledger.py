@@ -8,6 +8,7 @@ from five_axis_slicer.simulation.curved_deposit import curved_deposit_cells
 from five_axis_slicer.simulation.material import DepositStep, MaterialLedger
 from five_axis_slicer.simulation.persistence import _deposit_from_json, _deposit_json
 from test_simulation_curved_deposit import _sampler
+from five_axis_slicer.simulation.curved_command import CurvedCommand
 
 
 def _step():
@@ -59,3 +60,27 @@ def test_broad_material_index_includes_the_curved_boundary_band():
     x = max(widened.start_link_mm[0], widened.end_link_mm[0])+1.5
     assert ledger.query_aabb(widened.link_id, (x, -2, -2), (x+0.1, 2, 2)) == (widened,)
     assert widened.collision_geometry().approximation_mm >= 2
+
+
+def test_compact_command_resolves_identical_birth_history_and_partial_volume():
+    import json
+    step = _step()
+    start = dict(X=20, Y=0, Z=3.1, A=0, C=0)
+    command = CurvedCommand(tuple(start.items()), tuple({**start, 'C': math.pi/2}.items()),
+                            3, geometry_tolerance_mm=0.005)
+    compact = replace(step, curve_cells=(), curve_command=command)
+    assert _deposit_from_json(json.loads(json.dumps(_deposit_json(compact)))) == compact
+    assert len(json.dumps(_deposit_json(compact))) < len(json.dumps(_deposit_json(step)))/10
+    with pytest.raises(ValueError, match='saved machine profile'):
+        MaterialLedger().apply(compact)
+    for fraction in (0, 0.123, 0.7, 1):
+        expanded = MaterialLedger().apply(step, up_to_u=fraction)
+        resolved = MaterialLedger(machine=_sampler().machine).apply(compact, up_to_u=fraction)
+        assert resolved == expanded
+    with pytest.raises(ValueError, match='both command and cells'):
+        replace(step, curve_command=command)
+    command.validate_motion(start, {**start, 'C': math.pi/2}, (0, 0, -3))
+    with pytest.raises(ValueError, match='original motion segment'):
+        command.validate_motion(start, start, (0, 0, -3))
+    with pytest.raises(ValueError, match='saved TCP offset'):
+        command.validate_motion(start, {**start, 'C': math.pi/2}, (0, 0, -18))

@@ -17,6 +17,7 @@ from .geometry import CollisionGeometry
 from .material import DepositStep
 from .bead_geometry import BeadSweep
 from .curved_deposit import CurvedDepositCell
+from .curved_command import CurvedCommand
 from .service import SimulationResult, SimulationSegment, input_key
 
 
@@ -188,6 +189,8 @@ def _deposit_json(item: DepositStep | None) -> dict[str, Any] | None:
     payload = asdict(item)
     if not item.curve_cells:
         payload.pop("curve_cells")
+    if item.curve_command is None:
+        payload.pop("curve_command")
     return payload
 
 
@@ -195,6 +198,8 @@ def _deposit_from_json(item: Mapping[str, Any] | None) -> DepositStep | None:
     if item is None:
         return None
     payload = dict(item)
+    if payload.get("curve_command") is not None:
+        payload["curve_command"] = CurvedCommand(**payload["curve_command"])
     payload["curve_cells"] = tuple(CurvedDepositCell(row["lo"], row["hi"],
         BeadSweep(**row["sweep"]), row["geometry_error_mm"]) for row in payload.get("curve_cells", ()))
     return DepositStep(**payload)

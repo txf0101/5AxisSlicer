@@ -140,7 +140,7 @@ class SimulationService:
         candidates, pairs, ignored = self._scene_pairs(scene, geometries)
         unknown = self._initial_unknown(scene, source, geometries, input_issues)
         return _RunState(validator, candidates, pairs, ignored, unknown, [],
-                         MaterialLedger(), [0, 0, 0, 0])
+                         MaterialLedger(machine=profile), [0, 0, 0, 0])
 
     @staticmethod
     def _scene_pairs(scene: SimulationScene,
@@ -237,6 +237,11 @@ class SimulationService:
     ) -> None:
         if step.segment_index != index or step.event_type != segment.event_type:
             raise ValueError("deposit step and motion segment disagree")
+        if step.curve_command is not None:
+            if scene.T_tool_from_tcp is None:
+                raise ValueError("curved command requires a saved TCP offset")
+            step.curve_command.validate_motion(segment.start_positions, segment.end_positions,
+                                                scene.T_tool_from_tcp.translation)
         if step.link_id != profile.workpiece_link_id:
             state.unknown.append(f"deposition_link_unqualified:{index}")
         material_unresolved: list[str] = []
@@ -487,7 +492,7 @@ class ReplayCursor:
                      <= (event.end_segment_index or event.segment_index) + event.u_end)
 
     def material_at_position(self) -> tuple:
-        ledger = MaterialLedger()
+        ledger = MaterialLedger(machine=self.profile)
         if not self.result.deposit_steps:
             return ()
         index = min(int(self.position), len(self.result.segments) - 1)
@@ -613,4 +618,6 @@ def _deposit_key(item: DepositStep | None) -> dict[str, Any] | None:
         payload.pop("normal_link")
     if not item.curve_cells:
         payload.pop("curve_cells")
+    if item.curve_command is None:
+        payload.pop("curve_command")
     return payload
