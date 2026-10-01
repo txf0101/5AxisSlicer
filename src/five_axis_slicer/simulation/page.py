@@ -504,7 +504,7 @@ class SimulationPage(QWidget):
     def _build_actors(self) -> None:
         self.material_preparation.stop()
         if self._material_view is not None:
-            self._material_view.command_preparation.close()
+            self._material_view.close()
         if self._renderer is None or self.job is None:
             return
         self._renderer.RemoveAllViewProps()
@@ -521,7 +521,7 @@ class SimulationPage(QWidget):
             self._actors[instance.instance_id] = actor
         if self.result is not None:
             self._material_view = MaterialReplayView(self.result, self.job.profile, self._renderer)
-            self.destroyed.connect(self._material_view.command_preparation.close)
+            self.destroyed.connect(self._material_view.close)
         self._update_actors(self._actor_transforms())
         self._renderer.ResetCamera()
         camera = self._renderer.GetActiveCamera()

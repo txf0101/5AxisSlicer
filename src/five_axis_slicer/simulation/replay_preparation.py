@@ -36,7 +36,7 @@ class ReplayPreparation:
 
     def request(self, value: int) -> bool:
         view = self.page._material_view
-        if view is None or value//1000 <= view.built_steps:
+        if view is None or not view.needs_preparation(value/1000):
             self.stop()
             return False
         self.view, self.value = view, value
@@ -49,7 +49,7 @@ class ReplayPreparation:
     def _show_progress(self) -> None:
         assert self.view is not None
         self.label.setText(sim_text(self.page.language, "material_preparing",
-            checked=self.view.built_steps, total=self.value//1000))
+            checked=self.view.built_steps, total=(self.value+999)//1000))
         self.button.setText(sim_text(self.page.language, "cancel_material"))
         self.label.show()
         self.button.show()
@@ -60,7 +60,7 @@ class ReplayPreparation:
             self.stop()
             return
         try:
-            ready = view.prepare_cache(self.value//1000, budget_s=.015)
+            ready = view.prepare_position(self.value/1000, budget_s=.015)
         except (ValueError, RuntimeError) as exc:
             self.cancel()
             self.label.setText(sim_text(self.page.language, "material_failed", error=str(exc)))

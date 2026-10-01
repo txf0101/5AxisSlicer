@@ -9,6 +9,7 @@ from .material import DepositStep, DepositedBead, MaterialLedger
 from .geometry import CollisionGeometry
 from .replay_command_preparation import ReplayCommandPreparation
 from .replay_material_batch import MaterialMeshBatch
+from .replay_partial_preparation import ReplayPartialPreparation
 from .service import SimulationResult
 
 
@@ -26,12 +27,14 @@ class MaterialReplayView:
         self.built_steps = 0
         self.checkpoints = [0]
         self.partial_actors: list[tuple[Any, Any, str]] = []
+        self.displayed_position = 0.0
         self.selected_bead: str | None = None
         for step in result.deposit_steps:
             if step is not None and step.link_id not in self.assemblies:
                 assembly = vtkAssembly()
                 self.assemblies[step.link_id] = assembly
                 renderer.AddActor(assembly)
+        self.partial_preparation = ReplayPartialPreparation(profile, self.assemblies)
 
     @property
     def bead_count(self) -> int:
@@ -40,6 +43,7 @@ class MaterialReplayView:
     def update(self, position: float, positions: Mapping[str, float]) -> None:
         from .replay_render import _vtk_matrix
 
+        retained = list(self.partial_actors) if position == self.displayed_position else None
         for assembly, actor, _ in self.partial_actors:
             assembly.RemovePart(actor)
         self.partial_actors.clear()
@@ -53,12 +57,42 @@ class MaterialReplayView:
         if completed < len(self.result.segments) and position > completed:
             step = self._step(completed)
             if step is not None and step.event_type == "extrude":
-                temporary = MaterialLedger(machine=self.profile)
-                self.partial_actors = self._add_beads(temporary.apply(step, up_to_u=position-completed))
+                self.partial_actors = (retained if retained is not None else
+                    self.partial_preparation.actors(step, position-completed))
+                for assembly, actor, _ in self.partial_actors:
+                    assembly.AddPart(actor)
         transforms = self.profile.forward_kinematics(positions)
         for link, assembly in self.assemblies.items():
             assembly.SetUserMatrix(_vtk_matrix(transforms[link]))
         self.highlight(self.selected_bead)
+        self.displayed_position = position
+
+    def needs_preparation(self, position: float) -> bool:
+        if position == self.displayed_position:
+            return False
+        completed = min(int(position), len(self.result.segments))
+        if completed > self.built_steps:
+            return True
+        step = self._step(completed)
+        return bool(position > completed and step is not None and step.event_type == "extrude"
+                    and step.curve_command is not None
+                    and not self.partial_preparation.ready(step, position-completed))
+
+    def prepare_position(self, position: float, *, budget_s: float) -> bool:
+        began = time.monotonic()
+        completed = min(int(position), len(self.result.segments))
+        if not self.prepare_cache(completed, budget_s=budget_s):
+            return False
+        if not self.needs_preparation(position):
+            return True
+        step = self._step(completed)
+        assert step is not None
+        return self.partial_preparation.advance(step, position-completed,
+            max(0, budget_s-(time.monotonic()-began)))
+
+    def close(self) -> None:
+        self.command_preparation.close()
+        self.partial_preparation.close()
 
     def prepare_cache(self, completed: int, *, budget_s: float | None = None) -> bool:
         """Build original commands without changing the displayed replay position.
@@ -107,24 +141,3 @@ class MaterialReplayView:
 
     def _step(self, index: int) -> DepositStep | None:
         return self.result.deposit_steps[index] if index < len(self.result.deposit_steps) else None
-
-    def _add_beads(self, beads: tuple[DepositedBead, ...]) -> list[tuple[Any, Any, str]]:
-        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
-        from .replay_render import _vtk_geometry, _vtk_matrix
-
-        added: list[tuple[Any, Any, str]] = []
-        for bead in beads:
-            shape = _vtk_geometry(bead.collision_geometry())
-            mapper = vtkPolyDataMapper()
-            if hasattr(shape, "GetOutputPort"):
-                mapper.SetInputConnection(shape.GetOutputPort())
-            else:
-                mapper.SetInputData(shape)
-            actor = vtkActor()
-            actor.SetMapper(mapper)
-            actor.SetUserMatrix(_vtk_matrix(bead.T_link_from_bead()))
-            actor.GetProperty().SetColor(*self._color(bead.bead_id))
-            assembly = self.assemblies[bead.link_id]
-            assembly.AddPart(actor)
-            added.append((assembly, actor, bead.bead_id))
-        return added

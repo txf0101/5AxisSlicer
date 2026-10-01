@@ -17,6 +17,8 @@ def test_cancel_replace_and_complete_seek(monkeypatch):
         view.built_steps = min(completed, view.built_steps+1)
         return view.built_steps >= completed
     view.prepare_cache = prepare
+    view.needs_preparation = lambda position: int(position) > view.built_steps
+    view.prepare_position = lambda position, *, budget_s: prepare(int(position), budget_s=budget_s)
     page._material_view = view
     page.language = "en"
     page.play_timer = QTimer(page)
