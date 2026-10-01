@@ -112,3 +112,8 @@ Large jobs are written item by item to a temporary file in the destination direc
 
 
 On Windows, a bundle-directory rename denied by access or sharing conflicts is attempted up to four times, with at most 0.35 seconds of total retry delay. Persistent failure remains a save error and preserves the previous current result. This only retries directory renaming; it does not alter permissions or copy an incomplete bundle.
+
+
+### Full collision-check runtime
+
+Material checks include nozzle contact, solid containment and motion-interval validation against earlier beads. A diagnostic over actual pipe segments 39000 through 39011 retained all preceding material. Caching the immutable bead section fit reduced this profiled 12-segment interval from 5.234 to 3.281 seconds, with identical events, unknowns, check counts and material counts. This local comparison does not establish a whole-job speedup.

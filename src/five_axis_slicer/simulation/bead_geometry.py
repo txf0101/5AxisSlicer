@@ -98,6 +98,9 @@ class BeadSweep:
         vertices, triangles = _closed_loft(a - vector / 2, b + vector / 2)
         return mesh_volume(vertices, triangles)
 
+    # Immutable sweep inputs make this fit independent of pose and time. Bound
+    # retained sweeps while reusing the exact fit across nearby collision queries.
+    @lru_cache(maxsize=4096)
     def nominal_width_adjustment(self) -> float:
         vector: Point3 = tuple(b-a for a, b in zip(self.start_mm, self.end_mm))  # type: ignore[assignment]
         return volume_width_correction(vector, (self.start_width_mm, self.end_width_mm),
