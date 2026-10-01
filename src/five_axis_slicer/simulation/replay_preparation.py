@@ -18,6 +18,7 @@ class ReplayPreparation:
         self.page = page
         self.view: MaterialReplayView | None = None
         self.value = 0
+        self.resume_playback = False
         self.timer = QTimer(page)
         self.timer.setInterval(1)
         self.timer.timeout.connect(self._tick)
@@ -40,6 +41,7 @@ class ReplayPreparation:
             self.stop()
             return False
         self.view, self.value = view, value
+        self.resume_playback = self.resume_playback or self.page.play_timer.isActive()
         self.page.play_timer.stop()
         self.page.play_button.setText(sim_text(self.page.language, "play"))
         self._show_progress()
@@ -69,8 +71,25 @@ class ReplayPreparation:
         self._show_progress()
         if ready:
             value = self.value
+            resume = self.resume_playback
             self.stop()
             self.page._seek_slider(value)
+            if resume:
+                self._resume_playback()
+
+    def _resume_playback(self) -> None:
+        page = self.page
+        if page.cursor is None or page.video.timeline is None:
+            return
+        try:
+            selected = page.video.selected_range()
+        except ValueError as exc:
+            page.video.status.setText(str(exc))
+            return
+        # Reanchor at the committed frame; reaching the end must not restart the range.
+        now = page.video.timeline.time_at(page.cursor.position)
+        if selected.start_s <= now < selected.end_s:
+            page._toggle_play()
 
     def cancel(self) -> None:
         self.stop()
@@ -102,5 +121,6 @@ class ReplayPreparation:
     def stop(self) -> None:
         self.timer.stop()
         self.view = None
+        self.resume_playback = False
         self.label.hide()
         self.button.hide()
