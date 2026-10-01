@@ -62,15 +62,15 @@ def generate_feature_toolpath(
                     f"{stage_prefix}_shell",
                 )
             stage, role = _infill_semantics(layer, region, stage_prefix)
-            for segment in region.infill_segments:
-                _add_path(
-                    builder,
-                    source_layer,
-                    source_region,
-                    tuple(point[:2] for point in segment),
-                    role,
-                    stage,
-                )
+            _add_segments(
+                builder,
+                source_layer,
+                source_region,
+                region.local_skin_segments,
+                "skin",
+                f"{stage_prefix}_local_skin",
+            )
+            _add_segments(builder, source_layer, source_region, region.infill_segments, role, stage)
     if not builder.points:
         raise ValueError("feature plan contains no printable paths")
     return GeneratedToolpath(
@@ -83,6 +83,11 @@ def generate_feature_toolpath(
 
 def _add_path(builder, layer, region, points, role, stage):
     builder._add_path(layer, region, points, role, stage)
+
+
+def _add_segments(builder, layer, region, segments, role, stage):
+    for segment in segments:
+        _add_path(builder, layer, region, tuple(point[:2] for point in segment), role, stage)
 
 
 def _source_region(region: FeatureRegionPlan) -> PlanarRegion | None:

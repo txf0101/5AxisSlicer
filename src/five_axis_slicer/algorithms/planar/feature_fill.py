@@ -44,6 +44,7 @@ class FeatureRegionPlan:
     internal_regions: tuple[PlanarRegion, ...]
     infill_segments: tuple[Segment3, ...]
     infill_fraction: float
+    local_skin_segments: tuple[Segment3, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +74,9 @@ def plan_feature_fill(
         )
     bottom = set(occupied[: parameters.bottom_solid_layers])
     top = set(occupied[-parameters.top_solid_layers :]) if parameters.top_solid_layers else set()
+    from .local_skin import local_skin_masks
+
+    skin_masks = local_skin_masks(layers, parameters, bottom | top)
     result = []
     cache: dict[object, FeatureRegionPlan] = {}
     geometry_cache: dict[
@@ -97,12 +101,46 @@ def plan_feature_fill(
                 )
                 cache[key] = template
             plans.append(_relocate_plan(template, layer, region))
+        plans = _local_plans(plans, skin_masks[index], parameters, angle, layer.z_mm, fraction)
         result.append(
             FeatureLayerPlan(
                 layer.layer_id, layer.z_mm, tuple(plans), index in bottom, index in top
             )
         )
     return tuple(result)
+
+
+def _local_plans(plans, mask, parameters, angle, z_mm, fraction):
+    if mask is None or not mask.Faces() or fraction >= 1.0:
+        return plans
+    return [_apply_local_skin(plan, mask, parameters, angle, z_mm) for plan in plans]
+
+
+def _apply_local_skin(plan, mask, parameters, angle, z_mm):
+    from dataclasses import replace
+    from .support_geometry import layer_shape, shape_regions
+
+    if not plan.internal_regions:
+        return plan
+    internal = layer_shape(PlanarSliceLayer(plan.layer_id, z_mm, plan.internal_regions))
+    skin, sparse = internal.intersect(mask), internal.cut(mask)
+    if not skin.isValid() or not sparse.isValid():
+        raise ValueError(f"planar.local_skin_partition_invalid: {plan.layer_id}/{plan.region_id}")
+    dense_segments = tuple(
+        segment
+        for region in shape_regions(skin, z_mm, f"{plan.region_id}-skin")
+        for segment in _angled_hatch(region, parameters.bead_width_mm, angle)
+    )
+    sparse_segments: tuple[Segment3, ...] = ()
+    if parameters.infill_fraction > 0:
+        sparse_segments = tuple(
+            segment
+            for region in shape_regions(sparse, z_mm, f"{plan.region_id}-sparse")
+            for segment in _angled_hatch(
+                region, parameters.bead_width_mm / parameters.infill_fraction, angle
+            )
+        )
+    return replace(plan, infill_segments=sparse_segments, local_skin_segments=dense_segments)
 
 
 def _plan_region(
@@ -200,7 +238,11 @@ def _angled_hatch(region: PlanarRegion, spacing: float, angle_deg: float) -> tup
     cosine, sine = math.cos(angle), math.sin(angle)
 
     def into(point: Vector3) -> Vector3:
-        return (cosine * point[0] + sine * point[1], -sine * point[0] + cosine * point[1], point[2])
+        return (
+            cosine * point[0] + sine * point[1],
+            -sine * point[0] + cosine * point[1],
+            point[2],
+        )
 
     def out(point: tuple[float, float]) -> Vector3:
         return (

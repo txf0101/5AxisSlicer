@@ -70,3 +70,36 @@ def test_feature_toolpath_accepts_internal_fill_when_wall_offset_is_unavailable(
     assert len(deposition) == 1
     assert deposition[0].stage_id == "case_solid_infill"
     assert deposition[0].extrusion_role == "infill"
+
+
+def test_local_skin_survives_toolpath_with_skin_role_and_layer_identity():
+    layers = tuple(
+        PlanarSliceLayer(
+            f"step-{i}",
+            i * 0.2,
+            (
+                PlanarRegion(
+                    "box",
+                    (
+                        (0, 0, i * 0.2),
+                        (20 if i < 2 else 10, 0, i * 0.2),
+                        (20 if i < 2 else 10, 20, i * 0.2),
+                        (0, 20, i * 0.2),
+                        (0, 0, i * 0.2),
+                    ),
+                ),
+            ),
+        )
+        for i in range(4)
+    )
+    plans = plan_feature_fill(
+        layers, FeatureFillParameters(top_solid_layers=1, bottom_solid_layers=0)
+    )
+    path = generate_feature_toolpath(
+        "step", plans, FeatureToolpathParameters(), stage_prefix="base"
+    )
+    skin = [
+        p for p in path.points if p.stage_id == "base_local_skin" and p.point_type == "deposition"
+    ]
+    assert skin and all(p.layer_id == "step-1" and p.extrusion_role == "skin" for p in skin)
+    assert sum(p.material_volume_mm3 for p in skin) > 0

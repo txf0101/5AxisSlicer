@@ -54,3 +54,9 @@ Click **Apply** after choosing geometry and growth mode. To assign T0/T1 channel
 - Any strict readback mismatch in modes, axes, feed, relative E, events, or command stream invalidates the product.
 
 The algorithms support finite explicit face groups and guide chains. They do not perform arbitrary mesh parameterization, automatic pattern recognition/material zoning, complex self-intersection repair, or production collision proof. Controller and macro versions, coordinated XYZAC semantics, rotary centre, offsets, cumulative C limits, complete tool envelope, and temperature control require on-site evidence. Warning results are for offline review.
+
+## Local skins in generated substrates
+
+Planar substrates include solid skins on locally exposed steps, shrinking sections and material beneath openings. Top skins extend downward through the configured layer count; local bottom skins extend upward. Remaining interior areas retain sparse infill. Regenerate the product to update its substrate; existing exported files remain tied to their original generation.
+
+Local skins retain the `base_local_skin` stage and `skin` extrusion role. Invalid section Booleans raise a geometry error. This improves local material support; full first-layer support, nozzle clearance and physical printing still require validation.
