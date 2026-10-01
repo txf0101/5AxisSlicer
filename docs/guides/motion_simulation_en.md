@@ -90,7 +90,7 @@ Curve bounds and complete material construction do not establish coverage, suppo
 
 When a seek requires material history that has not been built, the page shows its preparation progress and keeps the previous complete view. The selected position appears when preparation finishes. Use **Cancel seek** to return to the previous position. A later seek reuses the prepared cache. Playback pauses during preparation.
 
-Preparation includes every original material command before the selected position. Its progress is separate from collision verification. One complex curved command and final mesh assembly can still take time. Paths, NC and saved collision reports remain unchanged; video frames continue to contain complete chronological material.
+Preparation includes every original material command before the selected position. Its progress is separate from collision verification. Complete curved-command material is prepared in batches; seeking can be cancelled or another job loaded during preparation. Partial curved replay and final mesh assembly can still take time. Paths, NC and saved collision reports remain unchanged; video frames continue to contain complete chronological material.
 
 
 ## Tube wedge layers and complete bead width (2026-10-01, work in progress)

@@ -6,6 +6,8 @@ import time
 
 from ..manufacturing.machine import MachineProfile
 from .material import DepositStep, DepositedBead, MaterialLedger
+from .geometry import CollisionGeometry
+from .replay_command_preparation import ReplayCommandPreparation
 from .replay_material_batch import MaterialMeshBatch
 from .service import SimulationResult
 
@@ -19,6 +21,7 @@ class MaterialReplayView:
         self.batches: dict[str, list[MaterialMeshBatch]] = {}
         self.bead_ranges: dict[str, tuple[MaterialMeshBatch, tuple[int, int]]] = {}
         self.ledger = MaterialLedger(machine=profile)
+        self.command_preparation = ReplayCommandPreparation(self.ledger)
         self.completed_steps = 0
         self.built_steps = 0
         self.checkpoints = [0]
@@ -60,14 +63,19 @@ class MaterialReplayView:
     def prepare_cache(self, completed: int, *, budget_s: float | None = None) -> bool:
         """Build original commands without changing the displayed replay position.
 
-        A budget yields between commands; a single curved command is indivisible.
+        Budgeted curved commands prepare pure data in a worker and yield between beads.
         Video callers omit the budget and retain synchronous complete frames.
         """
         began = time.monotonic()
         for index in range(self.built_steps, min(completed, len(self.result.segments))):
             step = self._step(index)
             if step is not None:
-                self._append_complete(self.ledger.apply(step))
+                if self.command_preparation.pending or (budget_s is not None and step.curve_command is not None):
+                    remaining = None if budget_s is None else max(0, budget_s-(time.monotonic()-began))
+                    if not self.command_preparation.advance(step, self._append_bead, remaining):
+                        break
+                else:
+                    self._append_complete(self.ledger.apply(step))
             self.checkpoints.append(self.ledger.checkpoint())
             self.built_steps = index+1
             if budget_s is not None and time.monotonic()-began >= budget_s:
@@ -85,11 +93,14 @@ class MaterialReplayView:
 
     def _append_complete(self, beads: tuple[DepositedBead, ...]) -> None:
         for bead in beads:
-            batches = self.batches.setdefault(bead.link_id, [])
-            if not batches or batches[-1].bead_count == MaterialMeshBatch.capacity:
-                batches.append(MaterialMeshBatch(self.assemblies[bead.link_id]))
-            batch = batches[-1]
-            self.bead_ranges[bead.bead_id] = (batch, batch.add(bead))
+            self._append_bead(bead)
+
+    def _append_bead(self, bead: DepositedBead, geometry: CollisionGeometry | None = None) -> None:
+        batches = self.batches.setdefault(bead.link_id, [])
+        if not batches or batches[-1].bead_count == MaterialMeshBatch.capacity:
+            batches.append(MaterialMeshBatch(self.assemblies[bead.link_id]))
+        batch = batches[-1]
+        self.bead_ranges[bead.bead_id] = (batch, batch.add(bead, geometry))
 
     def _color(self, bead_id: str) -> tuple[float, float, float]:
         return (1.0, 0.25, 0.18) if bead_id == self.selected_bead else (0.95, 0.82, 0.22)

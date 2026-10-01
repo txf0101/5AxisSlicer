@@ -5,6 +5,7 @@ from bisect import bisect_left
 from typing import Any
 
 from .material import DepositedBead
+from .geometry import CollisionGeometry
 
 
 BASE_COLOR = (242, 209, 56)
@@ -36,10 +37,10 @@ class MaterialMeshBatch:
         self.dirty = False
         self.selected_range: tuple[int, int] | None = None
 
-    def add(self, bead: DepositedBead) -> tuple[int, int]:
+    def add(self, bead: DepositedBead, geometry: CollisionGeometry | None = None) -> tuple[int, int]:
         from vtkmodules.vtkCommonCore import vtkUnsignedCharArray
 
-        shape = _bead_mesh(bead)
+        shape = _bead_mesh(bead, geometry)
         count = shape.GetNumberOfCells()
         colors = vtkUnsignedCharArray()
         colors.SetName("material_rgb")
@@ -142,14 +143,14 @@ def _prefix_mesh(mesh: Any, cells: int, point_count: int) -> Any:
     return prefix
 
 
-def _bead_mesh(bead: DepositedBead) -> Any:
+def _bead_mesh(bead: DepositedBead, geometry: CollisionGeometry | None = None) -> Any:
     import numpy as np
     from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
     from vtkmodules.vtkCommonCore import vtkPoints
     from vtkmodules.vtkCommonDataModel import vtkPolyData
     from .replay_render import _vtk_geometry
 
-    shape = _vtk_geometry(bead.collision_geometry())
+    shape = _vtk_geometry(bead.collision_geometry() if geometry is None else geometry)
     if hasattr(shape, "GetOutputPort"):
         shape.Update()
         shape = shape.GetOutput()
