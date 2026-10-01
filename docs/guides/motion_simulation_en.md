@@ -102,3 +102,8 @@ An actual-tangent indexing candidate is under validation. It shares layer bounda
 
 
 Candidate correction: the Tube v2 inspection job omitted the half-height conversion from bead centres to nozzle TCPs. Its trajectory, NC and collision input are invalid; centre geometry and layer plans remain valid. v3_tcp uses the formal conversion, checks actual working-end positions and repeats NC readback; full collision verification is pending. A logo bottom-point gap must be assessed together with the complete bead width and previously printed substrate, rather than used alone to infer an unsupported bead or uniform thickening.
+
+
+## Opening large complete jobs
+
+Jobs are read item by item to reduce temporary loading memory while retaining every motion, material command and source location. Axis trajectories and deposited history still require memory; additional workers increase memory use. A successful open confirms loaded input. Collision status requires the complete check report. Malformed files or mismatched material counts are rejected.

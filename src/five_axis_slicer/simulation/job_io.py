@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..manufacturing.machine import MachineProfile
 from .assets import verify_scene_assets
-from .contracts import SimulationScene, SimulationSource
+from .contracts import SimulationScene, SimulationSource, SourceLocation
+from .json_stream import JsonStream
 from .geometry import CollisionGeometry
 from .material import DepositStep
 from .persistence import (
@@ -30,22 +31,35 @@ class SimulationJobInput:
 
 
 def load_job(path: str | Path) -> SimulationJobInput:
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    with Path(path).open(encoding="utf-8") as stream:
+        reader = JsonStream(stream)
+        payload = reader.object({
+            "source": lambda: _read_source(reader),
+            "segments": lambda: reader.array(_segment_from_json),
+            "deposit_steps": lambda: reader.array(_deposit_from_json),
+        })
+        reader.finish()
     if payload.get("schema_version") != 1:
         raise ValueError("unsupported simulation job schema")
     scene = SimulationScene.from_json(payload["scene"])
     profile = MachineProfile.from_json(payload["machine_profile"])
-    source = SimulationSource.from_json(payload["source"])
-    segments = tuple(_segment_from_json(item) for item in payload["segments"])
+    source = payload["source"]
+    segments = payload["segments"]
     geometries = {key: _geometry_from_json(item)
                   for key, item in payload["collision_geometries"].items()}
-    deposits = tuple(_deposit_from_json(item) for item in payload.get("deposit_steps", ()))
+    deposits = payload.get("deposit_steps", ())
     if deposits and len(deposits) != len(segments):
         raise ValueError("deposit steps differ from motion segments")
     if scene.machine_profile_id != profile.profile_id:
         raise ValueError("scene and machine profile differ")
     return SimulationJobInput(scene, profile, source, segments, geometries,
                               deposits, verify_scene_assets(scene))
+
+
+def _read_source(reader: JsonStream) -> SimulationSource:
+    payload = reader.object({"locations": lambda: reader.array(SourceLocation.from_json)})
+    locations = payload.pop("locations", ())
+    return replace(SimulationSource.from_json(payload), locations=locations)
 
 
 def save_job(path: str | Path, job: SimulationJobInput) -> None:
