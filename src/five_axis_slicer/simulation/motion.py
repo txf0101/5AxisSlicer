@@ -18,6 +18,9 @@ from .motion_pose import MotionPoseCache
 from .motion_bounds import displacement_bound
 from .static_collision import CollisionBackend, FCLStaticBackend, StaticQuery
 
+IntervalUncertainty = Callable[[Mapping[str, float], Mapping[str, float], float,
+                                CollisionBody, CollisionBody], bool]
+
 
 @dataclass(frozen=True, slots=True)
 class MotionCell:
@@ -63,6 +66,7 @@ class MotionValidator:
         max_queries: int = 20000,
         pose_cache: MotionPoseCache | None = None,
         stop_at_first_collision: bool = False,
+        interval_uncertainty: IntervalUncertainty | None = None,
     ) -> None:
         if scene.machine_profile_id != profile.profile_id:
             raise ValueError("scene and machine profile differ")
@@ -73,6 +77,7 @@ class MotionValidator:
         self.geometries = geometries
         self.backend = backend or FCLStaticBackend()
         self.stop_at_first_collision = stop_at_first_collision
+        self.interval_uncertainty = interval_uncertainty
         self.minimum_u_span = minimum_u_span
         self.max_queries = max_queries
         self._instance = {item.instance_id: item for item in scene.instances}
@@ -188,7 +193,7 @@ class _PairCheck:
             self._cell(lo, hi, "indeterminate", middle.distance_mm, "minimum_interval")
 
     def _certify(self, lo: float, hi: float, query: StaticQuery,
-                 bound: float) -> bool:
+                 bound: float, sample_u: float) -> bool:
         if (query.classification == "separated" and query.distance_mm is not None
                 and query.distance_mm > self.clearance + query.uncertainty_mm + bound):
             self._cell(lo, hi, "separated", query.distance_mm, "interval_bound")
@@ -202,7 +207,18 @@ class _PairCheck:
             self._cell(lo, hi, "indeterminate", query.distance_mm,
                        "interval_within_uncertainty")
             return True
-        return False
+        return self._certify_uncertainty(lo, hi, sample_u, query)
+
+    def _certify_uncertainty(self, lo: float, hi: float, sample_u: float,
+                             query: StaticQuery) -> bool:
+        certificate = self.validator.interval_uncertainty
+        if query.classification != "indeterminate" or certificate is None or self.clearance != 0:
+            return False
+        pair = self._bodies(sample_u)
+        if not certificate(self.start, self.end, hi - lo, pair[self.first], pair[self.second]):
+            return False
+        self._cell(lo, hi, "indeterminate", query.distance_mm, "geometry_uncertainty_interval")
+        return True
 
     def _visit(self, lo: float, hi: float) -> None:
         if self.validator.stop_at_first_collision and any(
@@ -218,7 +234,7 @@ class _PairCheck:
         try:
             left = self._query(lo)
             bound = self._bound(hi - lo)
-            if self._certify(lo, hi, left, bound):
+            if self._certify(lo, hi, left, bound, lo):
                 return
             middle = self._query((lo + hi) / 2)
             if self.validator.stop_at_first_collision:
@@ -228,7 +244,7 @@ class _PairCheck:
                                    query.contact_point_machine_mm)
                         return
             half_bound = self._bound((hi - lo) / 2)
-            if self._certify(lo, hi, middle, half_bound):
+            if self._certify(lo, hi, middle, half_bound, (lo + hi) / 2):
                 return
         except (ValueError, RuntimeError, OverflowError) as exc:
             self._cell(lo, hi, "indeterminate", None,

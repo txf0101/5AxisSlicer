@@ -140,3 +140,35 @@ def test_compact_curved_commands_preserve_spawn_prefix_history_and_collision(tmp
     assert spawned.deposit_steps == direct.deposit_steps
     assert any(event.segment_index == 1 and event.second_instance_id.startswith('bead:0:')
                for event in spawned.report.events)
+
+
+def test_nominal_curve_uncertainty_and_deep_hit_match_across_spawn_boundary(tmp_path):
+    from five_axis_slicer.simulation.bead_geometry import BeadSweep
+    from five_axis_slicer.simulation.curved_deposit import CurvedDepositCell
+    from five_axis_slicer.simulation.nozzle_geometry import nozzle_collision_geometry
+    from five_axis_slicer.simulation.persistence import save_result, load_result
+    from test_simulation_nominal_material import _nozzle
+
+    base = _job(tmp_path)
+    sweep = BeadSweep.fitted_nominal((2, 0, 0), (4, 0, 0),
+        (0.8, 0.8), (0.2, 0.2), ((0, 0, 1), (0, 0, 1)), 0.3)
+    cell = CurvedDepositCell(0, 1, sweep, 0.02)
+    step = DepositStep(0, sweep.start_mm, sweep.end_mm, 'c_table', 'L0', 'extrude',
+        0.3, 0.8, 0.2, (0, 0, 1), geometry_version='rounded_curve_v4', curve_cells=(cell,))
+    segments = (SimulationSegment({'X': 2, 'Z': 0.1}, {'X': 4, 'Z': 0.1}, 'extrude'),
+        SimulationSegment({'X': 4, 'Z': 0.1}, {'X': 3, 'Z': 0.1}),
+        SimulationSegment({'X': 3, 'Z': 0.1}, {'X': 3, 'Z': 0.02}))
+    geometry = {**base.geometries, 'tool_body': nozzle_collision_geometry(_nozzle())}
+    job = replace(base, segments=segments, geometries=geometry, deposit_steps=(step, None, None))
+    direct = run_job(job)
+    spawned = run_job(job, workers=2, chunks=2, working_directory=tmp_path)
+    assert spawned.report == direct.report
+    assert spawned.material_count == direct.material_count == 2
+    assert spawned.report.material_unresolved_intervals > 0
+    assert any(label.startswith('material:1:tool_body:bead:0:')
+               for label in spawned.report.unknown_items)
+    assert any(event.segment_index == 2 and event.second_instance_id.startswith('bead:0:')
+               for event in spawned.report.events)
+    save_result(tmp_path/'result', spawned, job.profile, geometry)
+    reopened, _, _ = load_result(tmp_path/'result')
+    assert reopened == spawned

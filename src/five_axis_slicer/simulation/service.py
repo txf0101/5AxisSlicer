@@ -403,9 +403,13 @@ def _select_material_backend(child: MotionValidator, parent: MotionValidator,
                              tool_id: str, bead: DepositedBead) -> None:
     shape = geometries.get(tool_id)
     child.backend = parent.backend
+    child.interval_uncertainty = None
     child.stop_at_first_collision = False
     if shape is not None and shape.nozzle_profile is not None and bead.sweep is not None:
         child.backend = NominalMaterialBackend(parent.backend, tool_id, shape.nozzle_profile, bead)
+        from .nominal_interval import NominalMaterialInterval
+        child.interval_uncertainty = NominalMaterialInterval(
+            child.scene, child.profile, child.geometries, child.backend)
         child.stop_at_first_collision = True
         child.minimum_u_span = min(child.minimum_u_span, 1 / 4096)
 
