@@ -77,3 +77,30 @@ def test_absent_deposits_still_load_and_misalignment_is_rejected(tmp_path):
     target.write_text(json.dumps(payload), encoding="utf8")
     with pytest.raises(ValueError, match="deposit steps differ"):
         load_job(target)
+
+
+def test_failed_incremental_save_preserves_existing_job_and_removes_only_its_temp(tmp_path, monkeypatch):
+    import five_axis_slicer.simulation.job_write as writer
+
+    job = _job(tmp_path)
+    target = tmp_path / "job.json"
+    save_job(target, job)
+    original = target.read_bytes()
+    names = {p.name for p in tmp_path.iterdir()}
+    serialize = writer._segment_json
+    calls = 0
+
+    def fail_mid_array(segment):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected serialization failure")
+        return serialize(segment)
+
+    monkeypatch.setattr(writer, "_segment_json", fail_mid_array)
+    with pytest.raises(RuntimeError, match="injected serialization failure"):
+        save_job(target, job)
+    assert calls == 2
+    assert target.read_bytes() == original
+    assert load_job(target) == job
+    assert {p.name for p in tmp_path.iterdir()} == names

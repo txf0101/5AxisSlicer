@@ -107,3 +107,5 @@ Candidate correction: the Tube v2 inspection job omitted the half-height convers
 ## Opening large complete jobs
 
 Jobs are read item by item to reduce temporary loading memory while retaining every motion, material command and source location. Axis trajectories and deposited history still require memory; additional workers increase memory use. A successful open confirms loaded input. Collision status requires the complete check report. Malformed files or mismatched material counts are rejected.
+
+Large jobs are written item by item to a temporary file in the destination directory, then replace the target after successful serialization. A serialization failure preserves the original job and removes this attempt’s temporary file. Power-loss durability is outside this verification.

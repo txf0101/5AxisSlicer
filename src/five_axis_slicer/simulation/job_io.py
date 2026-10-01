@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -10,11 +9,11 @@ from ..manufacturing.machine import MachineProfile
 from .assets import verify_scene_assets
 from .contracts import SimulationScene, SimulationSource, SourceLocation
 from .json_stream import JsonStream
+from .job_write import write_job
 from .geometry import CollisionGeometry
 from .material import DepositStep
 from .persistence import (
-    _deposit_from_json, _deposit_json, _geometry_from_json, _geometry_json,
-    _segment_from_json, _segment_json,
+    _deposit_from_json, _geometry_from_json, _segment_from_json,
 )
 from .service import SimulationSegment
 
@@ -63,18 +62,4 @@ def _read_source(reader: JsonStream) -> SimulationSource:
 
 
 def save_job(path: str | Path, job: SimulationJobInput) -> None:
-    payload = {
-        "schema_version": 1,
-        "scene": job.scene.to_json(),
-        "machine_profile": job.profile.to_json(),
-        "source": job.source.to_json(),
-        "segments": [_segment_json(item) for item in job.segments],
-        "collision_geometries": {
-            key: _geometry_json(value) for key, value in job.geometries.items()
-        },
-        "deposit_steps": [_deposit_json(item) for item in job.deposit_steps],
-    }
-    destination = Path(path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                           encoding="utf-8")
+    write_job(path, job)
