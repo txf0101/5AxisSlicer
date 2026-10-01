@@ -219,19 +219,22 @@ def _slice_loft(a: np.ndarray, b: np.ndarray, lo: float, hi: float
                 faces.append((ids[0], ids[i], ids[i + 1]))
 
     count = len(a)
+    # All side triangles share parameter boundaries; clip their coordinates in
+    # batches, then keep the original face order and rounded vertex merging.
+    next_a, next_b = np.roll(a, -1, axis=0), np.roll(b, -1, axis=0)
+    polygons = []
+    for triangle in (((a, 0.0), (next_a, 0.0), (next_b, 1.0)),
+                     ((a, 0.0), (next_b, 1.0), (b, 1.0))):
+        polygon = _clip_parameter(list(triangle), lo, True)
+        polygons.append(_clip_parameter(polygon, hi, False))
     for i in range(count):
-        j = (i + 1) % count
-        for triangle in (((a[i], 0.0), (a[j], 0.0), (b[j], 1.0)),
-                         ((a[i], 0.0), (b[j], 1.0), (b[i], 1.0))):
-            polygon = _clip_parameter(list(triangle), lo, True)
-            polygon = _clip_parameter(polygon, hi, False)
-            add_face([point for point, _ in polygon])
+        for polygon in polygons:
+            add_face([point[i] for point, _ in polygon])
     for u, reverse in ((lo, True), (hi, False)):
-        ring: list[np.ndarray] = []
-        for i in range(count):
-            ring.extend(((1 - u) * a[i] + u * b[i],
-                         (1 - u) * a[i] + u * b[(i + 1) % count]))
-        center = np.mean(ring, axis=0)
+        ring = np.stack(((1 - u) * a + u * b,
+                         (1 - u) * a + u * next_b), axis=1).reshape(-1, 3)
+        # The original list of rows was contiguous, fixing reduction order.
+        center = np.mean(np.ascontiguousarray(ring), axis=0)
         for i in range(len(ring)):
             edge = [ring[i], ring[(i + 1) % len(ring)]]
             add_face([center, *(reversed(edge) if reverse else edge)])

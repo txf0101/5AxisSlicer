@@ -8,6 +8,7 @@ import pytest
 
 from five_axis_slicer.manufacturing.coordinates import RigidTransform
 from five_axis_slicer.simulation.bead_geometry import BeadSweep, mesh_volume
+from five_axis_slicer.simulation.bead_geometry import _slice_loft
 from five_axis_slicer.simulation.geometry import CollisionBody, CollisionGeometry, mesh_is_watertight
 from five_axis_slicer.simulation.material import DepositStep, MaterialLedger
 from five_axis_slicer.simulation.static_collision import FCLStaticBackend
@@ -125,3 +126,16 @@ def test_angular_refinement_reduces_error_and_preserves_instruction_volume():
     g = refined.geometry(0, 1, bead.T_link_from_bead())
     assert g.approximation_mm < bead.collision_geometry().approximation_mm
     assert mesh_is_watertight(g.vertices_mm, g.triangles)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_sliced_loft_coordinates_are_independent_of_array_layout(dtype):
+    rng = np.random.default_rng(20261001)
+    for size in (4, 34):
+        a = rng.normal(size=(size, 3)).astype(dtype)
+        b = rng.normal(size=(size, 3)).astype(dtype)
+        for lo, hi in ((0.0, 0.125), (0.4, 0.400000001), (0.75, 1.0)):
+            contiguous = _slice_loft(a, b, lo, hi)
+            column_major = _slice_loft(np.asfortranarray(a), np.asfortranarray(b), lo, hi)
+            assert contiguous[1] == column_major[1]
+            assert np.asarray(contiguous[0]).tobytes() == np.asarray(column_major[0]).tobytes()

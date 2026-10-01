@@ -123,3 +123,6 @@ Fixed mesh and three containment-ray parameters are precomputed and reused, reta
 
 
 Each fixed collision geometry computes its radius bound once at construction using the original formula and stores one scalar. A 12-segment pipe comparison with the complete earlier deposition history measured 2.891 versus 2.484 seconds with identical check-state SHA; 43 related regressions passed. Other full jobs ran concurrently, so this local measurement does not establish whole-job speedup.
+
+
+Bead subsegment meshes batch the same parameter clipping while preserving face order, vertex merging and cap reduction order, with no extra retained mesh cache. Four original fan segments (750–753), retaining all earlier deposits, measured 4.328 versus 3.844 seconds with identical state SHA. All 576 coordinate-byte and face-index comparisons matched the previous implementation; 34 related regressions passed. This does not establish whole-job speed or acceptance. An exact mesh-cache candidate had 453 misses and zero hits in the real interval and was withdrawn.
