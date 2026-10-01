@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import cadquery as cq
 
-from .support_geometry import empty_shape, layer_shape, union_shapes
+from .support_geometry import layer_shape
 
 
 def _key(layer):
@@ -35,15 +35,19 @@ def _domain(index, layers, keys, shapes):
 
 def _exposed(index, changed, layers, keys, shapes):
     current = _domain(index, layers, keys, shapes)
-    exposed = []
+    covered = current
     for other in changed:
         neighbour = _domain(other, layers, keys, shapes)
-        difference = current.cut(neighbour) if neighbour.Faces() else current
-        if not difference.isValid():
+        if not neighbour.Faces():
+            return current
+        covered = covered.intersect(neighbour)
+        if not covered.isValid():
             raise ValueError(f"planar.local_skin_boolean_invalid: {layers[index].layer_id}")
-        if difference.Faces():
-            exposed.append(difference)
-    mask = union_shapes(exposed) if exposed else empty_shape()
+        if not covered.Faces():
+            return current
+    # De Morgan's identity avoids fusing many overlapping, thin coplanar
+    # difference faces. Validity checks still apply to every Boolean result.
+    mask = current.cut(covered)
     if not mask.isValid():
         raise ValueError(f"planar.local_skin_union_invalid: {layers[index].layer_id}")
     return mask
