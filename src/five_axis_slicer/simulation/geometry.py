@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,7 @@ class CollisionGeometry:
     watertight: bool = True
     cad_solid: Any | None = None
     nozzle_profile: NozzleProfile | None = None
+    _radius_bound_mm: float = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.nozzle_profile is not None:
@@ -46,9 +47,14 @@ class CollisionGeometry:
             raise ValueError("collision mesh requires vertices and triangles")
         if not math.isfinite(self.approximation_mm) or self.approximation_mm < 0:
             raise ValueError("invalid collision approximation")
+        # Source geometry is fixed; repeated interval bounds need only this scalar.
+        object.__setattr__(self, "_radius_bound_mm", self._calculate_radius_bound())
 
     @property
     def radius_bound_mm(self) -> float:
+        return self._radius_bound_mm
+
+    def _calculate_radius_bound(self) -> float:
         if self.kind == "sphere":
             return self.dimensions_mm[0]
         if self.kind == "box":

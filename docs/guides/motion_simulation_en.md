@@ -120,3 +120,6 @@ Material checks include nozzle contact, solid containment and motion-interval va
 
 
 Fixed mesh and three containment-ray parameters are precomputed and reused, retaining at most 128 mesh datasets. Query positions, poses and ray votes remain dynamic. The same 12 pipe segments measured 2.938 versus 2.218 seconds with identical state. All 16,514 thin-wall, hole and near-edge point classifications matched, including 679 unknowns. These local results do not establish whole-job runtime or final acceptance.
+
+
+Each fixed collision geometry computes its radius bound once at construction using the original formula and stores one scalar. A 12-segment pipe comparison with the complete earlier deposition history measured 2.891 versus 2.484 seconds with identical check-state SHA; 43 related regressions passed. Other full jobs ran concurrently, so this local measurement does not establish whole-job speedup.
