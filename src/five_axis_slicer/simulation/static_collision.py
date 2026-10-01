@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable, Protocol
 
 import numpy as np
@@ -13,7 +14,7 @@ from OCP.TopAbs import TopAbs_IN, TopAbs_ON
 from OCP.gp import gp_Pnt
 
 from ..manufacturing.coordinates import RigidTransform
-from .geometry import CollisionBody, CollisionGeometry, Point3
+from .geometry import CollisionBody, CollisionGeometry, Point3, Triangle
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,15 +245,15 @@ def _inside(body: CollisionBody, point_machine: Point3,
     return _mesh_contains_point(geometry, point)
 
 
-def _mesh_contains_point(geometry: CollisionGeometry, point: Point3) -> bool | None:
-    """Vote over independent rays; edge-near or discordant votes are unknown."""
-
-    origin = np.asarray(point, dtype=np.float64)
-    vertices = np.asarray(geometry.vertices_mm, dtype=np.float64)
-    faces = np.asarray(geometry.triangles, dtype=np.int32)
+@lru_cache(maxsize=128)
+def _mesh_ray_data(vertices_mm: tuple[Point3, ...], triangles: tuple[Triangle, ...]
+                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[Any, ...]]:
+    """Reuse immutable local mesh/ray data, retaining at most 128 meshes."""
+    vertices = np.asarray(vertices_mm, dtype=np.float64)
+    faces = np.asarray(triangles, dtype=np.int32)
     a, b, c = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
     edge1, edge2 = b - a, c - a
-    votes: list[bool] = []
+    rays = []
     for direction in ((1.0, 0.371, 0.127), (0.211, 1.0, 0.483),
                       (0.311, 0.139, 1.0)):
         ray = np.asarray(direction, dtype=np.float64)
@@ -260,9 +261,20 @@ def _mesh_contains_point(geometry: CollisionGeometry, point: Point3) -> bool | N
         det = np.einsum("ij,ij->i", edge1, h)
         valid = np.abs(det) > 1e-10
         inv = np.divide(1.0, det, out=np.zeros_like(det), where=valid)
-        s = origin - a
+        rays.append((ray, h, valid, inv))
+    for array in (a, edge1, edge2, *(array for ray in rays for array in ray)):
+        array.flags.writeable = False
+    return a, edge1, edge2, tuple(rays)
+
+
+def _mesh_contains_point(geometry: CollisionGeometry, point: Point3) -> bool | None:
+    """Vote over independent rays; edge-near or discordant votes are unknown."""
+    a, edge1, edge2, rays = _mesh_ray_data(geometry.vertices_mm, geometry.triangles)
+    s = np.asarray(point, dtype=np.float64) - a
+    q = np.cross(s, edge1)
+    votes: list[bool] = []
+    for ray, h, valid, inv in rays:
         u = inv * np.einsum("ij,ij->i", s, h)
-        q = np.cross(s, edge1)
         v = inv * np.einsum("ij,j->i", q, ray)
         distance = inv * np.einsum("ij,ij->i", edge2, q)
         on_face = valid & (distance > 1e-8) & (u >= -1e-8) & (v >= -1e-8) & (

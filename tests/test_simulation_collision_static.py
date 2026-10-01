@@ -87,3 +87,17 @@ def test_cached_objects_do_not_reuse_old_pose_shape_or_uncertainty() -> None:
         backend._object(_body("many", fixed.geometry, (x, 0, 0)))
     assert len(backend._objects) == 1024
     assert backend.query(fixed, moving) == FCLStaticBackend().query(fixed, moving)
+
+
+def test_mesh_only_containment_preserves_holes_and_changed_geometry() -> None:
+    backend = FCLStaticBackend()
+    probe = _body("probe", CollisionGeometry("sphere", (0.1,)), (0, 0, 0))
+    holed = cq.Workplane("XY").box(4, 4, 2).faces(">Z").workplane().hole(2).val()
+    ring = replace(mesh_from_cad(holed, deflection_mm=0.02), cad_solid=None)
+    enclosure = replace(mesh_from_cad(cq.Workplane("XY").box(4, 4, 4).val()), cad_solid=None)
+    for geometry in (ring, enclosure, ring, enclosure):
+        expected = "separated" if geometry is ring else "collision"
+        assert backend.query(_body("mesh", geometry, (0, 0, 0)), probe).classification == expected
+    # Containment precomputation belongs to the local mesh, not its world pose.
+    assert backend.query(_body("mesh", enclosure, (8, 0, 0)), probe).classification == "separated"
+    assert backend.query(_body("mesh", enclosure, (0, 0, 0)), probe).classification == "collision"

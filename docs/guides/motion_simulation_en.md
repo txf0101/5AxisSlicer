@@ -117,3 +117,6 @@ On Windows, a bundle-directory rename denied by access or sharing conflicts is a
 ### Full collision-check runtime
 
 Material checks include nozzle contact, solid containment and motion-interval validation against earlier beads. A diagnostic over actual pipe segments 39000 through 39011 retained all preceding material. Caching the immutable bead section fit reduced this profiled 12-segment interval from 5.234 to 3.281 seconds, with identical events, unknowns, check counts and material counts. This local comparison does not establish a whole-job speedup.
+
+
+Fixed mesh and three containment-ray parameters are precomputed and reused, retaining at most 128 mesh datasets. Query positions, poses and ray votes remain dynamic. The same 12 pipe segments measured 2.938 versus 2.218 seconds with identical state. All 16,514 thin-wall, hole and near-edge point classifications matched, including 679 unknowns. These local results do not establish whole-job runtime or final acceptance.
