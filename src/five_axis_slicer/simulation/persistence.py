@@ -18,6 +18,7 @@ from .material import DepositStep
 from .bead_geometry import BeadSweep
 from .curved_deposit import CurvedDepositCell
 from .curved_command import CurvedCommand
+from .bundle_publication import rename_bundle
 from .service import SimulationResult, SimulationSegment, input_key
 
 
@@ -106,7 +107,7 @@ def _publish_bundle(root: Path, temporary: Path, manifest: Mapping[str, Any]) ->
         _check_bundle(destination)
         _remove_temporary(temporary)
     else:
-        temporary.rename(destination)
+        rename_bundle(temporary, destination)
     pointer_temp = root / f".current_{os.getpid()}.json"
     pointer_temp.write_bytes(_canonical({"bundle": destination.name}))
     os.replace(pointer_temp, root / "current.json")

@@ -109,3 +109,6 @@ Candidate correction: the Tube v2 inspection job omitted the half-height convers
 Jobs are read item by item to reduce temporary loading memory while retaining every motion, material command and source location. Axis trajectories and deposited history still require memory; additional workers increase memory use. A successful open confirms loaded input. Collision status requires the complete check report. Malformed files or mismatched material counts are rejected.
 
 Large jobs are written item by item to a temporary file in the destination directory, then replace the target after successful serialization. A serialization failure preserves the original job and removes this attempt’s temporary file. Power-loss durability is outside this verification.
+
+
+On Windows, a bundle-directory rename denied by access or sharing conflicts is attempted up to four times, with at most 0.35 seconds of total retry delay. Persistent failure remains a save error and preserves the previous current result. This only retries directory renaming; it does not alter permissions or copy an incomplete bundle.
