@@ -99,3 +99,6 @@ The current Tube case’s complete boundary audit found that a rounded bead can 
 
 
 An actual-tangent indexing candidate is under validation. It shares layer boundaries along the tube centerline, covers both exact ends, and reuses bead flow and connection actions. The default slicer has not switched. Complete axis motion, chronological collision and NC checks are required before integration. Nominal interlayer gaps of single-digit micrometres are recorded as process uncertainty for subsequent flow calibration or measurement; nozzle solid-collision criteria are unchanged.
+
+
+Candidate correction: the Tube v2 inspection job omitted the half-height conversion from bead centres to nozzle TCPs. Its trajectory, NC and collision input are invalid; centre geometry and layer plans remain valid. v3_tcp uses the formal conversion, checks actual working-end positions and repeats NC readback; full collision verification is pending. A logo bottom-point gap must be assessed together with the complete bead width and previously printed substrate, rather than used alone to infer an unsupported bead or uniform thickening.

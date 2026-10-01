@@ -79,6 +79,30 @@ def test_tight_curvature_rejected_before_generating_paths():
         plan_tangent_bands(feature, TubeProcessParameters(layer_height_mm=0.2))
 
 
+def test_actual_nozzle_tcp_reaches_exit_plane_and_center_path_is_retained():
+    from five_axis_slicer.kinematics.xyzac import solve_xyzac_trajectory
+    from five_axis_slicer.manufacturing.own_printer import own_ac_profile
+    from five_axis_slicer.manufacturing.tube_tcp import indexed_centerline_to_tcp
+
+    plan, centers, _ = generate_tangent_bounded_toolpath("op", *straight_inputs())
+    profile = own_ac_profile()
+    tcp = indexed_centerline_to_tcp(centers)
+    trajectory = solve_xyzac_trajectory(tcp, profile, tool_length_mm=18)
+    for layer, band in plan.layer_bands:
+        i = next(
+            i
+            for i, p in enumerate(centers.points)
+            if p.layer_id == layer and p.point_type == "deposition"
+        )
+        sample = trajectory.samples[i]
+        tool = profile.forward_kinematics(sample.joint_positions)[profile.tool_link_id]
+        actual_tip = tool.transform_point((0, 0, -18))
+        # Independent horizontal annulus: each nozzle working end must reach
+        # the known exit Z, not the bead-center Z half a layer below it.
+        assert actual_tip[2] == pytest.approx(band.boundary.exit_plane.origin[2], abs=1e-8)
+        assert centers.points[i].position[2] < actual_tip[2] - 0.1
+
+
 def test_cancel_and_section_failure_do_not_publish_partial_candidate():
     def stop():
         raise RuntimeError("cancelled")
