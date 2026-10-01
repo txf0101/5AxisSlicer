@@ -112,7 +112,7 @@ def test_nested_contact_witness_never_shortens_event_interval():
     assert SimulationEvent.from_json(events[0].to_json()) == events[0]
 
 
-def test_compact_curved_commands_preserve_spawn_prefix_history(tmp_path):
+def test_compact_curved_commands_preserve_spawn_prefix_history_and_collision(tmp_path):
     import math
     from test_simulation_curved_ledger import _step
     from test_simulation_curved_deposit import _sampler
@@ -127,11 +127,16 @@ def test_compact_curved_commands_preserve_spawn_prefix_history(tmp_path):
     scene = replace(base.scene, machine_profile_id=machine.profile_id,
         T_tool_from_tcp=RigidTransform.from_translation((0, 0, -3),
             source_frame='tcp', target_frame=machine.tool_link_id))
-    job = replace(base, profile=machine, scene=scene, geometries={},
-        segments=(SimulationSegment(start, end, 'extrude'), SimulationSegment(end, end)),
+    # Print with the tool body above the bead, then lower it into the completed
+    # curved bead in the second block. Omitting its prefix would miss this hit.
+    probe = {**end, 'Z': 0.1}
+    job = replace(base, profile=machine, scene=scene,
+        segments=(SimulationSegment(start, end, 'extrude'), SimulationSegment(end, probe)),
         deposit_steps=(step, None))
     direct = run_job(job)
     spawned = run_job(job, workers=2, chunks=2, working_directory=tmp_path)
     assert spawned.report.to_json() == direct.report.to_json()
     assert spawned.material_count == direct.material_count > 1
     assert spawned.deposit_steps == direct.deposit_steps
+    assert any(event.segment_index == 1 and event.second_instance_id.startswith('bead:0:')
+               for event in spawned.report.events)
