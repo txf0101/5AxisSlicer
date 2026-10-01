@@ -65,7 +65,7 @@ def _execute(path: Path, service: SimulationService, boundaries: list[int], work
                 initializer=initialize, initargs=(str(path), service.max_queries_per_pair,
                     service.minimum_u_span, signal, updates)) as pool:
             pending = {pool.submit(check_chunk, i, boundaries[i], boundaries[i+1], clearance)
-                       for i in reversed(range(len(done))) if done[i] == 0}
+                       for i in range(len(done)) if done[i] == 0}
             _collect(pending, signal, updates, done, results, boundaries[-1], cancel, progress, store)
     finally:
         updates.close()
