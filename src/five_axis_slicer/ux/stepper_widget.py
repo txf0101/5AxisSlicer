@@ -601,6 +601,18 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
     wb_zh, wb_en = WORKBENCH_DISPLAY.get(wb_key, (wb_key, wb_key))
     wb_name = wb_en if is_en else wb_zh
 
+    # 统一一键准备逻辑：若工作台提供可视化选区自动准备方法（Tube / Planar / Curve / Rotary / Freeform），
+    # 先在自检前自动建操作并识别几何选区，避免用户首次直接点【开始切片】被误拦。
+    ctrl = getattr(page, "controller", None)
+    create_btn = getattr(page, "create_button", None)
+    auto_prepare = getattr(page, "auto_prepare_for_slice", None)
+    auto_prepared = False
+    if callable(auto_prepare):
+        try:
+            auto_prepared = bool(auto_prepare())
+        except Exception:
+            auto_prepared = False
+
     # 切片前通用快速自检（<50 ms）：发现配置/尺寸/选区问题立刻提示，绝不等算完才报错！
     check = run_pre_slice_preflight(window, wb_key)
     if not check.ok:
@@ -617,24 +629,6 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
 
     if hud is not None:
         hud.start_slicing(wb_name)
-
-    # 统一一键准备逻辑：若工作台提供可视化选区自动准备方法（Tube / Planar / Curve / Rotary），先自动建操作并应用几何选区。
-    ctrl = getattr(page, "controller", None)
-    create_btn = getattr(page, "create_button", None)
-    auto_prepare = getattr(page, "auto_prepare_for_slice", None)
-    auto_prepared = False
-    if callable(auto_prepare):
-        if hud is not None:
-            hud.set_stage(
-                6,
-                f"⚙ [1/5] Auto-applying [{wb_name}] geometry & process..."
-                if is_en
-                else f"⚙ [1/5] 正在自动应用【{wb_name}】几何选区与工艺参数...",
-            )
-        try:
-            auto_prepared = bool(auto_prepare())
-        except Exception:
-            auto_prepared = False
 
     if not auto_prepared:
         # 若平面工作台尚未创建操作，自动以当前默认实体新建一次操作，实现第三方零件一键开切。
@@ -682,7 +676,7 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
             )
         gen_btn.click()
         ready, _exp, err = _inspect_active_workbench(window, wb_key)
-        last_err = getattr(page, "_last_error", None)
+        last_err = getattr(page, "_last_error", None) or getattr(page, "_last_generation_error", None)
         if hud is not None:
             if ready:
                 hud.finish_success(

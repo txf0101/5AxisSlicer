@@ -100,6 +100,25 @@ class FreeformPage(CurvePage):
         self.set_language(self.language)
         self.refresh()
 
+    def auto_prepare_for_slice(self) -> bool:
+        """Override CurvePage.auto_prepare_for_slice with Freeform Hub+Blades preparation."""
+        model = self.controller.cad_model
+        if model is None:
+            return False
+        picker = getattr(self, "hub_blades_picker", None)
+        if picker is not None:
+            if getattr(picker, "_model", None) is not model:
+                picker.set_model(model, auto_populate=False)
+            if not self.solid_geometry_edit.text().strip() and len(getattr(model, "bodies", ())) >= 2:
+                picker.auto_detect_and_apply(highlight=False)
+            elif picker.latest_json and not self.solid_geometry_edit.text().strip():
+                self.solid_geometry_edit.setText(picker.latest_json)
+        if not self.controller.operations and self.create_button.isEnabled():
+            self._create()
+        if self.apply_button.isEnabled():
+            self._apply()
+        return bool(self.generate_button.isEnabled())
+
     def _build_parameter_form(self, layout):
         super()._build_parameter_form(layout)
         extra = QFormLayout()

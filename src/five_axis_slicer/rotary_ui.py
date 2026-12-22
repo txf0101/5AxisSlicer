@@ -1132,6 +1132,8 @@ class RotaryPage(QWidget):
         """Create and apply a valid rotary operation in one click before slicing."""
         if self.controller.cad_model is None:
             return False
+        if getattr(self.rotary_picker, "_model", None) is not self.controller.cad_model:
+            self.rotary_picker.set_model(self.controller.cad_model, auto_populate=False)
         detected = self.rotary_picker.latest_detection
         if detected is None:
             detected = self.rotary_picker.auto_detect_and_apply(

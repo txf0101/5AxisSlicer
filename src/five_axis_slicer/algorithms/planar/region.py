@@ -221,18 +221,52 @@ def _section_regions(
                 allow_bounded_topology_repair=allow_bounded_topology_repair,
             )
         except PlanarSectionError as error:
-            if not allow_bounded_topology_repair or error.code != "planar.section_open_contour":
+            if error.code == "planar.section_branch_contour":
+                # Coplanar horizontal step faces can produce a 3-way T-junction vertex
+                # when a slice plane hits the step Z exactly. Perturb by ±1 µm to resolve
+                # the clean interior cross-section and project back onto z_mm.
+                recovered = None
+                for dz in (-1.0e-3, 1.0e-3):
+                    p_off = T_model_from_build.transform_point((0.0, 0.0, z_mm + dz))
+                    f_off = BRepBuilderAPI_MakeFace(
+                        gp_Pln(gp_Pnt(*p_off), gp_Dir(*normal_model)),
+                        -1.0e6, 1.0e6, -1.0e6, 1.0e6,
+                    ).Face()
+                    s_off = BRepAlgoAPI_Section(body, f_off, False)
+                    s_off.ComputePCurveOn1(True)
+                    s_off.Approximation(True)
+                    s_off.Build()
+                    if not s_off.IsDone():
+                        continue
+                    try:
+                        recovered = _recover_loops(
+                            s_off.Shape(),
+                            sample_segments,
+                            max_endpoint_correction_mm=max_endpoint_correction_mm,
+                            allow_bounded_topology_repair=allow_bounded_topology_repair,
+                        )
+                        break
+                    except PlanarSectionError:
+                        continue
+                if recovered is None:
+                    raise PlanarSectionError(error.code, f"z_mm={z_mm:.9g}, {error.detail}") from error
+                body_loops = recovered
+            elif allow_bounded_topology_repair and error.code == "planar.section_open_contour":
+                body_loops = _common_face_loops(
+                    body,
+                    face,
+                    sample_segments,
+                    max_endpoint_correction_mm,
+                    z_mm,
+                    error,
+                )
+            else:
                 raise PlanarSectionError(error.code, f"z_mm={z_mm:.9g}, {error.detail}") from error
-            body_loops = _common_face_loops(
-                body,
-                face,
-                sample_segments,
-                max_endpoint_correction_mm,
-                z_mm,
-                error,
-            )
         loops = [
-            tuple(T_build_from_model.transform_point(point) for point in loop)
+            tuple(
+                (pt[0], pt[1], z_mm)
+                for pt in (T_build_from_model.transform_point(point) for point in loop)
+            )
             for loop in body_loops
         ]
         regions.extend(_classify_loops(loops))

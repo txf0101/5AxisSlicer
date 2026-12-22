@@ -53,9 +53,14 @@ def build_01_sbend_spatial_tube() -> Path:
         .threePointArc(m2, p4)
         .lineTo(*p5)
     )
-    outer = cq.Workplane("XY").workplane(offset=5.0).circle(12.0).sweep(path, isFrenet=False)
-    inner = cq.Workplane("XY").workplane(offset=5.0).circle(9.5).sweep(path, isFrenet=False)
-    tube = outer.cut(inner)
+    # Sweep hollow annular cross-section directly (exact outer R=12.0, inner R=9.5)
+    tube = (
+        cq.Workplane("XY")
+        .workplane(offset=5.0)
+        .circle(12.0)
+        .circle(9.5)
+        .sweep(path, isFrenet=False)
+    )
 
     asm = cq.Assembly(name="sbend_spatial_tube")
     asm.add(base, name="flange_base")
@@ -66,26 +71,17 @@ def build_01_sbend_spatial_tube() -> Path:
 
 
 def build_02_twisted_blisk_impeller() -> Path:
-    """Center tapered hub + 6 twisted 3D airfoil-like blades (7 bodies for Hub+Blades auto-detection)."""
-    # Tapered hub cylinder (r=16 at bottom -> r=12 at top, height 34 mm)
-    hub = (
-        cq.Workplane("XY")
-        .circle(16.0)
-        .workplane(offset=34.0)
-        .circle(12.0)
-        .loft(combine=True)
-    )
+    """Center cylindrical hub + 6 twisted 3D airfoil-like blades (7 bodies for Hub+Blades auto-detection)."""
+    # Cylindrical hub (r=15 mm, height 34 mm) matching radial-solid hub cylinder
+    hub = cq.Workplane("XY").circle(15.0).extrude(34.0)
 
-    # Single twisted blade lofted radially from r=14.2 mm out to r=42 mm
+    # Single twisted blade lofted radially from r=14.5 mm (embedded 0.5 mm into hub) out to r=40 mm
     def make_blade(angle_deg: float) -> cq.Workplane:
-        # Build blade along +X, then rotate around Z
-        # Root section at x=14.2 (tilted 22 deg), mid at x=28 (tilted 38 deg), tip at x=42 (tilted 52 deg)
         sections = [
-            (14.2, 16.0, 2.8, 12.0, 22.0),
-            (28.0, 17.5, 2.2, 15.0, 38.0),
-            (42.0, 19.0, 1.8, 13.0, 52.0),
+            (14.5, 17.0, 2.8, 12.0, 18.0),
+            (27.0, 17.5, 2.2, 14.5, 34.0),
+            (40.0, 18.0, 1.8, 12.5, 48.0),
         ]
-        wp = cq.Workplane("YZ")
         wires = []
         for x_pos, z_ctr, thick, chord, twist in sections:
             w = (
@@ -97,7 +93,8 @@ def build_02_twisted_blisk_impeller() -> Path:
             )
             wires.append(w.val())
         blade_solid = cq.Solid.makeLoft(wires, ruled=False)
-        blade_wp = cq.Workplane(obj=blade_solid).rotate((0, 0, 0), (0, 0, 1), angle_deg)
+        # Trim the embedded root cleanly at the hub outer cylinder r=15.0 mm
+        blade_wp = cq.Workplane(obj=blade_solid).cut(hub).rotate((0, 0, 0), (0, 0, 1), angle_deg)
         return blade_wp
 
     asm = cq.Assembly(name="twisted_blisk_impeller")
@@ -185,7 +182,7 @@ def build_05_indexed_overhang_bracket() -> Path:
         .edges("|Z")
         .fillet(4.0)
     )
-    # Central riser with lightening pocket
+    # Central riser with recessed pocket (cleanly below z=24 ledge)
     riser = (
         cq.Workplane("XY")
         .workplane(offset=6.0)
@@ -195,8 +192,8 @@ def build_05_indexed_overhang_bracket() -> Path:
     pocket = (
         cq.Workplane("XY")
         .workplane(offset=10.0)
-        .rect(22.0, 14.0)
-        .extrude(16.0)
+        .rect(20.0, 12.0)
+        .extrude(11.0)
     )
     # Top overhanging wing ledge
     top_ledge = (

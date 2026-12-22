@@ -698,6 +698,8 @@ class CurvePage(QWidget):
         if not operation.geometry.is_complete:
             if not self.edge_ids_edit.text().strip():
                 if self.curve_picker is not None:
+                    if getattr(self.curve_picker, "_model", None) is not self.controller.cad_model:
+                        self.curve_picker.set_model(self.controller.cad_model, auto_populate=False)
                     self.curve_picker.auto_detect_and_apply(highlight=False)
                 else:
                     from .ux.curve_picker import detect_curve_geometry

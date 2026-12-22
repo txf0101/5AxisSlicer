@@ -235,7 +235,8 @@ def test_glossary_tooltips_attach_to_labels_and_form_fields():
     box.close()
 
 
-def test_hub_blades_picker_and_five_tab_process_dialog():
+def test_hub_blades_picker_and_five_tab_process_dialog(tmp_path, monkeypatch):
+    monkeypatch.setenv("FIVE_AXIS_PRESET_STORE", str(tmp_path / "craft_presets.json"))
     from five_axis_slicer.postprocessing.process_gcode import ProcessGCodeSettings
     from five_axis_slicer.ux.hub_blades_picker import detect_hub_and_blades_payload
     from five_axis_slicer.ux.step_pages import ProcessSettingsDialog
