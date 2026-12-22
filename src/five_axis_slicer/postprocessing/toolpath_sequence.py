@@ -9,6 +9,24 @@ from ..manufacturing.coordinates import RigidTransform
 from ..manufacturing.toolpath import GeneratedToolpath, ToolpathEvent, ToolpathPoint
 
 
+def _is_identity_transform(transform: RigidTransform) -> bool:
+    m = transform.matrix
+    return (
+        abs(m[0][0] - 1.0) <= 1.0e-12
+        and abs(m[1][1] - 1.0) <= 1.0e-12
+        and abs(m[2][2] - 1.0) <= 1.0e-12
+        and abs(m[0][1]) <= 1.0e-12
+        and abs(m[0][2]) <= 1.0e-12
+        and abs(m[0][3]) <= 1.0e-12
+        and abs(m[1][0]) <= 1.0e-12
+        and abs(m[1][2]) <= 1.0e-12
+        and abs(m[1][3]) <= 1.0e-12
+        and abs(m[2][0]) <= 1.0e-12
+        and abs(m[2][1]) <= 1.0e-12
+        and abs(m[2][3]) <= 1.0e-12
+    )
+
+
 def transform_toolpath(
     toolpath: GeneratedToolpath,
     transform: RigidTransform,
@@ -25,23 +43,53 @@ def transform_toolpath(
         raise TypeError("toolpath must be a GeneratedToolpath")
     if not isinstance(transform, RigidTransform):
         raise TypeError("transform must be a RigidTransform")
-    return replace(
-        toolpath,
-        coordinate_frame=str(coordinate_frame).strip(),
-        points=tuple(
-            replace(
-                point,
-                position=transform.transform_point(point.position),
-                tangent=transform.transform_vector(point.tangent),
-                nozzle_axis=transform.transform_vector(point.nozzle_axis),
+    frame = str(coordinate_frame).strip()
+    if _is_identity_transform(transform):
+        if toolpath.coordinate_frame == frame:
+            return toolpath
+        return replace(toolpath, coordinate_frame=frame)
+    m = transform.matrix
+    r00, r01, r02, t0 = m[0]
+    r10, r11, r12, t1 = m[1]
+    r20, r21, r22, t2 = m[2]
+    transformed_points = []
+    for point in toolpath.points:
+        px, py, pz = point.position
+        tx, ty, tz = point.tangent
+        nx, ny, nz = point.nozzle_axis
+        sn = point.surface_normal
+        transformed_points.append(
+            point.with_transformed_geometry(
+                position=(
+                    r00 * px + r01 * py + r02 * pz + t0,
+                    r10 * px + r11 * py + r12 * pz + t1,
+                    r20 * px + r21 * py + r22 * pz + t2,
+                ),
+                tangent=(
+                    r00 * tx + r01 * ty + r02 * tz,
+                    r10 * tx + r11 * ty + r12 * tz,
+                    r20 * tx + r21 * ty + r22 * tz,
+                ),
+                nozzle_axis=(
+                    r00 * nx + r01 * ny + r02 * nz,
+                    r10 * nx + r11 * ny + r12 * nz,
+                    r20 * nx + r21 * ny + r22 * nz,
+                ),
                 surface_normal=(
                     None
-                    if point.surface_normal is None
-                    else transform.transform_vector(point.surface_normal)
+                    if sn is None
+                    else (
+                        r00 * sn[0] + r01 * sn[1] + r02 * sn[2],
+                        r10 * sn[0] + r11 * sn[1] + r12 * sn[2],
+                        r20 * sn[0] + r21 * sn[1] + r22 * sn[2],
+                    )
                 ),
             )
-            for point in toolpath.points
-        ),
+        )
+    return replace(
+        toolpath,
+        coordinate_frame=frame,
+        points=tuple(transformed_points),
     )
 
 
@@ -90,8 +138,7 @@ def merge_toolpath_sequence(
         start = len(points)
         prefix = f"op{operation_index:02d}"
         points.extend(
-            replace(
-                point,
+            point.with_rebound_ids(
                 point_id=f"{prefix}-{point.point_id}",
                 operation_id=operation_id,
                 stage_id=f"{prefix}-{point.stage_id}",

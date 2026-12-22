@@ -40,6 +40,7 @@ from ..manufacturing.toolpath import (
 )
 from ..models import CadModel, Vector3
 from ..validation.planar import PlanarToolpathMeasurement, measure_planar_toolpath
+from ..validation.planar_travel import planar_ipw_collision_issues
 from ..validation.planar_qualification import (
     measurement_issues,
     solid_volume_issues,
@@ -274,11 +275,13 @@ def generate_planar_zigzag_product(
         T_workpiece_from_build=T_workpiece_from_build,
     )
     validation = _validate_zigzag(measurement, trajectory)
+    ipw_issues = planar_ipw_collision_issues(toolpath, nozzle, cancelled=cancelled)
     validation = replace(
         validation,
         issues=(
             *validation.issues,
             *solid_volume_issues(measurement, layers, operation.parameters.layer_height_mm),
+            *ipw_issues,
         ),
     )
     manifest = _zigzag_manifest(model, operation, machine, source_path, toolpath, validation)
@@ -336,7 +339,8 @@ def generate_planar_path_product(
     extra = _independent_geometry_issues(
         model, operation, T_model_from_build, toolpath, measurement, measurement_layers, cancelled
     )
-    validation = replace(validation, issues=(*validation.issues, *extra))
+    ipw_issues = planar_ipw_collision_issues(toolpath, nozzle, cancelled=cancelled)
+    validation = replace(validation, issues=(*validation.issues, *extra, *ipw_issues))
     manifest = _path_manifest(model, operation, machine, source_path, toolpath, validation)
     _checkpoint(cancelled)
     return _postprocess_path(
@@ -767,6 +771,7 @@ def export_planar_product(
     destination: str | Path,
     *,
     cancelled: Callable[[], bool] | None = None,
+    progress_callback: Callable[[int, str, str], None] | None = None,
 ) -> Path:
     """Publish the six P02 artefacts while preserving a previous directory on failure."""
 
@@ -781,8 +786,10 @@ def export_planar_product(
     backup = target.with_name(f".{target.name}.previous")
     try:
         _checkpoint(cancelled)
-        _write_planar_artifacts(stage, result)
+        _write_planar_artifacts(stage, result, cancelled=cancelled, progress_callback=progress_callback)
         _checkpoint(cancelled)
+        if progress_callback is not None:
+            progress_callback(96, "⚙ [5/5] 正在原子提交导出目录...", f"正在发布导出包到 {target.name}...")
         validate_export_target(target)
         if backup.exists():
             raise ValueError(f"previous export backup requires review: {backup}")
@@ -921,43 +928,66 @@ def _layer_json(layer: PlanarSliceLayer) -> dict[str, Any]:
     }
 
 
-def _write_planar_artifacts(directory: Path, result: PlanarZigzagProductResult) -> None:
-    (directory / "main.gcode").write_text(result.gcode, encoding="utf-8", newline="\n")
-    _write_json(directory / "toolpath.json", result.toolpath.to_json())
+def _write_planar_artifacts(
+    directory: Path,
+    result: PlanarZigzagProductResult,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+    progress_callback: Callable[[int, str, str], None] | None = None,
+) -> None:
+    from .artifact_io import (
+        write_csv_streaming,
+        write_gcode_streaming,
+        write_preview_json_streaming,
+        write_toolpath_json_streaming,
+    )
+
+    write_gcode_streaming(
+        directory / "main.gcode",
+        result.gcode,
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        stage_title="⚙ [1/5] 正在写入主 G-code (main.gcode)...",
+        base_pct=10,
+        span_pct=12,
+    )
+    write_toolpath_json_streaming(
+        directory / "toolpath.json",
+        result.toolpath,
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        base_pct=22,
+        span_pct=28,
+    )
     _write_json(directory / "warnings.json", result.validation.to_json())
-    _write_json(
+    write_preview_json_streaming(
         directory / "preview.json",
-        {
-            "coordinate_frame": result.toolpath.coordinate_frame,
-            "segments": [
-                {
-                    "start": list(segment.start),
-                    "end": list(segment.end),
-                    "move_type": segment.move_type,
-                    "extrusion_role": segment.extrusion_role,
-                    "feedrate": segment.feedrate,
-                    "delta_e": segment.delta_e,
-                    "width": segment.width,
-                    "height": segment.height,
-                    "comment": segment.comment,
-                }
-                for segment in result.toolpath.to_preview_segments()
-            ],
-        },
+        result.toolpath,
+        schema="compact",
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        base_pct=50,
+        span_pct=24,
     )
     _write_json(directory / "manifest.json", result.to_json())
-    with (directory / "machine_axes.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("source_point_id", "time_s", "X", "Y", "Z", "A_rad", "C_rad"))
-        for sample in result.trajectory.samples:
-            joints = sample.joint_positions
-            writer.writerow(
-                (
-                    sample.source_point_id,
-                    f"{sample.time_s:.9f}",
-                    *(f"{joints.get(axis, 0.0):.9f}" for axis in ("X", "Y", "Z", "A", "C")),
-                )
-            )
+    rows = (
+        (
+            sample.source_point_id,
+            f"{sample.time_s:.9f}",
+            *(f"{sample.joint_positions.get(axis, 0.0):.9f}" for axis in ("X", "Y", "Z", "A", "C")),
+        )
+        for sample in result.trajectory.samples
+    )
+    write_csv_streaming(
+        directory / "machine_axes.csv",
+        ("source_point_id", "time_s", "X", "Y", "Z", "A_rad", "C_rad"),
+        rows,
+        len(result.trajectory.samples),
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        base_pct=75,
+        span_pct=20,
+    )
 
 
 def _write_json(path: Path, value: Any) -> None:

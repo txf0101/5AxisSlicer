@@ -5,6 +5,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 
+import numpy as np
+
 from ...models import Vector3
 from .bounded_wedge_paths import build_bounded_candidates
 from .wall_tracks import WallTrackPoint
@@ -65,6 +67,47 @@ def _attributes(
     return width, normal
 
 
+def _batch_attributes(
+    query_positions: np.ndarray,
+    seg_a: np.ndarray,
+    seg_ab: np.ndarray,
+    seg_len2: np.ndarray,
+    seg_valid: np.ndarray,
+    track: Sequence[WallTrackPoint],
+) -> list[tuple[float, Vector3]]:
+    """Exact vectorized equivalent of calling ``_attributes`` on each query point."""
+    # (Q, K, 3)
+    pa = query_positions[:, None, :] - seg_a[None, :, :]
+    safe_len2 = np.where(seg_valid, seg_len2, 1.0)
+    t = np.clip(np.einsum("qki,ki->qk", pa, seg_ab) / safe_len2[None, :], 0.0, 1.0)
+    nearest = seg_a[None, :, :] + t[:, :, None] * seg_ab[None, :, :]
+    diff = query_positions[:, None, :] - nearest
+    dist = np.sqrt(np.einsum("qki,qki->qk", diff, diff))
+    hit_mask = (dist <= 1e-8) & seg_valid[None, :]
+    results: list[tuple[float, Vector3]] = []
+    for q_idx in range(query_positions.shape[0]):
+        hit_indices = np.flatnonzero(hit_mask[q_idx])
+        if hit_indices.size == 0:
+            raise ValueError("bounded point has no matching projected wall-track segment")
+        matches = []
+        for idx in hit_indices:
+            i = int(idx)
+            ti = float(t[q_idx, i])
+            first, last = track[i], track[i + 1]
+            width = (1.0 - ti) * first.width_mm + ti * last.width_mm
+            normal = _unit((
+                (1.0 - ti) * first.outward_normal[0] + ti * last.outward_normal[0],
+                (1.0 - ti) * first.outward_normal[1] + ti * last.outward_normal[1],
+                (1.0 - ti) * first.outward_normal[2] + ti * last.outward_normal[2],
+            ))
+            matches.append((float(dist[q_idx, i]), width, normal))
+        _, width, normal = min(matches, key=lambda item: item[0])
+        if any(abs(w - width) > 1e-8 or math.dist(n, normal) > 1e-8 for _, w, n in matches):
+            raise ValueError("ambiguous overlapping wall-track attributes")
+        results.append((width, normal))
+    return results
+
+
 def build_wedge_tracks(
     band: LayerBand, track: Sequence[WallTrackPoint], nominal_height: float,
 ) -> WedgeTrackCandidates:
@@ -76,14 +119,29 @@ def build_wedge_tracks(
             raise ValueError("wall-track positions must be finite 3D points")
         _unit(point.outward_normal)
     positions = tuple(p.position for p in track)
-    projected = tuple(_project(p, band.origin, band.build_axis) for p in positions)
     bounded = build_bounded_candidates(band, positions, nominal_height)
+    if not bounded.paths:
+        return WedgeTrackCandidates((), bounded.residual_tasks)
+    origin_arr = np.asarray(band.origin, dtype=np.float64)
+    axis_arr = np.asarray(band.build_axis, dtype=np.float64)
+    pos_arr = np.asarray(positions, dtype=np.float64)
+    proj_arr = pos_arr - np.einsum("ni,i->n", pos_arr - origin_arr, axis_arr)[:, None] * axis_arr
+    seg_a = proj_arr[:-1]
+    seg_ab = proj_arr[1:] - seg_a
+    seg_len2 = np.einsum("ki,ki->k", seg_ab, seg_ab)
+    seg_valid = seg_len2 > 1e-24
     paths = []
     for path in bounded.paths:
-        points = []
-        for residual in path:
-            width, normal = _attributes(_project(residual.position, band.origin, band.build_axis), projected, track)
-            points.append(WedgeTrackPoint(residual.position, residual.height_mm, width, normal, residual.build_axis))
+        if not path:
+            paths.append(())
+            continue
+        q_raw = np.asarray([r.position for r in path], dtype=np.float64)
+        q_proj = q_raw - np.einsum("qi,i->q", q_raw - origin_arr, axis_arr)[:, None] * axis_arr
+        attrs = _batch_attributes(q_proj, seg_a, seg_ab, seg_len2, seg_valid, track)
+        points = [
+            WedgeTrackPoint(residual.position, residual.height_mm, width, normal, residual.build_axis)
+            for residual, (width, normal) in zip(path, attrs, strict=True)
+        ]
         paths.append(tuple(points))
     return WedgeTrackCandidates(tuple(paths), bounded.residual_tasks)
 

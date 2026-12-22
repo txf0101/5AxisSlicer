@@ -18,12 +18,21 @@ class FeatureToolpathParameters:
     deposition_feedrate_mm_min: float = 1200.0
     travel_feedrate_mm_min: float = 3000.0
     retract_length_mm: float = 1.0
+    z_hop_mm: float = 0.0
 
     def __post_init__(self) -> None:
-        for name in self.__dataclass_fields__:
+        for name in (
+            "bead_width_mm",
+            "layer_height_mm",
+            "deposition_feedrate_mm_min",
+            "travel_feedrate_mm_min",
+            "retract_length_mm",
+        ):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and positive")
+        if not math.isfinite(self.z_hop_mm) or self.z_hop_mm < 0.0:
+            raise ValueError("z_hop_mm must be finite and non-negative")
 
 
 def generate_feature_toolpath(
@@ -44,6 +53,7 @@ def generate_feature_toolpath(
         parameters.deposition_feedrate_mm_min,
         parameters.travel_feedrate_mm_min,
         parameters.retract_length_mm,
+        z_hop_mm=parameters.z_hop_mm,
     )
     builder = _ZigzagBuilder(operation_id, process)
     for layer in layers:

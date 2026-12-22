@@ -270,6 +270,7 @@ class SolidFillProcessParameters:
     metric_along_samples: int = 129
     face_metric_samples: int = 65
     surface_growth_strategy: str = "surface_thickness"
+    growth_order: str = "layer_synchronous"
 
     def __post_init__(self) -> None:
         for name in (
@@ -292,6 +293,10 @@ class SolidFillProcessParameters:
         if strategy not in {"surface_thickness", "root_edge_outward"}:
             raise ValueError("unsupported surface_growth_strategy")
         object.__setattr__(self, "surface_growth_strategy", strategy)
+        order = str(self.growth_order).strip().lower()
+        if order not in {"layer_synchronous", "body_sequential"}:
+            raise ValueError("unsupported growth_order")
+        object.__setattr__(self, "growth_order", order)
         for name, minimum in (
             ("sample_segments", 32),
             ("metric_across_samples", 17),
@@ -303,7 +308,11 @@ class SolidFillProcessParameters:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
 
     def to_json(self) -> dict[str, float | int | str]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        payload = {name: getattr(self, name) for name in self.__dataclass_fields__}
+        # Omitted at its default so existing operation hashes stay stable.
+        if payload["growth_order"] == "layer_synchronous":
+            payload.pop("growth_order")
+        return payload
 
     @classmethod
     def from_json(cls, payload: Mapping[str, Any]) -> "SolidFillProcessParameters":

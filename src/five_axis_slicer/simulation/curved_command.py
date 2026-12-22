@@ -10,6 +10,21 @@ from .curved_deposit import CurvedDepositCell, curved_deposit_cells
 from .deposition_curve import DepositionCurveSampler
 
 
+_SAMPLERS: dict[tuple[int, float], tuple[MachineProfile, DepositionCurveSampler]] = {}
+
+
+def _cached_sampler(machine: MachineProfile, length_mm: float) -> DepositionCurveSampler:
+    key = (id(machine), float(length_mm))
+    entry = _SAMPLERS.get(key)
+    if entry is not None and entry[0] is machine:
+        return entry[1]
+    sampler = DepositionCurveSampler(machine, length_mm)
+    if len(_SAMPLERS) >= 32:
+        _SAMPLERS.clear()
+    _SAMPLERS[key] = (machine, sampler)
+    return sampler
+
+
 @dataclass(frozen=True, slots=True)
 class CurvedCommand:
     start_positions: tuple[tuple[str, float], ...]
@@ -32,7 +47,7 @@ class CurvedCommand:
 
     def resolve(self, machine: MachineProfile, widths: tuple[float, float],
                 heights: tuple[float, float], material_mm3: float) -> tuple[CurvedDepositCell, ...]:
-        return curved_deposit_cells(DepositionCurveSampler(machine, self.tool_length_mm),
+        return curved_deposit_cells(_cached_sampler(machine, self.tool_length_mm),
             dict(self.start_positions), dict(self.end_positions), widths, heights, material_mm3,
             geometry_tolerance_mm=self.geometry_tolerance_mm, max_cells=self.max_cells)
 

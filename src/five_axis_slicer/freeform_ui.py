@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, cast
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QComboBox, QFormLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy,
 )
@@ -16,6 +17,8 @@ from .material_plan_editor import MaterialPlanEditor, stage_candidates_for_opera
 from .manufacturing.freeform_solid_parameters import SOLID_FILL_OPERATION_TYPES
 from .models import PickRequest
 from .tool_change_station_editor import ToolChangeStationEditor
+from .ux import CollapsibleSection
+from .ux.hub_blades_picker import attach_hub_blades_picker
 
 _OPERATION_LABELS = {
     "freeform_surface": ("Surface / 曲面贴合", "Surface"),
@@ -31,6 +34,23 @@ def _set_operation_labels(combo, language):
         labels = _OPERATION_LABELS.get(combo.itemData(index))
         if labels is not None:
             combo.setItemText(index, labels[0 if language == "zh" else 1])
+
+
+def _build_advanced_json_section(page) -> CollapsibleSection:
+    section = CollapsibleSection("高级 / 开发者 JSON 选项", "Advanced / Developer JSON", page)
+    form = QFormLayout()
+    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    for lbl, fld in (
+        (page.guides_json_label, page.guides_json_edit),
+        (page.solid_geometry_label, page.solid_geometry_edit),
+        (page.solid_parameters_label, page.solid_parameters_edit),
+        (page.material_plan_label, page.material_plan_edit),
+        (page.tool_change_station_label, page.tool_change_station_edit),
+    ):
+        form.addRow(lbl, fld)
+    section.add_layout(form)
+    return section
 
 
 class _JsonEditor(QPlainTextEdit):
@@ -59,7 +79,13 @@ class FreeformPage(CurvePage):
             controller=cast(Any, controller),
             viewer_factory=viewer_factory,
         )
-        self.editor_scroll.setMinimumWidth(620)
+        self.editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.editor_scroll.setMinimumWidth(400)
+        self.editor_scroll.setMaximumWidth(500)
+        if self.editor_scroll.widget() is not None:
+            self.editor_scroll.widget().setSizePolicy(
+                QSizePolicy.Ignored, QSizePolicy.MinimumExpanding
+            )
         self.commands = cast(Any, FreeformCommandService(controller))
         self.operation_type_combo.clear()
         self.operation_type_combo.addItem("Surface / 曲面贴合", "freeform_surface")
@@ -70,6 +96,7 @@ class FreeformPage(CurvePage):
         self.normal_mode_combo.setVisible(False)
         self.specified_normal_edit.setVisible(False)
         self._install_generation_event_pump()
+        self.hub_blades_picker = attach_hub_blades_picker(self)
         self.set_language(self.language)
         self.refresh()
 
@@ -116,16 +143,14 @@ class FreeformPage(CurvePage):
         self.solid_geometry_label = QLabel()
         self.solid_parameters_label = QLabel()
         extra.addRow(self.face_ids_label, self.face_ids_edit)
-        extra.addRow(self.guides_json_label, self.guides_json_edit)
-        extra.addRow(self.solid_geometry_label, self.solid_geometry_edit)
         extra.addRow(self.solid_geometry_summary)
-        extra.addRow(self.solid_parameters_label, self.solid_parameters_edit)
         extra.addRow(self.surface_growth_label, self.surface_growth_combo)
-        extra.addRow(self.material_plan_label, self.material_plan_edit)
         extra.addRow(self.material_plan_button)
-        extra.addRow(self.tool_change_station_label, self.tool_change_station_edit)
         extra.addRow(self.tool_change_station_button)
         layout.addLayout(extra)
+
+        self.advanced_json_section = _build_advanced_json_section(self)
+        layout.addWidget(self.advanced_json_section)
 
     def set_language(self, language):
         super().set_language(language)
@@ -160,6 +185,7 @@ class FreeformPage(CurvePage):
             1, "从根边向外生长" if zh else "Grow outward from root edge"
         )
         self._update_solid_geometry_summary()
+        self.advanced_json_section.set_language(self.language)
         self._refresh_mode_text(self._selected_operation())
         if not zh:
             self.generate_button.setText("Generate")
@@ -170,6 +196,8 @@ class FreeformPage(CurvePage):
         self.commands = cast(Any, FreeformCommandService(controller))
         self._selected_operation_id = None
         self._last_error = None
+        self._loaded_preview_key = None
+        self._precomputed_preview = None
         self._install_generation_event_pump()
         # A result preview belongs to its source project; the VTK viewer otherwise
         # repaints the previous project's paths over the newly loaded STEP.
@@ -178,6 +206,12 @@ class FreeformPage(CurvePage):
             self.viewer.clear_model()
         else:
             self.viewer.load_model(controller.cad_model)
+        if hasattr(self, "hub_blades_picker"):
+            m = controller.cad_model
+            multi = m is not None and len(getattr(m, "bodies", ())) >= 2
+            self.hub_blades_picker.setVisible(multi)
+            if multi:
+                self.hub_blades_picker.set_model(m, auto_populate=not controller.operations)
         self._set_pick_kind()
         self.refresh()
 

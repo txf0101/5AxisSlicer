@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import time
-import os
 from typing import Any, Mapping
 
 from PyQt5.QtCore import QThread, QTimer, pyqtSignal
@@ -62,7 +61,8 @@ class _RunThread(QThread):
                 input_issues=self.job.asset_issues,
                 clearance_mm=self.clearance_mm,
                 progress=self.progress.emit,
-                workers=min(4, os.cpu_count() or 1) if len(self.job.segments) >= 2000 else 1,
+                workers=None,
+                reserve_ui_core=True,
                 working_directory=self.working_directory,
                 checkpoint_directory=(None if self.working_directory is None else
                     str(Path(self.working_directory) / 'simulation_checkpoints')),

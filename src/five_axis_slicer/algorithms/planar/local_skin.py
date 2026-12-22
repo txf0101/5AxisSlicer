@@ -33,6 +33,21 @@ def _domain(index, layers, keys, shapes):
     return shapes[key]
 
 
+def _repair_or_fallback(candidate: cq.Shape, fallback: cq.Shape) -> cq.Shape:
+    """Repair degenerate coplanar OCCT Boolean slivers, falling back conservatively to full skin.
+    修复共面布尔运算产生的细碎退化面；若仍无效则保守退回整层实心外皮，避免薄叶尖切片中断。
+    """
+    if candidate.isValid():
+        return candidate
+    try:
+        fixed = candidate.fix()
+        if fixed.isValid():
+            return fixed
+    except Exception:
+        pass
+    return fallback
+
+
 def _exposed(index, changed, layers, keys, shapes):
     current = _domain(index, layers, keys, shapes)
     covered = current
@@ -42,29 +57,34 @@ def _exposed(index, changed, layers, keys, shapes):
             return current
         covered = covered.intersect(neighbour)
         if not covered.isValid():
-            raise ValueError(f"planar.local_skin_boolean_invalid: {layers[index].layer_id}")
+            covered = _repair_or_fallback(covered, cq.Compound.makeCompound([]))
         if not covered.Faces():
             return current
     # De Morgan's identity avoids fusing many overlapping, thin coplanar
-    # difference faces. Validity checks still apply to every Boolean result.
+    # difference faces. Degenerate coplanar slivers conservatively fall back to current skin.
     mask = current.cut(covered)
-    if not mask.isValid():
-        raise ValueError(f"planar.local_skin_union_invalid: {layers[index].layer_id}")
-    return mask
+    return _repair_or_fallback(mask, current)
 
 
-def local_skin_masks(layers, parameters, globally_solid):
+def local_skin_masks(layers, parameters, globally_solid, active_indices=None):
     """Project exposed material through the requested top/bottom layer counts.
 
     A point stays internal only if every neighbour through the shell thickness
     covers it. Material unions avoid false exposure between adjacent islands.
+    Skips layers with 100% solid infill or no internal regions (thin walls).
     """
+    if getattr(parameters, "infill_fraction", 0.0) >= 1.0:
+        return [None] * len(layers)
     keys = [_key(layer) for layer in layers]
     shapes: dict[object, cq.Shape] = {}
     masks: dict[object, cq.Shape] = {}
     result: list[cq.Shape | None] = []
     for index, layer in enumerate(layers):
-        if index in globally_solid or not layer.regions:
+        if (
+            index in globally_solid
+            or not layer.regions
+            or (active_indices is not None and index not in active_indices)
+        ):
             result.append(None)
             continue
         neighbours = _neighbours(index, len(layers), parameters)

@@ -172,3 +172,55 @@ def test_nominal_curve_uncertainty_and_deep_hit_match_across_spawn_boundary(tmp_
     save_result(tmp_path/'result', spawned, job.profile, geometry)
     reopened, _, _ = load_result(tmp_path/'result')
     assert reopened == spawned
+
+
+def test_cpu_scheduler_adapts_across_heterogeneous_cpus_and_ram(tmp_path, monkeypatch):
+    from five_axis_slicer.simulation.cpu_scheduler import (
+        CpuTopology,
+        adaptive_chunk_boundaries,
+        detect_cpu_topology,
+        recommend_workers,
+    )
+
+    monkeypatch.delenv('FIVE_AXIS_SIM_WORKERS', raising=False)
+    live = detect_cpu_topology()
+    assert live.logical_cores >= live.physical_cores >= 1
+    assert live.total_ram_bytes >= live.available_ram_bytes > 0
+
+    # Small jobs stay in-process (1 worker) to avoid process spawn latency.
+    hybrid_20t = CpuTopology(20, 14, 6, 8, True, 34_000_000_000, 16_000_000_000)
+    assert recommend_workers(250, topology=hybrid_20t) == 1
+    # 14C/20T hybrid (6P/12T + 8E): 14 + 6//2 = 17 workers CLI, 16 workers Desktop UI.
+    assert recommend_workers(50_000, topology=hybrid_20t) == 17
+    assert recommend_workers(50_000, reserve_ui_core=True, topology=hybrid_20t) == 16
+
+    # 4C/8T laptop, 24C/32T desktop, and 64C/128T workstation (Win32 60-worker ceiling).
+    laptop_8t = CpuTopology(8, 4, 4, 0, False, 16_000_000_000, 8_000_000_000)
+    assert recommend_workers(50_000, reserve_ui_core=True, topology=laptop_8t) == 5
+    desktop_32t = CpuTopology(32, 24, 8, 16, True, 64_000_000_000, 48_000_000_000)
+    assert recommend_workers(90_000, topology=desktop_32t) == 28
+    workstation_128t = CpuTopology(128, 64, 64, 0, False, 256_000_000_000, 192_000_000_000)
+    assert recommend_workers(90_000, topology=workstation_128t) <= 60
+
+    # Low-RAM machine on a huge 886k-segment impeller job caps workers safely before OOM.
+    low_ram = CpuTopology(20, 14, 6, 8, True, 16_000_000_000, 3_200_000_000)
+    assert 1 <= recommend_workers(886_000, topology=low_ram) <= 2
+
+    # Tapered cost-weighted partitioning creates finer tail chunks than early chunks.
+    base = _job(tmp_path)
+    n = 2400
+    segs = tuple(
+        SimulationSegment({'X': float(i % 40), 'C': 0.01 * i if i >= 1600 else 0.0},
+                          {'X': float((i + 1) % 40), 'C': 0.01 * (i + 1) if i >= 1600 else 0.0},
+                          'extrude')
+        for i in range(n)
+    )
+    deps = tuple(DepositStep(i, (0, 0, 0), (1, 0, 0), 'c_table', 'L0', 'extrude', 0.2, 0.5, 0.2)
+                 for i in range(n))
+    big_job = replace(base, segments=segs, deposit_steps=deps)
+    bounds = adaptive_chunk_boundaries(big_job, 8, topology=hybrid_20t)
+    assert bounds[0] == 0 and bounds[-1] == n
+    assert all(a < b for a, b in zip(bounds[:-1], bounds[1:]))
+    spans = [b - a for a, b in zip(bounds[:-1], bounds[1:])]
+    assert sum(spans[:4]) > sum(spans[-4:]) * 2
+

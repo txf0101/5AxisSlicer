@@ -93,10 +93,18 @@ class BeadSweep:
                    *normals, correction, arc_segments, material_mm3)
 
     def volume(self, delta: float | None = None) -> float:
-        a, b = self.rings(delta)
-        vector = np.asarray(self.end_mm) - np.asarray(self.start_mm)
-        vertices, triangles = _closed_loft(a - vector / 2, b + vector / 2)
-        return mesh_volume(vertices, triangles)
+        return self.slice_volume(0.0, 1.0, delta)
+
+    def slice_volume(self, lo: float = 0.0, hi: float = 1.0,
+                     delta: float | None = None) -> float:
+        """Exact signed-sum mesh volume of _closed_loft / _slice_loft on [lo, hi]."""
+        correction = self.width_adjust_mm if delta is None else delta
+        return _polygonal_loft_volume(
+            self.start_mm, self.end_mm,
+            (self.start_width_mm + correction, self.end_width_mm + correction),
+            (self.start_height_mm, self.end_height_mm),
+            (self.start_normal, self.end_normal), self.arc_segments, lo, hi,
+        )
 
     # Immutable sweep inputs make this fit independent of pose and time. Bound
     # retained sweeps while reusing the exact fit across nearby collision queries.
@@ -116,19 +124,22 @@ class BeadSweep:
 
     def support_bound(self, direction: Point3, lo: float, hi: float) -> float:
         """Upper support of the continuous rounded loft in link coordinates."""
-        d = np.asarray(direction)
-        tangent = _unit(np.asarray(self.end_mm) - np.asarray(self.start_mm))
+        dx, dy, dz = float(direction[0]), float(direction[1]), float(direction[2])
+        tangent = _unit3((self.end_mm[0] - self.start_mm[0],
+                          self.end_mm[1] - self.start_mm[1],
+                          self.end_mm[2] - self.start_mm[2]))
         correction = max(self.width_adjust_mm, self.nominal_width_adjustment())
         supports = []
         for center, width, height, normal in (
             (self.start_mm, self.start_width_mm, self.start_height_mm, self.start_normal),
             (self.end_mm, self.end_width_mm, self.end_height_mm, self.end_normal),
         ):
-            n = _unit(np.asarray(normal))
-            lateral = _unit(np.cross(n, tangent))
-            side, thickness = float(d @ lateral), float(d @ n)
-            supports.append(float(d @ np.asarray(center))
-                            + abs(side) * (width + correction - height) / 2
+            n = _unit3(normal)
+            lateral = _unit3(_cross3(n, tangent))
+            side = dx * lateral[0] + dy * lateral[1] + dz * lateral[2]
+            thickness = dx * n[0] + dy * n[1] + dz * n[2]
+            base = dx * center[0] + dy * center[1] + dz * center[2]
+            supports.append(base + abs(side) * (width + correction - height) / 2
                             + height / 2 * math.hypot(side, thickness))
         return max((1 - u) * supports[0] + u * supports[1] for u in (lo, hi))
 
@@ -184,6 +195,60 @@ def _arc_parameters(segments: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                              np.linspace(math.pi / 2, 3 * math.pi / 2, segments + 1)))
     signs = np.concatenate((np.ones(segments + 1), -np.ones(segments + 1)))
     return np.cos(angles), np.sin(angles), signs
+
+
+def _unit3(vector: Point3) -> Point3:
+    norm = math.sqrt(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2])
+    if not math.isfinite(norm) or norm < 1e-10:
+        raise ValueError("bead section normal is parallel to the deposition tangent")
+    return (vector[0] / norm, vector[1] / norm, vector[2] / norm)
+
+
+def _cross3(a: Point3, b: Point3) -> Point3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+@lru_cache(maxsize=8)
+def _polygon_volume_constants(segments: int) -> tuple[float, ...]:
+    c, s, sg = _arc_parameters(segments)
+    dc = np.roll(c, -1) - c
+    ds = np.roll(s, -1) - s
+    dsg = np.roll(sg, -1) - sg
+    return (
+        float(np.sum(sg * ds - s * dsg)), float(np.sum(c * ds - s * dc)),
+        float(np.sum(sg * ds)), float(np.sum(c * ds)),
+        float(np.sum(s * dsg)), float(np.sum(s * dc)),
+        float(np.sum(sg * dsg)), float(np.sum(sg * dc)),
+        float(np.sum(c * dsg)), float(np.sum(c * dc)), float(np.sum(s * ds)),
+    )
+
+
+def _polygonal_loft_volume(start: Point3, end: Point3, widths: tuple[float, float],
+                           heights: tuple[float, float], normals: tuple[Point3, Point3],
+                           segments: int, lo: float, hi: float) -> float:
+    vector: Point3 = (end[0] - start[0], end[1] - start[1], end[2] - start[2])
+    tangent = _unit3(vector)
+    n0, n1 = _unit3(normals[0]), _unit3(normals[1])
+    l0, l1 = _unit3(_cross3(n0, tangent)), _unit3(_cross3(n1, tangent))
+    f0, f1 = (widths[0] - heights[0]) / 2, (widths[1] - heights[1]) / 2
+    r0, r1 = heights[0] / 2, heights[1] / 2
+    k = _polygon_volume_constants(segments)
+    a0, a1 = f0 * r0 * k[0] + r0 * r0 * k[1], f1 * r1 * k[0] + r1 * r1 * k[1]
+    m_ll = f0 * f1 * k[6] + f0 * r1 * k[7] + r0 * f1 * k[8] + r0 * r1 * k[9]
+    m_ln, m_nl, m_nn = (f0 * k[2] + r0 * k[3]) * r1, r0 * (f1 * k[4] + r1 * k[5]), r0 * r1 * k[10]
+    w0 = 3 * ((hi - hi * hi + hi**3 / 3) - (lo - lo * lo + lo**3 / 3))
+    wm = 6 * ((hi * hi / 2 - hi**3 / 3) - (lo * lo / 2 - lo**3 / 3))
+    w1 = hi**3 - lo**3
+    c00, c11 = _cross3(l0, n0), _cross3(l1, n1)
+    cll, cln, cnl, cnn = _cross3(l0, l1), _cross3(l0, n1), _cross3(n0, l1), _cross3(n0, n1)
+    dot = sum(vector[i] * (w0 * a0 * c00[i] + w1 * a1 * c11[i]
+                           + wm * (m_ll * cll[i] + m_ln * cln[i] + m_nl * cnl[i] + m_nn * cnn[i]))
+              for i in range(3))
+    return abs(dot) / 6.0
 
 
 def _closed_loft(a: np.ndarray, b: np.ndarray

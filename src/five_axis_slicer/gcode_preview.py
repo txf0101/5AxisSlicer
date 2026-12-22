@@ -37,11 +37,11 @@ from .native_preview_index import build_preview_index
 NUMBER_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 AXIS_RE = re.compile(rf"([XYZABCUVWEFxyzabcuvwef])\s*({NUMBER_RE})")
 COMMAND_RE = re.compile(r"\bG(0|1|20|21|28|90|91|92)\b", re.IGNORECASE)
-LAYER_RE = re.compile(r"^Layer\s+(-?\d+)", re.IGNORECASE)
+LAYER_RE = re.compile(r"^Layer(?:\s*:\s*|\s+)(-?\d+)(?!\d|\.\d)", re.IGNORECASE)
 TYPE_RE = re.compile(r"^TYPE\s*:\s*(.+)$", re.IGNORECASE)
 WIDTH_RE = re.compile(rf"^WIDTH\s*:\s*({NUMBER_RE})", re.IGNORECASE)
 HEIGHT_RE = re.compile(rf"^HEIGHT\s*:\s*({NUMBER_RE})", re.IGNORECASE)
-CACHE_VERSION = "gcode-preview-v9-indexed-tcp-material"
+CACHE_VERSION = "gcode-preview-v10-layer-markers-indexed-tcp-material"
 # Older preview caches may contain silently ignored rotary axes.  They are
 # intentionally invalidated at this safety boundary and rebuilt from source.
 LEGACY_CACHE_VERSIONS: tuple[str, ...] = ()
@@ -735,6 +735,92 @@ def preview_from_generated_toolpath(
     include rotary-table and tool-length offsets and cannot be overlaid on CAD.
     NC consistency is checked separately by the product readback validator.
     """
+
+    raw_points = getattr(toolpath, "points", ())
+    n_pts = len(raw_points)
+    if n_pts > 10_000:
+        # Compact NumPy GCodeTimelineArrays fast-path for large generated toolpaths
+        # (avoids constructing hundreds of thousands of Python GCodePathSegment objects).
+        from .manufacturing.toolpath import _PREVIEW_EXTRUSION_ROLES, _PREVIEW_MOVE_TYPES
+
+        n_seg = n_pts - 1
+        pos = np.empty((n_pts, 3), dtype=np.float32)
+        for i, pt in enumerate(raw_points):
+            p = pt.position
+            pos[i, 0] = p[0]
+            pos[i, 1] = p[1]
+            pos[i, 2] = p[2]
+        if source_from_build is not None:
+            mat = np.asarray(source_from_build.matrix, dtype=np.float64)
+            pos = (pos.astype(np.float64) @ mat[:3, :3].T + mat[:3, 3]).astype(np.float32)
+        starts = pos[:-1]
+        ends = pos[1:]
+        d = ends - starts
+        has_spatial = (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) > 1.0e-12
+        layers = np.empty(n_seg, dtype=np.int32)
+        move_codes = np.empty(n_seg, dtype=np.uint8)
+        role_codes = np.empty(n_seg, dtype=np.uint8)
+        feedrates = np.empty(n_seg, dtype=np.float32)
+        delta_es = np.empty(n_seg, dtype=np.float32)
+        widths = np.empty(n_seg, dtype=np.float32)
+        heights = np.empty(n_seg, dtype=np.float32)
+        layer_map: dict[str, int] = {}
+        move_counts: Counter[str] = Counter()
+        role_counts: Counter[str] = Counter()
+        for i in range(n_seg):
+            cur = raw_points[i + 1]
+            lid = cur.layer_id
+            lno = layer_map.get(lid)
+            if lno is None:
+                lno = len(layer_map)
+                layer_map[lid] = lno
+            layers[i] = lno
+            mv = _PREVIEW_MOVE_TYPES[cur.point_type]
+            rl = _PREVIEW_EXTRUSION_ROLES[cur.extrusion_role]
+            move_codes[i] = MOVE_CODES.get(mv, MOVE_CODES["noop"])
+            role_codes[i] = ROLE_CODES.get(rl, ROLE_CODES["unknown"])
+            move_counts[mv] += 1
+            role_counts[rl] += 1
+            feedrates[i] = float(cur.feedrate_mm_min) if cur.feedrate_mm_min is not None else np.nan
+            delta_es[i] = float(cur.material_volume_mm3)
+            widths[i] = float(cur.bead_width_mm) if cur.bead_width_mm is not None else np.nan
+            heights[i] = float(cur.layer_height_mm) if cur.layer_height_mm is not None else np.nan
+        spatial_bits = np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS | TIMELINE_FLAG_HAS_SPATIAL_LENGTH)
+        flags = np.where(has_spatial, spatial_bits, np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS))
+        nan3 = np.full((n_seg, 3), np.nan, dtype=np.float32)
+        arrays = GCodeTimelineArrays(
+            line_numbers=np.zeros(n_seg, dtype=np.int32),
+            layers=layers,
+            starts=starts,
+            ends=ends,
+            rotary_starts=nan3,
+            rotary_ends=nan3,
+            move_codes=move_codes,
+            role_codes=role_codes,
+            feedrates=feedrates,
+            delta_es=delta_es,
+            widths=widths,
+            heights=heights,
+            machine_starts=nan3,
+            machine_ends=nan3,
+            flags=flags,
+            path_segment_indices=np.arange(n_seg, dtype=np.int32),
+        )
+        pmin = pos.min(axis=0)
+        pmax = pos.max(axis=0)
+        return GCodePreview(
+            source_path=Path(f"<generated:{toolpath.operation_id}>"),
+            segments=[],
+            total_segment_count=n_seg,
+            layer_min=int(layers.min()) if n_seg else 0,
+            layer_max=int(layers.max()) if n_seg else -1,
+            bounds=((float(pmin[0]), float(pmin[1]), float(pmin[2])), (float(pmax[0]), float(pmax[1]), float(pmax[2]))),
+            move_counts=dict(move_counts),
+            role_counts=dict(role_counts),
+            rotary_axes=[],
+            coordinate_transform="source" if source_from_build is not None else toolpath.coordinate_frame,
+            timeline_arrays=arrays,
+        )
 
     segments = toolpath.to_preview_segments()
     if source_from_build is not None:

@@ -117,13 +117,7 @@ def solve_prescribed_rotary_trajectory(
                             f"phase_delta={phase_delta}, c_delta={c_delta}",
                         )
                     phase_to_c_sign = 1.0 if c_delta * phase_delta > 0.0 else -1.0
-        positions, contact = _solve_linear(
-            target,
-            profile,
-            rotary,
-            fixed_axis,
-            tool_length_mm,
-        )
+        positions, contact, wp_inv = _solve_linear(target, profile, rotary, fixed_axis, tool_length_mm)
         if previous_positions is not None and previous_point is not None:
             assert previous_angle is not None
             path_distance = math.dist(previous_point.position, point.position)
@@ -137,6 +131,7 @@ def solve_prescribed_rotary_trajectory(
             positions,
             fixed_axis,
             tool_length_mm,
+            workpiece_inverse=wp_inv,
         )
         position_error = math.dist(reconstructed, target.position)
         if position_error > 0.01 or angular_error > math.radians(0.01):

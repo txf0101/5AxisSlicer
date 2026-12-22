@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+import numpy as np
+
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
@@ -155,24 +157,47 @@ def _orient_pair(
     return outer, inner
 
 
+def _nearest_points_on_polyline_batch(
+    outer: tuple[Vector3, ...], inner: tuple[Vector3, ...]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact vectorized nearest-point projection from outer[:-1] onto inner segments."""
+    pts = np.asarray(outer[:-1], dtype=np.float64)  # (M, 3)
+    inn = np.asarray(inner, dtype=np.float64)  # (K+1, 3)
+    a = inn[:-1]  # (K, 3)
+    b = inn[1:]  # (K, 3)
+    ab = b - a  # (K, 3)
+    len2 = np.einsum("ki,ki->k", ab, ab)  # (K,)
+    safe_len2 = np.where(len2 > 1.0e-24, len2, 1.0)
+    # (M, K, 3) = pts[:, None, :] - a[None, :, :]
+    pa = pts[:, None, :] - a[None, :, :]
+    t = np.einsum("mki,ki->mk", pa, ab) / safe_len2[None, :]
+    t = np.where(len2[None, :] > 1.0e-24, np.clip(t, 0.0, 1.0), 0.0)
+    proj = a[None, :, :] + t[:, :, None] * ab[None, :, :]  # (M, K, 3)
+    diff = pts[:, None, :] - proj
+    d2 = np.einsum("mki,mki->mk", diff, diff)
+    best_k = np.argmin(d2, axis=1)
+    row_idx = np.arange(pts.shape[0])
+    nearest = proj[row_idx, best_k]  # (M, 3)
+    dists = np.sqrt(d2[row_idx, best_k])  # (M,)
+    return nearest, dists
+
+
 def _midwall(
     outer: tuple[Vector3, ...], inner: tuple[Vector3, ...], wall_thickness: float
 ) -> tuple[tuple[Vector3, ...], tuple[Vector3, ...], float]:
-    points: list[Vector3] = []
-    normals: list[Vector3] = []
-    errors: list[float] = []
-    for outer_point in outer[:-1]:
-        inner_point = min(
-            (_nearest_segment_point(outer_point, a, b) for a, b in zip(inner, inner[1:])),
-            key=lambda item: math.dist(item, outer_point),
-        )
-        distance = math.dist(outer_point, inner_point)
-        points.append(_scale(_add(outer_point, inner_point), 0.5))
-        normals.append(_unit(_subtract(outer_point, inner_point)))
-        errors.append(abs(distance - wall_thickness) * 0.5)
+    outer_arr = np.asarray(outer[:-1], dtype=np.float64)
+    nearest, dists = _nearest_points_on_polyline_batch(outer, inner)
+    mids = 0.5 * (outer_arr + nearest)
+    delta = outer_arr - nearest
+    if np.any(dists <= 1.0e-12):
+        raise ValueError("zero-length vector")
+    norms = delta / dists[:, None]
+    max_err = float(np.max(np.abs(dists - wall_thickness) * 0.5)) if dists.size else 0.0
+    points = [tuple(float(v) for v in row) for row in mids]
+    normals = [tuple(float(v) for v in row) for row in norms]
     points.append(points[0])
     normals.append(normals[0])
-    return tuple(points), tuple(normals), max(errors, default=0.0)
+    return tuple(points), tuple(normals), max_err
 
 
 def _nearest_segment_point(point: Vector3, start: Vector3, end: Vector3) -> Vector3:

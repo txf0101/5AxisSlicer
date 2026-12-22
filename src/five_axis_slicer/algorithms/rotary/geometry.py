@@ -383,8 +383,8 @@ def _thin_wall_paths(
     phase = base_start
     direction_sign = 1.0 if base_end > base_start else -1.0
     path_index = 0
-    for layer_index, axial in enumerate(axial_values):
-        for radial_index in range(parameters.radial_pass_count):
+    for radial_index in range(parameters.radial_pass_count):
+        for layer_index, axial in enumerate(axial_values):
             _checkpoint(cancelled)
             sign = direction_sign if path_index % 2 == 0 else -direction_sign
             start = phase
@@ -767,9 +767,8 @@ def _append_safe_connection(
     transform: RigidTransform | None,
 ) -> None:
     previous = points[-1]
-    clearance_radius = max(previous.radius_mm, target.radius_mm) + (
-        operation.parameters.connection_clearance_mm
-    )
+    printed = (item.radius_mm for item in points if item.point_type == "deposition")
+    clearance_radius = max(previous.radius_mm, target.radius_mm, *printed) + operation.parameters.connection_clearance_mm
     frame = operation.geometry.frame
     profile = operation.geometry.profile
     depart = _surface_sample(

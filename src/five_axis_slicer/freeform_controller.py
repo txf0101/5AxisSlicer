@@ -83,6 +83,7 @@ class FreeformController:
         self._cad_model = cad_model
         self._generation_cancelled = Event()
         self._generation_event_pump: Callable[[], None] | None = None
+        self._generation_progress_callback: Callable[[int, str, str], None] | None = None
         self._modified = False
         self._refresh_product_states()
 
@@ -234,6 +235,7 @@ class FreeformController:
                 source_path=self._cad_model.source_path,
                 cancelled=check,
                 thermal_parameters=self.thermal_parameters(),
+                progress=self._generation_progress_callback,
             )
         except GenerationCancelled:
             raise
@@ -275,7 +277,9 @@ class FreeformController:
     def product_result(self, operation_id):
         return self._product_results.get(str(operation_id))
 
-    def export_operation_product(self, operation_id, destination, *, cancelled=None):
+    def export_operation_product(
+        self, operation_id, destination, *, cancelled=None, progress_callback=None
+    ):
         operation = self.operation(operation_id)
         state, result = (
             self.product_state(operation.operation_id),
@@ -283,13 +287,21 @@ class FreeformController:
         )
         if result is None or state is None or state.status not in {"ready", "warning"}:
             raise ValueError("Freeform product is not Ready for offline export")
-        return export_freeform_product(result, destination, cancelled=cancelled)
+        return export_freeform_product(
+            result,
+            destination,
+            cancelled=cancelled,
+            progress_callback=progress_callback,
+        )
 
     def cancel_generation(self):
         self._generation_cancelled.set()
 
     def set_generation_event_pump(self, callback):
         self._generation_event_pump = callback
+
+    def set_generation_progress_callback(self, callback):
+        self._generation_progress_callback = callback
 
     def _generation_cancel_requested(self):
         if self._generation_event_pump is not None:
@@ -431,6 +443,7 @@ class FreeformController:
         candidate._modified = self._modified
         candidate._generation_cancelled = self._generation_cancelled
         candidate._generation_event_pump = self._generation_event_pump
+        candidate._generation_progress_callback = self._generation_progress_callback
         return candidate
 
     def publish_from(self, candidate):

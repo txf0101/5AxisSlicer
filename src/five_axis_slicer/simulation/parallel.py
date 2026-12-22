@@ -4,42 +4,47 @@ from __future__ import annotations
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 import multiprocessing as mp
 from pathlib import Path
+import pickle
 from queue import Empty
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
-from .job_io import SimulationJobInput, save_job
+from .job_io import SimulationJobInput
 from .parallel_worker import ChunkResult, check_chunk, initialize
 from .service import SimulationResult, SimulationService
 from .checkpoints import ChunkStore
 from .assets import verify_scene_assets
+from .cpu_scheduler import resolve_execution_plan
 
 
 def run_job(job: SimulationJobInput, *, service: SimulationService | None = None,
-            workers: int = 1, chunks: int | None = None, clearance_mm: float = 0,
+            workers: int | None = None, chunks: int | None = None, clearance_mm: float = 0,
             cancel: Callable[[], bool] | None = None,
             progress: Callable[[int, int], None] | None = None,
             working_directory: str | Path | None = None,
-            checkpoint_directory: str | Path | None = None) -> SimulationResult:
+            checkpoint_directory: str | Path | None = None,
+            reserve_ui_core: bool = False) -> SimulationResult:
     service = service or SimulationService()
-    if workers < 1 or workers > 61 or (chunks is not None and chunks < 1):
-        raise ValueError("invalid parallel execution limits")
     if not job.segments or (job.deposit_steps and len(job.deposit_steps) != len(job.segments)):
         raise ValueError("nonempty aligned simulation input required")
+    plan = resolve_execution_plan(
+        job, workers=workers, chunks=chunks, reserve_ui_core=reserve_ui_core
+    )
+    actual_workers = plan.workers
     # Native CAD handles cannot be frozen in the portable JSON contract. Keep
     # their complete serial check rather than silently discard the CAD classifier.
-    if workers == 1 or any(g.cad_solid is not None for g in job.geometries.values()):
+    if actual_workers == 1 or any(g.cad_solid is not None for g in job.geometries.values()):
         return service.run(job.scene, job.profile, job.geometries, job.source, job.segments,
             deposit_steps=job.deposit_steps, input_issues=job.asset_issues,
             clearance_mm=clearance_mm, cancel=cancel, progress=progress)
-    count = min(chunks or workers * 4, len(job.segments))
-    boundaries = [i * len(job.segments) // count for i in range(count+1)]
+    boundaries = plan.boundaries
     store = (None if checkpoint_directory is None else
              ChunkStore(checkpoint_directory, job, service, boundaries, clearance_mm))
     with TemporaryDirectory(prefix=".simulation_check_", dir=working_directory) as directory:
-        frozen = Path(directory) / "input.json"
-        save_job(frozen, job)
-        results, cancelled = _execute(frozen, service, boundaries, workers,
+        frozen = Path(directory) / "input.pkl"
+        with frozen.open("wb") as fh:
+            pickle.dump(job, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        results, cancelled = _execute(frozen, service, boundaries, actual_workers,
                                       clearance_mm, cancel, progress, store)
     return _assemble(job, service, boundaries, results, clearance_mm, cancelled)
 
@@ -63,9 +68,13 @@ def _execute(path: Path, service: SimulationService, boundaries: list[int], work
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=context,
                 initializer=initialize, initargs=(str(path), service.max_queries_per_pair,
-                    service.minimum_u_span, signal, updates)) as pool:
-            pending = {pool.submit(check_chunk, i, boundaries[i], boundaries[i+1], clearance)
-                       for i in range(len(done)) if done[i] == 0}
+                    service.minimum_u_span, signal, updates, service.fast_fcl,
+                    service.screening)) as pool:
+            pending = {
+                pool.submit(check_chunk, i, boundaries[i], boundaries[i + 1], clearance)
+                for i in range(len(done))
+                if done[i] == 0
+            }
             _collect(pending, signal, updates, done, results, boundaries[-1], cancel, progress, store)
     finally:
         updates.close()

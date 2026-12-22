@@ -18,6 +18,7 @@ from .machine_helpers import (
 )
 from .machine_helpers import (
     chain_errors as _chain_errors,
+    compiled_forward_kinematics as _compiled_forward_kinematics,
 )
 from .machine_helpers import (
     rotary_axis_words as _rotary_axis_words,
@@ -566,30 +567,7 @@ class MachineProfile:
     ) -> dict[str, RigidTransform]:
         """Return ``T_machine_from_link`` for every link in both chains."""
 
-        self.validate()
-        positions = dict(joint_positions or {})
-        known_ids = {joint.joint_id for joint in self.joints}
-        unknown = sorted(set(positions) - known_ids)
-        if unknown:
-            raise KeyError(f"unknown joint position(s): {', '.join(unknown)}")
-
-        transforms: dict[str, RigidTransform] = {
-            self.root_link_id: RigidTransform.identity(self.root_link_id)
-        }
-        pending = list(self.joints)
-        while pending:
-            remaining: list[JointSpec] = []
-            for joint in pending:
-                parent_transform = transforms.get(joint.parent_link_id)
-                if parent_transform is None:
-                    remaining.append(joint)
-                    continue
-                local = joint.local_transform(positions.get(joint.joint_id, 0.0))
-                transforms[joint.child_link_id] = parent_transform @ local
-            if len(remaining) == len(pending):
-                raise MachineProfileValidationError(("machine.kinematic_chain_not_resolvable",))
-            pending = remaining
-        return transforms
+        return _compiled_forward_kinematics(self, joint_positions, MachineProfileValidationError)
 
     def link_transform(
         self,

@@ -48,6 +48,13 @@ from .automation import AutomationServer
 from .automation_routes import AutomationRouter
 from .background_load import ResultLoadCoordinator
 from .gcode_preview import ROLE_COLORS, rgb_to_hex, role_label
+from .i18n_catalog import (
+    SUPPORTED_LANGUAGES,
+    SUPPORTED_LANGUAGE_CODES,
+    apply_i18n_to_window,
+    base_ui_language,
+    detect_system_language,
+)
 from .localization import tr
 from .manufacturing.own_printer import default_printer_setup
 from .manufacturing.preview_kinematics import (
@@ -79,7 +86,7 @@ from .styles import APP_STYLE
 from .tube_controller import PendingDraftError, TubeSetupController
 from .tube_script_service import ProjectOpenCancelled, TubeScriptService
 from .tube_ui import TubeSetupPage
-from .ui_controls import action_button
+from .ui_controls import action_button, scrollable_panel
 from .ui_menu_titles import set_menu_titles
 from .viewer import ModelViewer
 from .workbench_issue_ui import command_error_text
@@ -92,6 +99,7 @@ from .workbench_setup_scope import (
     resolve_bindings,
 )
 from .workbenches import WORKBENCHES, WorkbenchInfo
+from .ux import attach_workflow_stepper, open_resource_setup_dialog
 
 ROOT = Path(__file__).resolve().parents[2]
 DEMO_STEP = ROOT / "example" / "叶轮" / "叶轮.stp"
@@ -112,8 +120,11 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.settings = QSettings("5AxisSclicer", "5AxisSclicer V2.0")
-        saved_language = str(self.settings.value("language", "zh"))
-        self.language = saved_language if saved_language in {"zh", "en"} else "zh"
+        raw_saved_lang = self.settings.value("language", None)
+        if raw_saved_lang is not None and str(raw_saved_lang) in SUPPORTED_LANGUAGE_CODES:
+            self.language = str(raw_saved_lang)
+        else:
+            self.language = detect_system_language()
         self.model: CadModel | None = None
         self._original_step_path: Path | None = None
         self.gcode_preview = None
@@ -213,6 +224,7 @@ class MainWindow(QMainWindow):
             "STEP Files (*.step *.stp)",
         )
         if path:
+            self._interactive_import_pending = True
             self.start_model_load(path, prompt_for_unknown_unit=True)
 
     def open_project_dialog(self) -> None:
@@ -289,6 +301,7 @@ class MainWindow(QMainWindow):
             "status": "loading",
         }
         self.result_page.begin_load(request)
+        self._result_cancel_pending = False
         self._show_results()
         self.result_loader.start(request)
         self._update_context_actions()
@@ -300,8 +313,8 @@ class MainWindow(QMainWindow):
 
     def cancel_result_load(self) -> None:
         if self._is_load_active("result"):
-            self.load_coordinator.cancel()
             self.statusBar().showMessage(tr(self.language, "result_cancel_requested"))
+            self.load_coordinator.cancel()
 
     @staticmethod
     def _load_kind(request_id: object) -> str:
@@ -669,7 +682,7 @@ class MainWindow(QMainWindow):
         self._update_file_labels()
         self._update_checks()
         self._update_context_actions()
-        self.statusBar().showMessage(tr(self.language, "result_state_ready_detail"))
+        self.statusBar().showMessage(self.result_page.status_detail.text().replace("\n", " "))
 
     def _on_result_load_failed(self, request_id: object, message: str) -> None:
         if self.result_page.fail_load(request_id, message):
@@ -679,11 +692,19 @@ class MainWindow(QMainWindow):
 
     def _on_result_load_cancelled(self, request_id: object) -> None:
         if self.result_page.cancel_load(request_id):
-            self.statusBar().showMessage(tr(self.language, "error_load_cancelled"))
+            self._result_cancel_pending = self.load_coordinator.busy
+            key = (
+                "result_cancel_requested" if self._result_cancel_pending else "error_load_cancelled"
+            )
+            self.statusBar().showMessage(tr(self.language, key))
         self._update_context_actions()
         self._finish_result_load_metric(request_id, "cancelled", "")
 
-    def _on_result_busy_changed(self, _busy: bool) -> None:
+    def _on_result_busy_changed(self, busy: bool) -> None:
+        if not busy and self._result_cancel_pending:
+            # busy=False 在工作线程退出并释放后发出，才显示取消终态。
+            self._result_cancel_pending = False
+            self.statusBar().showMessage(tr(self.language, "error_load_cancelled"))
         self._update_context_actions()
 
     def _finish_result_load_metric(self, request_id: object, status: str, message: str) -> None:
@@ -728,7 +749,7 @@ class MainWindow(QMainWindow):
 
         if not self._commit_local_setup_editor():
             raise RuntimeError("model import cancelled while local Setup has unapplied drafts")
-        started_from_home = self.stack.currentWidget() is self.home_page
+        started_from_home = self.stack.currentWidget() in {self.home_page, getattr(self, "import_landing_page", None)}
         with model_commit.publication_transaction(self):
             previous_controller = self.tube_page.controller
             previous_planar = self.planar_page.controller
@@ -1352,10 +1373,46 @@ class MainWindow(QMainWindow):
             self.open_model(DEMO_STEP)
         self.preview_tabs.setCurrentWidget(self.preview_tab)
 
-    def save_project_dialog(self) -> None:
-        directory = QFileDialog.getExistingDirectory(self, tr(self.language, "save"), "")
-        if not directory:
+    def save_project_quick(self) -> None:
+        """Save in place if a project directory is already bound; otherwise open Save As."""
+        if self.last_project_dir is not None and self.last_project_dir.is_dir():
+            self._save_project_with_draft_prompt(self.last_project_dir)
             return
+        self.save_project_as_dialog()
+
+    def save_project_as_dialog(self) -> None:
+        default_dir = Path.cwd()
+        default_name = "project"
+        if self.last_project_dir is not None and self.last_project_dir.parent.is_dir():
+            default_dir = self.last_project_dir.parent
+            default_name = self.last_project_dir.name
+        elif self.model is not None and getattr(self.model, "source_path", None):
+            try:
+                src = Path(str(self.model.source_path)).expanduser().resolve()
+                if src.parent.is_dir():
+                    default_dir = src.parent
+                if src.stem:
+                    default_name = f"{src.stem}_project"
+            except OSError:
+                pass
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            tr(self.language, "action_save_project_as"),
+            str(default_dir / default_name),
+            "5Axis 项目目录 (*)" if self.language != "en" else "5Axis Project Folder (*)",
+        )
+        if not chosen:
+            return
+        chosen_path = Path(chosen)
+        if chosen_path.name.lower() == "project.json":
+            directory = chosen_path.parent
+        elif chosen_path.suffix.lower() == ".json":
+            directory = chosen_path.with_suffix("")
+        else:
+            directory = chosen_path
+        self._save_project_with_draft_prompt(directory)
+
+    def _save_project_with_draft_prompt(self, directory: Path) -> None:
         draft_resolution: str | None = None
         if self.tube_page.controller.has_drafts:
             prompt = draft_setup_prompt(self, self.language, saving=True)
@@ -1367,6 +1424,9 @@ class MainWindow(QMainWindow):
             self.save_project_to(directory, draft_resolution=draft_resolution)
         except Exception as exc:
             self.show_error(str(exc))
+
+    def save_project_dialog(self) -> None:
+        self.save_project_as_dialog()
 
     def save_project_to(
         self,
@@ -1620,6 +1680,8 @@ class MainWindow(QMainWindow):
     def _edit_workbench_setup_node(self, key: str, node: str) -> None:
         if key not in LOCAL_WORKBENCHES:
             raise ValueError(f"unknown Setup workbench: {key}")
+        if open_resource_setup_dialog(self, key, node):
+            return
         if not self._commit_local_setup_editor():
             return
         setup = getattr(self, f"{key}_page").controller.setup
@@ -1705,13 +1767,21 @@ class MainWindow(QMainWindow):
         self.set_language("en" if self.language == "zh" else "zh")
 
     def set_language(self, language: str) -> None:
-        if language not in {"zh", "en"}:
+        if language not in SUPPORTED_LANGUAGE_CODES:
             raise ValueError(f"Unsupported UI language: {language}")
         self.language = language
         self.settings.setValue("language", language)
         self.retranslate()
 
+    def _on_language_combo_changed(self, index: int) -> None:
+        if index < 0 or not hasattr(self, "language_combo"):
+            return
+        code = self.language_combo.itemData(index)
+        if code and str(code) != self.language:
+            self.set_language(str(code))
+
     def retranslate(self) -> None:
+        base_lang = base_ui_language(self.language)
         self.setWindowTitle(tr(self.language, "app_title"))
         self.home_action.setText(tr(self.language, "workbench_home"))
         self.setup_action.setText(tr(self.language, "manufacturing_setup_entry"))
@@ -1723,7 +1793,13 @@ class MainWindow(QMainWindow):
         self.fit_action.setText(tr(self.language, "fit"))
         self.home_view_action.setText(tr(self.language, "home_view"))
         self.language_action.setText(tr(self.language, "language"))
-        self.script_console_manager.set_language(self.language)
+        if hasattr(self, "language_combo"):
+            self.language_combo.blockSignals(True)
+            idx = self.language_combo.findData(self.language)
+            if idx >= 0:
+                self.language_combo.setCurrentIndex(idx)
+            self.language_combo.blockSignals(False)
+        self.script_console_manager.set_language(base_lang)
         self.tube_script_service.retranslate()
         self._retranslate_menus()
         self.home_title.setText(tr(self.language, "home_title"))
@@ -1764,14 +1840,14 @@ class MainWindow(QMainWindow):
         )
         self.progress_next_button.setToolTip(tr(self.language, "progress_next"))
         self.checks_title.setText(tr(self.language, "checks_title"))
-        self.result_page.retranslate(self.language)
-        self.tube_page.set_language(self.language)
-        self.planar_page.set_language(self.language)
-        self.curve_page.set_language(self.language)
-        self.freeform_page.set_language(self.language)
-        self.rotary_page.set_language(self.language)
+        self.result_page.retranslate(base_lang)
+        self.tube_page.set_language(base_lang)
+        self.planar_page.set_language(base_lang)
+        self.curve_page.set_language(base_lang)
+        self.freeform_page.set_language(base_lang)
+        self.rotary_page.set_language(base_lang)
         if self._local_setup_editor is not None:
-            self._local_setup_editor.set_language(self.language)
+            self._local_setup_editor.set_language(base_lang)
         self._refresh_setup_panels()
         for group, key in self.localized_groups:
             group.setTitle(tr(self.language, key))
@@ -1785,16 +1861,22 @@ class MainWindow(QMainWindow):
         self._update_preview_summary()
         self._update_checks()
         self._sync_result_actions()
+        stepper = getattr(self, "workflow_stepper", None)
+        if stepper is not None:
+            stepper.sync_from_window(self)
+        if self.language not in {"zh", "en"}:
+            apply_i18n_to_window(self, self.language)
 
     def _retranslate_menus(self) -> None:
         set_menu_titles(self)
         if self.simulation_page is not None:
-            self.simulation_page.set_language(self.language)
+            self.simulation_page.set_language(base_ui_language(self.language))
 
         action_keys = {
             self.open_action: "action_open_step",
             self.open_gcode_action: "action_open_gcode",
             self.save_action: "action_save_project",
+            self.save_as_action: "action_save_project_as",
             self.open_results_action: "action_open_result_preview",
             self.open_simulation_action: "action_open_simulation",
             self.load_results_demo_action: "action_load_impeller_demo",
@@ -1836,8 +1918,9 @@ class MainWindow(QMainWindow):
             action.setText(tr(self.language, visibility_keys[name]))
         self.quality_actions["interactive"].setText(tr(self.language, "action_quality_interactive"))
         self.quality_actions["paper"].setText(tr(self.language, "action_quality_paper"))
-        self.language_actions["zh"].setText(tr(self.language, "action_language_chinese"))
-        self.language_actions["en"].setText(tr(self.language, "action_language_english"))
+        for code, native_name in SUPPORTED_LANGUAGES:
+            if code in self.language_actions:
+                self.language_actions[code].setText(native_name)
 
         self.load_results_demo_action.setToolTip(tr(self.language, "tooltip_load_demo"))
         self.open_action.setToolTip(tr(self.language, "tooltip_open_step"))
@@ -1857,13 +1940,14 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, tr(self.language, "app_title"), message)
 
     def _build_ui(self) -> None:
+        self._result_cancel_pending = False
         self._install_actions()
 
         self.stack = QStackedWidget()
         self.home_page = self._build_home_page()
         self.session_page = self._build_session_page()
         self.tube_page = TubeSetupPage(self, viewer_factory=self._model_viewer_factory)
-        self.tube_page.back_requested.connect(self._show_home)
+        self.tube_page.back_requested.connect(lambda: workbench_navigation.return_from_tube_page(self))
         self.tube_page.open_step_requested.connect(self.open_model_dialog)
         self.tube_page.update_source_requested.connect(self._update_model_from_source_ui)
         self.tube_page.save_requested.connect(self.save_project_dialog)
@@ -1883,7 +1967,7 @@ class MainWindow(QMainWindow):
         self.result_page = ResultPreviewPage(
             viewer_factory=self._result_viewer_factory, parent=self
         )
-        self.result_page.back_requested.connect(self._show_home)
+        self.result_page.back_requested.connect(lambda: workbench_navigation.return_to_previous_page(self))
         self.result_page.load_demo_requested.connect(self._load_results_demo_from_ui)
         self.result_page.open_gcode_requested.connect(self.open_result_gcode_dialog)
         self.result_page.open_step_requested.connect(self.open_result_model_dialog)
@@ -1900,7 +1984,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.rotary_page)
         self.stack.addWidget(self.result_page)
         self.stack.currentChanged.connect(lambda _index: self._update_context_actions())
-        self.setCentralWidget(self.stack)
+        self.workflow_stepper = attach_workflow_stepper(self)
         self.script_console_manager = install_script_console(self)
         self.tube_script_service = TubeScriptService(self, self.script_console_manager.dock)
         self.manufacturing_script_service = ManufacturingScriptService(self)
@@ -1922,6 +2006,7 @@ class MainWindow(QMainWindow):
         self.open_action = QAction(self)
         self.open_gcode_action = QAction(self)
         self.save_action = QAction(self)
+        self.save_as_action = QAction(self)
         self.clear_action = QAction(self)
         self.fit_action = QAction(self)
         self.home_view_action = QAction(self)
@@ -1940,7 +2025,8 @@ class MainWindow(QMainWindow):
         self.open_project_action.triggered.connect(self.open_project_dialog)
         self.open_action.triggered.connect(self._open_model_from_shell)
         self.open_gcode_action.triggered.connect(self._open_gcode_from_shell)
-        self.save_action.triggered.connect(self.save_project_dialog)
+        self.save_action.triggered.connect(self.save_project_quick)
+        self.save_as_action.triggered.connect(self.save_project_as_dialog)
         self.clear_action.triggered.connect(self.clear_selection)
         self.fit_action.triggered.connect(self._fit_active_view)
         self.home_view_action.triggered.connect(self._home_active_view)
@@ -1995,14 +2081,14 @@ class MainWindow(QMainWindow):
         self.language_action_group = QActionGroup(self)
         self.language_action_group.setExclusive(True)
         self.language_actions: dict[str, QAction] = {}
-        for language in ("zh", "en"):
-            action = QAction(self)
+        for code, native_name in SUPPORTED_LANGUAGES:
+            action = QAction(native_name, self)
             action.setCheckable(True)
             action.triggered.connect(
-                lambda _checked=False, value=language: self.set_language(value)
+                lambda _checked=False, value=code: self.set_language(value)
             )
             self.language_action_group.addAction(action)
-            self.language_actions[language] = action
+            self.language_actions[code] = action
 
         menu_bar = self.menuBar()
         self.file_menu = menu_bar.addMenu("")
@@ -2019,6 +2105,7 @@ class MainWindow(QMainWindow):
         self.file_menu.addAction(self.open_action)
         self.file_menu.addAction(self.open_gcode_action)
         self.file_menu.addAction(self.save_action)
+        self.file_menu.addAction(self.save_as_action)
         self.file_menu.addSeparator()
         self.file_menu.addAction(self.exit_action)
         self.model_menu.addAction(self.open_action)
@@ -2052,21 +2139,24 @@ class MainWindow(QMainWindow):
         toolbar = QToolBar("Main", self)
         toolbar.setObjectName("mainToolbar")
         toolbar.setMovable(False)
-        self.product_title_label = QLabel("5AxisSclicer V2.7")
+        self.product_title_label = QLabel("5AxisSclicer V3.0")
         self.product_title_label.setObjectName("productTitle")
         toolbar.addWidget(self.product_title_label)
         toolbar.addSeparator()
-        for action in (
-            self.home_action,
-            self.setup_action,
-            self.open_results_action,
-            self.open_project_action,
-            self.open_action,
-            self.open_gcode_action,
-        ):
+        # 极简顶栏：主导航完全交给下方 5 步燕尾箭头，顶栏仅保留项目与语言切换。
+        for action in (self.open_project_action, self.save_action):
             toolbar.addAction(action)
         toolbar.addSeparator()
-        toolbar.addAction(self.language_action)
+        self.language_combo = QComboBox(toolbar)
+        self.language_combo.setObjectName("languageCombo")
+        self.language_combo.setMinimumWidth(116)
+        for code, native_name in SUPPORTED_LANGUAGES:
+            self.language_combo.addItem(native_name, code)
+        init_idx = self.language_combo.findData(self.language)
+        if init_idx >= 0:
+            self.language_combo.setCurrentIndex(init_idx)
+        self.language_combo.currentIndexChanged.connect(self._on_language_combo_changed)
+        toolbar.addWidget(self.language_combo)
         self.addToolBar(toolbar)
 
     def _build_home_page(self) -> QWidget:
@@ -2184,6 +2274,7 @@ class MainWindow(QMainWindow):
         self.save_button = action_button(self.save_project_dialog)
         self.clear_button = action_button(self.clear_selection)
         self.language_button = action_button(self.toggle_language)
+        self.language_button.hide()
 
         self.model_file_title = QLabel()
         self.gcode_file_title = QLabel()
@@ -2334,8 +2425,7 @@ class MainWindow(QMainWindow):
         return widget
 
     def _build_preview_tab(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
+        scroll, layout = scrollable_panel()
         self.preview_summary_title = QLabel()
         self.preview_summary_title.setObjectName("panelTitle")
         self.preview_summary = QLabel()
@@ -2427,7 +2517,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.segment_property_title)
         layout.addWidget(self.segment_property)
         layout.addStretch(1)
-        return widget
+        return scroll
 
     def _build_checks_tab(self) -> QWidget:
         widget = QWidget()
@@ -2473,6 +2563,7 @@ class MainWindow(QMainWindow):
         self.open_action.setShortcut("Ctrl+O")
         self.open_gcode_action.setShortcut("Ctrl+G")
         self.save_action.setShortcut("Ctrl+S")
+        self.save_as_action.setShortcut("Ctrl+Shift+S")
         self.clear_action.setShortcut("Esc")
         self.fit_action.setShortcut("F")
         self.home_view_action.setShortcut("H")
@@ -2625,7 +2716,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             tr(self.language, "action_about"),
-            "5AxisSclicer V2.7\nPyQt5 · OpenGL/VTK · AC inverse preview",
+            "5AxisSclicer V3.0\nPyQt5 · OpenGL/VTK · AC inverse preview",
         )
 
     def _on_operation_changed(self, index: int) -> None:
@@ -2867,6 +2958,8 @@ class MainWindow(QMainWindow):
             summary = workbench.summary_en if self.language == "en" else workbench.summary_zh
             status = workbench.status_en if self.language == "en" else workbench.status_zh
             self.workbench_buttons[workbench.key].setText(f"{title}\n{summary}\n[{status}]")
+        if hasattr(self, "workflow_stepper"):
+            self.workflow_stepper.sync_from_window(self)
 
     def _update_operation_combo(self) -> None:
         current = self.current_operation

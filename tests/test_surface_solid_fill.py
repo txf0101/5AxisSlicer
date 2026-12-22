@@ -222,3 +222,92 @@ def test_root_edge_outward_handles_the_other_parametric_boundary(tmp_path):
     assert deposition[0].position[2] == pytest.approx(4.9)
     assert deposition[0].nozzle_axis == pytest.approx((0, 0, 1))
     assert deposition[-1].position[2] < 1.2
+
+
+def _two_blade_case(tmp_path: Path):
+    substrate = cq.Workplane("XY").box(12, 8, 1, centered=(True, True, False))
+    blades = [
+        cq.Workplane("XY").box(10, 1, 4, centered=(True, True, False)).translate((0, y, 1))
+        for y in (-2.0, 2.0)
+    ]
+    source = tmp_path / "two-blade.step"
+    cq.exporters.export(
+        cq.Compound.makeCompound([substrate.val(), *(item.val() for item in blades)]), str(source)
+    )
+    model = load_step(source)
+    substrate_body = max(model.bodies, key=lambda item: item.volume or 0)
+    selections = []
+    for body in model.bodies:
+        if body.body_id == substrate_body.body_id:
+            continue
+        faces = [face for face in model.faces if face.body_id == body.body_id]
+        side = [face for face in faces if face.normal is not None and abs(face.normal[1]) > 0.9]
+        selected = min(side, key=lambda face: face.centroid[1])
+        opposite = max(side, key=lambda face: face.centroid[1])
+        root = min(
+            (model.edge_map[edge_id] for edge_id in selected.edge_ids),
+            key=lambda edge: sum(point[2] for point in edge.endpoints),
+        )
+        selections.append(
+            SurfaceSolidBodySelection(
+                body.body_id, selected.face_id, opposite.face_id, root.edge_id,
+                substrate_body.body_id,
+            )
+        )
+    return model, tuple(selections)
+
+
+def test_root_edge_outward_grows_all_bodies_layer_by_layer(tmp_path):
+    model, selections = _two_blade_case(tmp_path)
+    parameters = SurfaceSolidFillParameters(1.0, surface_growth_strategy="root_edge_outward")
+    paths, audit = generate_surface_solid_fill(model, selections, "pair", parameters)
+    assert len(paths) == 1
+    path = paths[0]
+    point_ids = [point.point_id for point in path.points]
+    assert len(point_ids) == len(set(point_ids))
+    deposition = [point for point in path.points if point.point_type == "deposition"]
+    # Heights never fall back by more than one growth layer: no body is built
+    # far ahead of the other.
+    heights = [point.position[2] for point in deposition]
+    assert all(b >= a - 0.2 - 1e-6 for a, b in zip(heights, heights[1:]))
+    sequence = []
+    for point in deposition:
+        key = (point.layer_id, point.region_id)
+        if not sequence or sequence[-1] != key:
+            sequence.append(key)
+    assert sequence[:4] == [
+        ("growth-001", selections[0].body_id),
+        ("growth-001", selections[1].body_id),
+        ("growth-002", selections[0].body_id),
+        ("growth-002", selections[1].body_id),
+    ]
+    # Every travel into a new body is preceded by a retract and followed by a prime.
+    retracts = {int(e.context["sequence_index"]) for e in path.events if e.event_type == "retract"}
+    primes = {int(e.context["sequence_index"]) for e in path.events if e.event_type == "prime"}
+    for index, point in enumerate(path.points):
+        if point.point_type == "travel":
+            assert index in retracts
+            assert index + 1 in primes
+    assert path.points[0].point_type == "approach"
+    assert sum(point.point_type == "approach" for point in path.points) == 1
+    total = sum(point.material_volume_mm3 for point in path.points)
+    assert total == pytest.approx(audit.material_volume_mm3)
+
+
+def test_body_sequential_keeps_one_path_per_body(tmp_path):
+    model, selections = _two_blade_case(tmp_path)
+    parameters = SurfaceSolidFillParameters(
+        1.0, surface_growth_strategy="root_edge_outward", growth_order="body_sequential"
+    )
+    paths, _ = generate_surface_solid_fill(model, selections, "pair", parameters)
+    assert len(paths) == 2
+
+
+def test_surface_thickness_orders_depth_layers_across_bodies(tmp_path):
+    model, selections = _two_blade_case(tmp_path)
+    paths, _ = generate_surface_solid_fill(
+        model, selections, "pair", SurfaceSolidFillParameters(1.0)
+    )
+    depth_ids = [path.operation_id.rsplit("-depth-", 1)[1] for path in paths]
+    assert depth_ids == sorted(depth_ids)
+    assert len(paths) == 10

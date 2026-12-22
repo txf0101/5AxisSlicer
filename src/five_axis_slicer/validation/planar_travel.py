@@ -196,3 +196,35 @@ def _checkpoint(cancelled):
         from ..postprocessing.indexed_tube import GenerationCancelled
 
         raise GenerationCancelled("Planar support CAD validation cancelled")
+
+
+def planar_ipw_collision_issues(
+    toolpath: GeneratedToolpath,
+    nozzle,
+    obstacles: tuple = (),
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[ValidationIssue, ...]:
+    """Run nozzle-body IPW and obstacle collision check for Planar toolpaths.
+    对平面工作台路径执行喷嘴本体与已沉积材料（IPW）/障碍物碰撞检查。
+    """
+    from dataclasses import replace as _replace
+    from .indexed_tube import _collision_issues
+
+    if not getattr(nozzle, "outer_profile_rz_mm", None):
+        return ()
+    issues, _checked = _collision_issues(
+        toolpath,
+        nozzle,
+        obstacles,
+        0.25,
+        check_ipw=True,
+        checkpoint=lambda: _checkpoint(cancelled),
+        stop_on_collision=True,
+    )
+    return tuple(
+        _replace(issue, code=issue.code.replace("tube.", "planar.", 1))
+        if issue.code.startswith("tube.")
+        else issue
+        for issue in issues
+    )

@@ -205,6 +205,117 @@ class ToolpathPoint:
         object.__setattr__(self, "channel_id", channel_id)
         object.__setattr__(self, "issue_ids", issue_ids)
 
+    def with_rebound_ids(
+        self,
+        *,
+        point_id: str,
+        operation_id: str,
+        stage_id: str,
+    ) -> ToolpathPoint:
+        """Fast copy of an already-validated ToolpathPoint with updated string identifiers.
+        对已校验的刀路点快速重绑 point_id / operation_id / stage_id，避免重复触发 18 项全量校验。
+        """
+        clone = object.__new__(ToolpathPoint)
+        sa = object.__setattr__
+        sa(clone, "point_id", _clean_identifier(point_id, "point_id"))
+        sa(clone, "position", self.position)
+        sa(clone, "tangent", self.tangent)
+        sa(clone, "nozzle_axis", self.nozzle_axis)
+        sa(clone, "operation_id", _clean_identifier(operation_id, "operation_id"))
+        sa(clone, "stage_id", _clean_identifier(stage_id, "stage_id"))
+        sa(clone, "layer_id", self.layer_id)
+        sa(clone, "region_id", self.region_id)
+        sa(clone, "point_type", self.point_type)
+        sa(clone, "extrusion_role", self.extrusion_role)
+        sa(clone, "surface_normal", self.surface_normal)
+        sa(clone, "feedrate_mm_min", self.feedrate_mm_min)
+        sa(clone, "bead_width_mm", self.bead_width_mm)
+        sa(clone, "layer_height_mm", self.layer_height_mm)
+        sa(clone, "material_volume_mm3", self.material_volume_mm3)
+        sa(clone, "material_id", self.material_id)
+        sa(clone, "channel_id", self.channel_id)
+        sa(clone, "issue_ids", self.issue_ids)
+        return clone
+
+    def with_transformed_geometry(
+        self,
+        *,
+        position: tuple[float, float, float],
+        tangent: tuple[float, float, float],
+        nozzle_axis: tuple[float, float, float],
+        surface_normal: tuple[float, float, float] | None,
+    ) -> ToolpathPoint:
+        """Fast copy of an already-validated ToolpathPoint after a rigid transform.
+        对已校验的刀路点应用刚体变换后的快速复制，避免百万点级重复字符串与枚举校验。
+        """
+        clone = object.__new__(ToolpathPoint)
+        sa = object.__setattr__
+        sa(clone, "point_id", self.point_id)
+        sa(clone, "position", position)
+        sa(clone, "tangent", tangent)
+        sa(clone, "nozzle_axis", nozzle_axis)
+        sa(clone, "operation_id", self.operation_id)
+        sa(clone, "stage_id", self.stage_id)
+        sa(clone, "layer_id", self.layer_id)
+        sa(clone, "region_id", self.region_id)
+        sa(clone, "point_type", self.point_type)
+        sa(clone, "extrusion_role", self.extrusion_role)
+        sa(clone, "surface_normal", surface_normal)
+        sa(clone, "feedrate_mm_min", self.feedrate_mm_min)
+        sa(clone, "bead_width_mm", self.bead_width_mm)
+        sa(clone, "layer_height_mm", self.layer_height_mm)
+        sa(clone, "material_volume_mm3", self.material_volume_mm3)
+        sa(clone, "material_id", self.material_id)
+        sa(clone, "channel_id", self.channel_id)
+        sa(clone, "issue_ids", self.issue_ids)
+        return clone
+
+    @classmethod
+    def create_trusted(
+        cls,
+        point_id: str,
+        position: tuple[float, float, float],
+        tangent: tuple[float, float, float],
+        nozzle_axis: tuple[float, float, float],
+        operation_id: str,
+        stage_id: str,
+        layer_id: str,
+        region_id: str,
+        point_type: str,
+        *,
+        extrusion_role: str = "none",
+        surface_normal: tuple[float, float, float] | None = None,
+        feedrate_mm_min: float | None = None,
+        bead_width_mm: float | None = None,
+        layer_height_mm: float | None = None,
+        material_volume_mm3: float = 0.0,
+        material_id: str | None = None,
+        channel_id: str | None = None,
+        issue_ids: tuple[str, ...] = (),
+    ) -> ToolpathPoint:
+        """Fast constructor for internal builders with pre-validated finite unit geometry."""
+        obj = object.__new__(cls)
+        sa = object.__setattr__
+        sa(obj, "point_id", point_id)
+        sa(obj, "position", position)
+        sa(obj, "tangent", tangent)
+        sa(obj, "nozzle_axis", nozzle_axis)
+        sa(obj, "operation_id", operation_id)
+        sa(obj, "stage_id", stage_id)
+        sa(obj, "layer_id", layer_id)
+        sa(obj, "region_id", region_id)
+        sa(obj, "point_type", point_type)
+        sa(obj, "extrusion_role", extrusion_role)
+        sa(obj, "surface_normal", surface_normal)
+        sa(obj, "feedrate_mm_min", feedrate_mm_min)
+        sa(obj, "bead_width_mm", bead_width_mm)
+        sa(obj, "layer_height_mm", layer_height_mm)
+        sa(obj, "material_volume_mm3", material_volume_mm3)
+        sa(obj, "material_id", material_id)
+        sa(obj, "channel_id", channel_id)
+        sa(obj, "issue_ids", issue_ids)
+        return obj
+
     def to_json(self) -> dict[str, Any]:
         return {
             "point_id": self.point_id,
@@ -347,6 +458,25 @@ class GeneratedToolpath:
         object.__setattr__(self, "coordinate_frame", coordinate_frame)
         object.__setattr__(self, "points", points)
         object.__setattr__(self, "events", events)
+
+    @classmethod
+    def create_trusted(
+        cls,
+        toolpath_id: str,
+        operation_id: str,
+        coordinate_frame: str = "workpiece_build",
+        points: tuple[ToolpathPoint, ...] = (),
+        events: tuple[ToolpathEvent, ...] = (),
+    ) -> GeneratedToolpath:
+        """Fast constructor for internal builders with pre-validated unique point/event IDs."""
+        obj = object.__new__(cls)
+        sa = object.__setattr__
+        sa(obj, "toolpath_id", _clean_identifier(toolpath_id, "toolpath_id"))
+        sa(obj, "operation_id", _clean_identifier(operation_id, "operation_id"))
+        sa(obj, "coordinate_frame", _clean_identifier(coordinate_frame, "coordinate_frame"))
+        sa(obj, "points", tuple(points))
+        sa(obj, "events", tuple(events))
+        return obj
 
     def to_json(self) -> dict[str, Any]:
         return {

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import math
 
 from ...models import Vector3
-from .section import TubeSectionContours, _nearest_segment_point
+from .section import TubeSectionContours, _nearest_points_on_polyline_batch
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,17 +54,20 @@ def build_wall_tracks(
         raise ValueError("maximum track width must be finite and positive")
     _validate_loop(section.outer)
     _validate_loop(section.inner)
+    nearest, dists = _nearest_points_on_polyline_batch(section.outer, section.inner)
+    outer_arr = section.outer[:-1]
     columns = []
-    for outer in section.outer[:-1]:
-        inner = min(
-            (_nearest_segment_point(outer, a, b)
-             for a, b in zip(section.inner, section.inner[1:])),
-            key=lambda p: math.dist(outer, p),
-        )
-        width = math.dist(outer, inner)
+    for idx, outer in enumerate(outer_arr):
+        width = float(dists[idx])
         if not math.isfinite(width) or width <= 1e-12:
             raise ValueError("wall columns require positive resolvable thickness")
-        normal: Vector3 = tuple((a - b) / width for a, b in zip(outer, inner))  # type: ignore[assignment]
+        inner_pt = nearest[idx]
+        inner: Vector3 = (float(inner_pt[0]), float(inner_pt[1]), float(inner_pt[2]))
+        normal: Vector3 = (
+            (outer[0] - inner[0]) / width,
+            (outer[1] - inner[1]) / width,
+            (outer[2] - inner[2]) / width,
+        )
         columns.append((inner, width, normal))
     maximum = max(width for _, width, _ in columns)
     count = math.ceil(maximum / maximum_track_width_mm)

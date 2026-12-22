@@ -24,6 +24,7 @@ try:  # pragma: no cover - import availability is environment dependent.
         GL_DEPTH_BUFFER_BIT,
         GL_DEPTH_COMPONENT24,
         GL_DEPTH_TEST,
+        GL_ELEMENT_ARRAY_BUFFER,
         GL_FLOAT,
         GL_FRAGMENT_SHADER,
         GL_FRAMEBUFFER,
@@ -42,6 +43,7 @@ try:  # pragma: no cover - import availability is environment dependent.
         GL_TEXTURE_MIN_FILTER,
         GL_TRIANGLES,
         GL_UNSIGNED_BYTE,
+        GL_UNSIGNED_INT,
         GL_VERTEX_SHADER,
         glBindBuffer,
         glBindFramebuffer,
@@ -58,6 +60,7 @@ try:  # pragma: no cover - import availability is environment dependent.
         glDeleteTextures,
         glDisable,
         glDrawArrays,
+        glDrawElements,
         glEnable,
         glEnableVertexAttribArray,
         glFramebufferRenderbuffer,
@@ -180,12 +183,12 @@ __all__ = [
     "_validated_rigid_transform",
 ]
 
-BG_COLOR = (0.965, 0.973, 0.984, 1.0)
-GRID_MINOR_COLOR = (0.839, 0.871, 0.910, 0.58)
-GRID_MAJOR_COLOR = (0.714, 0.761, 0.824, 0.74)
-EDGE_COLOR = (0.298, 0.345, 0.416, 0.72)
-EDGE_SELECTED_COLOR = (0.145, 0.388, 0.922, 1.0)
-BODY_SELECTED_COLOR = (0.776, 0.816, 0.875, 0.96)
+BG_COLOR = (0.988, 0.990, 0.992, 1.0)
+GRID_MINOR_COLOR = (0.860, 0.875, 0.892, 0.56)
+GRID_MAJOR_COLOR = (0.720, 0.745, 0.775, 0.72)
+EDGE_COLOR = (0.215, 0.305, 0.330, 0.76)
+EDGE_SELECTED_COLOR = (0.110, 0.451, 0.514, 1.0)
+BODY_SELECTED_COLOR = (0.902, 0.376, 0.173, 0.98)
 FACE_SELECTED_COLOR = (0.961, 0.620, 0.043, 0.96)
 VERTEX_COLOR = (0.145, 0.388, 0.922, 0.92)
 VERTEX_SELECTED_COLOR = (0.961, 0.388, 0.120, 1.0)
@@ -207,6 +210,10 @@ class _Buffer:
     draw_starts: np.ndarray | None = None
     draw_counts: np.ndarray | None = None
     vbo: int = 0
+    ibo: int = 0
+    ibo_count: int = 0
+    ibo_lod: int = 0
+    ibo_lod_count: int = 0
     dirty: bool = True
 
     @property
@@ -798,7 +805,9 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         state = self.progress_state()
         current_global_step = state.get("current_global_step")
         interactive = self._interaction_preview or self._progress_dragging
-        paper = self.quality_mode == "paper" and not interactive
+        # In "paper" (full-line) mode, keep the GPU VBO intact during camera
+        # orbit/zoom so mouse dragging never triggers a multi-second CPU rebuild.
+        paper = self.quality_mode == "paper" and not self._progress_dragging
         solid = self.preview_settings.solid_rendering and not interactive and not paper
         mode_key = "paper" if paper else ("solid" if solid else "line")
         cache_key = (
@@ -898,8 +907,12 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
     def _finish_interaction_preview(self) -> None:
         if self.gcode_preview is None:
             return
+        was_progress_dragging = self._progress_dragging
         self._interaction_preview = False
         self._progress_dragging = False
+        if self.quality_mode == "paper" and not was_progress_dragging:
+            self.update()
+            return
         self.refresh_path_preview()
 
     def _configure_display(self) -> None:
@@ -1034,11 +1047,20 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             return
         self._settle_timer.stop()
         self._interaction_preview = True
+        if self.quality_mode == "paper" and not self._progress_dragging:
+            self.update()
+            return
         self.refresh_path_preview()
 
     def _view_interaction_finished(self) -> None:
         if self.gcode_preview is not None:
             self._settle_timer.start(150)
+
+    def _view_zoom(self, factor: float, pos: QPoint) -> None:
+        if self.gcode_preview is not None and self.quality_mode == "paper":
+            self._interaction_preview = True
+            self._settle_timer.start(150)
+        super()._view_zoom(factor, pos)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API
         modifiers = event.modifiers()
@@ -1149,9 +1171,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         self._refresh_endpoint_buffers(arrays.first_point, arrays.last_point)
 
     def _refresh_current_buffer(self) -> None:
-        if self.quality_mode == "paper" and not (
-            self._interaction_preview or self._progress_dragging
-        ):
+        if self.quality_mode == "paper" and not self._progress_dragging:
             self._set_buffer("current", [], [], GL_LINES)
             return
         segment = self.representative_path_segment()
@@ -1258,6 +1278,10 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
                     color = BODY_SELECTED_COLOR
                 elif self.gcode_preview is not None:
                     color = MODEL_WITH_PATH_COLOR
+                elif self.selection.body_ids:
+                    # Dim unselected bodies so the highlighted body stands out clearly.
+                    # 适当降低未选中实体的不透明度，让高亮实体一眼可辨。
+                    color = (*body.color, 0.58)
                 else:
                     color = (*body.color, 0.92)
                 vertices.extend(map(tuple, triangles))
@@ -1682,6 +1706,8 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             raise ValueError("OpenGL buffer draw range counts must match")
         old = self._buffers.get(key)
         vbo = 0 if old is None else old.vbo
+        ibo = 0 if old is None else old.ibo
+        ibo_lod = 0 if old is None else old.ibo_lod
         self._buffers[key] = _Buffer(
             vertex_array,
             color_array,
@@ -1689,6 +1715,8 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             draw_starts=range_starts,
             draw_counts=range_counts,
             vbo=vbo,
+            ibo=ibo,
+            ibo_lod=ibo_lod,
             dirty=True,
         )
 
@@ -1703,6 +1731,41 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             packed = np.hstack((buffer.vertices, buffer.colors)).astype(np.float32, copy=False)
             glBindBuffer(GL_ARRAY_BUFFER, buffer.vbo)
             glBufferData(GL_ARRAY_BUFFER, packed.nbytes, packed, GL_STATIC_DRAW)
+            # Flatten multi-strip polylines (e.g. 60k+ GL_LINE_STRIPs) into a
+            # single GPU element buffer (GL_LINES) so every frame renders in
+            # ONE draw call instead of 60k+ Python glDrawArrays calls.
+            buffer.ibo_count = 0
+            buffer.ibo_lod_count = 0
+            if (
+                buffer.primitive == GL_LINE_STRIP
+                and buffer.draw_starts is not None
+                and buffer.draw_counts is not None
+                and (buffer.draw_starts.size > 1 or buffer.count > 120_000)
+            ):
+                indices = _line_strip_ranges_to_line_indices(buffer.draw_starts, buffer.draw_counts)
+                if indices.size > 0:
+                    if buffer.ibo == 0:
+                        buffer.ibo = int(glGenBuffers(1))
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer.ibo)
+                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices, GL_STATIC_DRAW)
+                    buffer.ibo_count = int(indices.size)
+                    # Build a one-time interactive LOD index buffer (~100k segments)
+                    # for silky 60fps orbit/zoom on million-segment paths.
+                    seg_count = int(indices.size // 2)
+                    if seg_count > 120_000:
+                        lod_stride = max(2, seg_count // 100_000)
+                        lod_indices = np.ascontiguousarray(
+                            indices.reshape((-1, 2))[::lod_stride].reshape(-1),
+                            dtype=np.uint32,
+                        )
+                        if buffer.ibo_lod == 0:
+                            buffer.ibo_lod = int(glGenBuffers(1))
+                        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer.ibo_lod)
+                        glBufferData(
+                            GL_ELEMENT_ARRAY_BUFFER, lod_indices.nbytes, lod_indices, GL_STATIC_DRAW
+                        )
+                        buffer.ibo_lod_count = int(lod_indices.size)
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
             buffer.dirty = False
         glBindBuffer(GL_ARRAY_BUFFER, buffer.vbo)
         stride = 7 * 4
@@ -1715,7 +1778,14 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             glLineWidth(line_width)
         elif buffer.primitive == GL_LINE_STRIP:
             glLineWidth(line_width)
-        if buffer.draw_starts is not None and buffer.draw_counts is not None:
+        if buffer.ibo_count > 0:
+            use_lod = self._interaction_preview and buffer.ibo_lod_count > 0
+            target_ibo = buffer.ibo_lod if use_lod else buffer.ibo
+            target_cnt = buffer.ibo_lod_count if use_lod else buffer.ibo_count
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, target_ibo)
+            glDrawElements(GL_LINES, target_cnt, GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
+        elif buffer.draw_starts is not None and buffer.draw_counts is not None:
             range_count = int(buffer.draw_starts.size)
             if range_count == 1:
                 glDrawArrays(
@@ -1743,10 +1813,10 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         model_buffer = self._buffers.get("model")
         if self._model_visible and model_buffer is not None and model_buffer.count:
             points.append(_transform_points(model_buffer.vertices, self._model_transform))
+        has_preview_bounds = self.gcode_preview is not None and self.gcode_preview.bounds is not None
+        path_keys = () if has_preview_bounds else ("path_line", "path_solid", "path_paper")
         for key in (
-            "path_line",
-            "path_solid",
-            "path_paper",
+            *path_keys,
             "coordinate_frames",
             "coordinate_frames_active",
             "build_surface",
@@ -1783,11 +1853,40 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
     def close(self) -> bool:  # noqa: D102 - Qt API
         self.makeCurrent()
         for buffer in self._buffers.values():
-            if buffer.vbo:
+            if getattr(buffer, "vbo", 0):
                 glDeleteBuffers(1, [buffer.vbo])
                 buffer.vbo = 0
+            if getattr(buffer, "ibo", 0):
+                glDeleteBuffers(1, [buffer.ibo])
+                buffer.ibo = 0
+            if getattr(buffer, "ibo_lod", 0):
+                glDeleteBuffers(1, [buffer.ibo_lod])
+                buffer.ibo_lod = 0
         self.doneCurrent()
         return super().close()
+
+
+def _line_strip_ranges_to_line_indices(
+    draw_starts: np.ndarray, draw_counts: np.ndarray
+) -> np.ndarray:
+    """Vectorized conversion of multi-range GL_LINE_STRIPs into a flat GL_LINES uint32 IBO."""
+    valid = draw_counts >= 2
+    if not bool(np.any(valid)):
+        return np.empty((0,), dtype=np.uint32)
+    starts = draw_starts[valid].astype(np.int64, copy=False)
+    seg_counts = draw_counts[valid].astype(np.int64, copy=False) - 1
+    total_segs = int(seg_counts.sum())
+    if total_segs <= 0:
+        return np.empty((0,), dtype=np.uint32)
+    # Local segment offset within each strip: 0, 1, ..., seg_count-1
+    offsets = np.arange(total_segs, dtype=np.int64) - np.repeat(
+        np.cumsum(seg_counts) - seg_counts, seg_counts
+    )
+    first_verts = (np.repeat(starts, seg_counts) + offsets).astype(np.uint32, copy=False)
+    pairs = np.empty((total_segs, 2), dtype=np.uint32)
+    pairs[:, 0] = first_verts
+    pairs[:, 1] = first_verts + np.uint32(1)
+    return pairs.reshape(-1)
 
 
 def _normalize(vector: np.ndarray) -> np.ndarray:

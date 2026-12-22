@@ -78,40 +78,42 @@ class TypographyTokens:
         }
 
 
+# 千禧年冷淡黑白灰 + 晴空青蓝点缀（Windows 2000 立体几何风格）
+# Cool monochrome white/grey Win2000 3D beveled palette with restrained cerulean teal accents.
 LIGHT_THEME = ThemeTokens(
-    window="#F3F5F7",
-    panel="#FFFFFF",
-    border="#D7DEE8",
-    text="#1F2937",
-    muted_text="#667085",
-    primary="#2563EB",
-    primary_hover="#1D4ED8",
-    primary_pressed="#1E40AF",
-    primary_subtle="#EFF6FF",
+    window="#FFFFFF",
+    panel="#F2F3F5",
+    border="#7C828A",
+    text="#111418",
+    muted_text="#4E555E",
+    primary="#1C7383",
+    primary_hover="#258C9E",
+    primary_pressed="#145662",
+    primary_subtle="#E8F3F5",
     input_background="#FFFFFF",
-    hover_background="#F8FAFC",
-    selected_background="#E8F0FE",
-    disabled_background="#EEF1F5",
-    disabled_text="#98A2B3",
-    success="#16845B",
-    warning="#B54708",
-    error="#C4320A",
-    code_background="#F8FAFC",
-    code_gutter="#EEF2F6",
-    ui_font_family='"Segoe UI", "Microsoft YaHei UI"',
-    code_font_family='"Cascadia Mono", "Consolas"',
+    hover_background="#EBF3F5",
+    selected_background="#D5E8EC",
+    disabled_background="#F1F2F4",
+    disabled_text="#8E949C",
+    success="#14634C",
+    warning="#9A6700",
+    error="#C84B31",
+    code_background="#FFFFFF",
+    code_gutter="#F2F3F5",
+    ui_font_family='"Tahoma", "Microsoft YaHei UI", "Segoe UI"',
+    code_font_family='"Consolas", "Courier New"',
 )
 
 
 UI_TYPOGRAPHY = TypographyTokens(
-    body_px=15,
-    secondary_px=13,
-    label_px=13,
-    code_px=14,
-    card_title_px=15,
-    section_title_px=16,
-    page_title_px=22,
-    badge_px=12,
+    body_px=13,
+    secondary_px=12,
+    label_px=12,
+    code_px=13,
+    card_title_px=14,
+    section_title_px=14,
+    page_title_px=18,
+    badge_px=11,
 )
 
 

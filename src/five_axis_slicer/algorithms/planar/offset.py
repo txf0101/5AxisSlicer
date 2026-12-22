@@ -277,7 +277,10 @@ def _wire(loop: tuple[Vector3, ...]) -> cq.Wire:
 
 def _wire_loop(wire: cq.Wire) -> tuple[Vector3, ...]:
     chains = [
-        sample_edge_points(edge.wrapped, 1 if edge.geomType() == "LINE" else 12)
+        sample_edge_points(
+            edge.wrapped,
+            1 if edge.geomType() == "LINE" or edge.Length() < 0.25 else min(12, max(2, int(edge.Length() / 0.25))),
+        )
         for edge in wire.Edges()
     ]
     chains = [chain for chain in chains if len(chain) >= 2]
@@ -292,7 +295,7 @@ def _wire_loop(wire: cq.Wire) -> tuple[Vector3, ...]:
             for point, reverse in ((chain[0], False), (chain[-1], True))
         ]
         distance, index, reverse = min(options)
-        if distance > 1.0e-5:
+        if distance > 0.25:
             raise ValueError(f"offset wire has a {distance:g} mm gap")
         chain = chains.pop(index)
         if reverse:

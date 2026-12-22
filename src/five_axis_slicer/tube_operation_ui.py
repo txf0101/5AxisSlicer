@@ -252,18 +252,63 @@ def apply(page: Any) -> None:
 
 
 def generate(page: Any) -> None:
+    from .gcode_preview import preview_from_generated_toolpath
+    from .postprocessing.indexed_tube import GenerationCancelled
+    from .ux.background_runner import run_in_background_thread
+
     _set_generation_busy(page, True)
-    page.controller.set_generation_event_pump(
-        throttled_event_pump(QApplication.processEvents)
-    )
+    win = page.window() if hasattr(page, "window") else None
+    hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+    op_id = page._selected_operation_id
+    precomputed_preview = None
     try:
         _set_generation_status(page, "generation_running")
-        payload = page._execute_command(
-            "generate_operation", operation_id=page._selected_operation_id
+
+        def _run_gen_and_preview():
+            # Run pure-Python backend generation strictly off the Qt GUI thread.
+            # Never call page._execute_command() from a worker thread because
+            # TubeScriptService / page.refresh() mutates Qt widgets directly.
+            try:
+                page.controller.generate_operation(op_id)
+                payload_res: dict[str, Any] = {"status": "ok"}
+            except GenerationCancelled as exc:
+                return {"status": "cancelled", "message": str(exc)}, None
+
+            pre = None
+            state = page.controller.product_state(op_id)
+            result = page.controller.product_result(op_id)
+            build = page.controller.setup.build_coordinate_system
+            if (
+                state is not None
+                and state.status in {"ready", "warning"}
+                and result is not None
+                and result.toolpath.points
+                and build is not None
+            ):
+                pre = preview_from_generated_toolpath(
+                    result.toolpath,
+                    source_from_build=build.T_target_from_source.inverse(),
+                )
+            return payload_res, pre
+
+        payload, precomputed_preview = run_in_background_thread(
+            _run_gen_and_preview,
+            parent=page,
+            controller=page.controller,
+            hud=hud,
         )
+        if hasattr(page, "refresh"):
+            page.refresh()
         _refresh_product_status(page)
         if isinstance(payload, dict) and payload.get("status") == "cancelled":
             _set_generation_status(page, "generation_cancelled")
+        elif precomputed_preview is not None and hasattr(page.viewer, "load_gcode_preview"):
+            if hasattr(page.viewer, "set_quality_mode"):
+                page.viewer.set_quality_mode(str(page.path_display_combo.currentData()))
+            page.viewer.load_gcode_preview(precomputed_preview)
+            if hasattr(page, "show_model_checkbox"):
+                page.show_model_checkbox.setChecked(False)
+            _set_generation_status(page, "generation_preview_ready")
     except Exception as exc:
         page._operation_generation_status_key = None
         page._report_error(exc, page.operation_generation_status)
@@ -281,6 +326,7 @@ def cancel(page: Any) -> None:
 def preview(page: Any) -> None:
     try:
         from .gcode_preview import preview_from_generated_toolpath
+        from .ux.background_runner import run_in_background_thread
 
         state = page.controller.product_state(page._selected_operation_id)
         result = page.controller.product_result(page._selected_operation_id)
@@ -291,9 +337,10 @@ def preview(page: Any) -> None:
         build = page.controller.setup.build_coordinate_system
         if build is None:
             raise ValueError(page._t("generation_preview_unavailable"))
-        path_preview = preview_from_generated_toolpath(
-            result.toolpath,
-            source_from_build=build.T_target_from_source.inverse(),
+        inv_tf = build.T_target_from_source.inverse()
+        path_preview = run_in_background_thread(
+            lambda: preview_from_generated_toolpath(result.toolpath, source_from_build=inv_tf),
+            parent=page,
         )
         if hasattr(page.viewer, "load_gcode_preview"):
             if hasattr(page.viewer, "set_quality_mode"):
@@ -307,16 +354,38 @@ def preview(page: Any) -> None:
 
 
 def export(page: Any) -> None:
+    from pathlib import Path
+    from .postprocessing.indexed_tube import GenerationCancelled
+    from .ux.background_runner import run_export_with_hud
+
     destination = QFileDialog.getExistingDirectory(page, page._t("export_result"))
     if not destination:
         return
+    win = page.window() if hasattr(page, "window") else None
+    hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+    op_id = page._selected_operation_id
+
+    def _do_export(cancelled, progress_cb):
+        try:
+            return page.controller.export_operation_product(
+                op_id, destination, cancelled=cancelled, progress_callback=progress_cb
+            )
+        except TypeError:
+            return page.controller.export_operation_product(op_id, destination)
+
     try:
-        page._execute_command(
-            "export_operation",
-            page._selected_operation_id,
-            destination,
+        run_export_with_hud(
+            _do_export,
+            parent=page,
+            target_name=Path(destination).name or destination,
+            hud=hud,
+            language=getattr(page, "language", "zh"),
         )
+        if hasattr(page, "refresh"):
+            page.refresh()
         _set_generation_status(page, "generation_exported")
+    except GenerationCancelled:
+        _set_generation_status(page, "generation_cancelled")
     except Exception as exc:
         page._operation_generation_status_key = None
         page._report_error(exc, page.operation_generation_status)
@@ -464,6 +533,9 @@ def _refresh_product_status(page: Any, *, preserve_message: bool = False) -> Non
         applied and page.model is not None and page.controller.setup_ready and not page.controller.has_drafts
     )
     page.operation_cancel_button.setEnabled(status == "running")
+    sync_step4 = getattr(page, "_sync_step4_operation_controls", None)
+    if callable(sync_step4):
+        sync_step4()
 
 
 def _product_error_detail(payload: Any, language: str = "en") -> str:
@@ -491,6 +563,9 @@ def _product_error_detail(payload: Any, language: str = "en") -> str:
 def _set_generation_status(page: Any, key: str) -> None:
     page._operation_generation_status_key = key
     page.operation_generation_status.setText(page._t(key))
+    sync_step4 = getattr(page, "_sync_step4_operation_controls", None)
+    if callable(sync_step4):
+        sync_step4()
 
 
 def _set_generation_busy(page: Any, busy: bool) -> None:
@@ -506,6 +581,9 @@ def _set_generation_busy(page: Any, busy: bool) -> None:
         page.operation_export_button.setEnabled(False)
         page.operation_simulation_button.setEnabled(False)
     page.operation_cancel_button.setEnabled(busy)
+    sync_step4 = getattr(page, "_sync_step4_operation_controls", None)
+    if callable(sync_step4):
+        sync_step4()
 
 
 __all__ = [

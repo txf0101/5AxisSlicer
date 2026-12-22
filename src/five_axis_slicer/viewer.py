@@ -77,12 +77,12 @@ __all__ = [
     "_render_stride",
 ]
 
-BG_COLOR = (0.969, 0.976, 0.988)
-EDGE_COLOR = (0.31, 0.36, 0.43)
-EDGE_PICK_COLOR = (0.39, 0.45, 0.54)
-EDGE_SELECTED_COLOR = (0.145, 0.388, 0.922)
-BODY_SELECTED_COLOR = (0.86, 0.90, 0.96)
-BODY_SELECTED_EDGE_COLOR = (0.12, 0.16, 0.23)
+BG_COLOR = (0.988, 0.990, 0.992)
+EDGE_COLOR = (0.22, 0.31, 0.33)
+EDGE_PICK_COLOR = (0.30, 0.42, 0.45)
+EDGE_SELECTED_COLOR = (0.110, 0.451, 0.514)
+BODY_SELECTED_COLOR = (0.90, 0.38, 0.17)
+BODY_SELECTED_EDGE_COLOR = (0.64, 0.21, 0.08)
 POSE_SAMPLE_COLOR = (0.18, 0.78, 0.95)
 EDGE_PICK_WIDTH = 2.6
 EDGE_SELECTED_WIDTH = 5.0
@@ -465,6 +465,7 @@ class VtkModelViewer(BambuNavigationMixin, QVTKRenderWindowInteractor):
     def refresh_selection(self) -> None:
         path_overlay = self.gcode_preview is not None
         model = self.model
+        has_body_selection = bool(self.selection.body_ids)
         for body_id, actor in self.body_actors.items():
             selected = body_id in self.selection.body_ids
             prop = actor.GetProperty()
@@ -472,12 +473,17 @@ class VtkModelViewer(BambuNavigationMixin, QVTKRenderWindowInteractor):
                 prop.SetColor(*BODY_SELECTED_COLOR)
                 prop.SetEdgeVisibility(True)
                 prop.SetEdgeColor(*BODY_SELECTED_EDGE_COLOR)
-                prop.SetLineWidth(1.5)
+                prop.SetLineWidth(1.8)
             elif self.model:
                 color = self.model.body_map[body_id].color
                 prop.SetColor(*color)
                 prop.SetEdgeVisibility(False)
-            prop.SetOpacity(0.30 if path_overlay else 0.92)
+            if path_overlay:
+                prop.SetOpacity(0.30)
+            elif has_body_selection:
+                prop.SetOpacity(0.98 if selected else 0.58)
+            else:
+                prop.SetOpacity(0.92)
 
         for face_id, actor in self.face_actors.items():
             selected = face_id in self.selection.face_ids

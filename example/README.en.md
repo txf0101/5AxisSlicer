@@ -11,3 +11,7 @@ These models, original G-code files, and saved offline comparison outputs are pr
 
 
 The original three-blade program's B-axis and macro meanings have not been confirmed against its machine configuration. Do not interpret B as the new program's C axis without checking the controller, offsets, and kinematics. Before any machine trial, verify the nozzle, fixture, cutter macro, travel limits, and complete path for the target equipment.
+
+## Video-based wave model
+
+The [wave model](波浪曲面/README.md) includes a [native SolidWorks 2022 part](波浪曲面/波浪曲面.SLDPRT), an [AP203 STEP file](波浪曲面/波浪曲面.STEP), and a geometry preview. Its 110 mm diameter and 68 mm height are assumed dimensions. Native lofted cuts are retained; file reopening and single-solid validity were checked on 2026-10-01. No slicing output or G-code has been generated for this example.

@@ -616,11 +616,15 @@ def export_tube_product(
     destination: str | Path,
     *,
     cancelled: CancelCheck | None = None,
+    progress_callback: Callable[[int, str, str], None] | None = None,
 ) -> Path:
     """Publish the same six inspectable artifacts used by the Indexed flow."""
 
     return export_indexed_product(
-        cast(IndexedProductResult, result), destination, cancelled=cancelled
+        cast(IndexedProductResult, result),
+        destination,
+        cancelled=cancelled,
+        progress_callback=progress_callback,
     )
 
 

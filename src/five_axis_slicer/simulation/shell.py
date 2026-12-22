@@ -50,17 +50,20 @@ def install_simulation_action(host: Any) -> None:
 
 def _open_manual_page(host: Any) -> None:
     page = open_simulation_page(host)
-    page.return_workbench_button.hide()
+    page.return_workbench_button.show()
 
 
 def open_simulation_page(host: Any) -> SimulationPage:
+    from .. import workbench_navigation
+
     if host.simulation_page is None:
         host.simulation_page = SimulationPage(host, language=host.language)
         host.simulation_page.return_requested.connect(
-            lambda: host.stack.setCurrentWidget(host.tube_page)
+            lambda: workbench_navigation.return_to_previous_page(host)
         )
         host.stack.addWidget(host.simulation_page)
     host.stack.setCurrentWidget(host.simulation_page)
+    host.simulation_page.return_workbench_button.show()
     return host.simulation_page
 
 

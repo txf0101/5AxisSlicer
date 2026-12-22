@@ -266,6 +266,7 @@ class CurveController:
         destination: str,
         *,
         cancelled: Callable[[], bool] | None = None,
+        progress_callback: Callable[[int, str, str], None] | None = None,
     ):
         operation = self._operation_by_id(operation_id)
         state = self.product_state(operation.operation_id)
@@ -274,7 +275,12 @@ class CurveController:
             raise ValueError("Curve product is not Ready for export")
         if not str(destination).strip():
             raise ValueError("destination is required")
-        return export_curve_product(result, destination, cancelled=cancelled)
+        return export_curve_product(
+            result,
+            destination,
+            cancelled=cancelled,
+            progress_callback=progress_callback,
+        )
 
     def cancel_generation(self) -> None:
         self._generation_cancelled.set()

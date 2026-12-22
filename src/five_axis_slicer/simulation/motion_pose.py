@@ -6,20 +6,21 @@ from collections import OrderedDict
 from types import MappingProxyType
 from typing import Mapping
 
-from ..manufacturing.coordinates import RigidTransform
+from ..manufacturing.coordinates import Matrix4, RigidTransform
 from ..manufacturing.machine import MachineProfile
+from ..manufacturing.machine_helpers import (
+    fast_rigid_transform as _fast_rigid,
+    mul_matrix4 as _mul4,
+)
 from .contracts import SceneInstance, SimulationScene
+
+__all__ = ["MotionPoseCache", "_fast_rigid", "_mul4"]
 
 
 class MotionPoseCache:
-    """Reuse FK for identical joint values; never quantize motion or cache failures.
+    """Reuse FK for identical joint values; never quantize motion or cache failures."""
 
-    The profile is immutable and owned by this cache. Instance transforms are
-    keyed by their immutable placement, including baked source registration.
-    Bounded caches avoid retaining every pose/bead on a long path.
-    """
-
-    def __init__(self, profile: MachineProfile, capacity: int = 256) -> None:
+    def __init__(self, profile: MachineProfile, capacity: int = 2048) -> None:
         if capacity < 1:
             raise ValueError("pose cache capacity must be positive")
         self.profile = profile
@@ -40,12 +41,18 @@ class MotionPoseCache:
     def transform(self, scene: SimulationScene, instance: SceneInstance,
                   fk: Mapping[str, RigidTransform]) -> RigidTransform:
         if instance.placement_status == "baked_source" and scene.T_machine_from_source is not None:
-            return RigidTransform(scene.T_machine_from_source.matrix,
-                                  source_frame=instance.instance_id,
-                                  target_frame=self.profile.root_link_id)
-        key = (fk[instance.link_id], instance.T_link_from_part)
+            mat: Matrix4 = scene.T_machine_from_source.matrix
+            return _fast_rigid(mat, instance.instance_id.strip(), self.profile.root_link_id.strip())
+        left = fk[instance.link_id]
+        right = instance.T_link_from_part
+        key = (left, right)
         if key not in self._parts:
-            self._parts[key] = key[0] @ key[1]
+            if left.source_frame and right.target_frame and left.source_frame != right.target_frame:
+                self._parts[key] = left @ right
+            else:
+                self._parts[key] = _fast_rigid(
+                    _mul4(left.matrix, right.matrix), right.source_frame, left.target_frame,
+                )
             if len(self._parts) > self.capacity * 4:
                 self._parts.popitem(last=False)
         self._parts.move_to_end(key)

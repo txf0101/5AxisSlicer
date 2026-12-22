@@ -140,6 +140,8 @@ class CurvePage(QWidget):
         self._last_error: str | None = None
         self._generation_in_progress = False
         self._auto_hide_model_on_result = True
+        self._syncing_curve_picker = False
+        self.curve_picker: Any | None = None
         self.viewer = (viewer_factory or ModelViewer)(self)
         if controller.cad_model is not None:
             self.viewer.load_model(controller.cad_model)
@@ -192,6 +194,12 @@ class CurvePage(QWidget):
         viewer_layout.addWidget(self.viewer, 1)
         root.addWidget(viewer_panel, 1)
         self._connect_controls()
+        if type(self) is CurvePage:
+            from .ux.curve_picker import attach_curve_picker
+
+            self.curve_picker = attach_curve_picker(self)
+            if hasattr(self.viewer, "set_selection_callback"):
+                self.viewer.set_selection_callback(self._on_viewer_picked)
         self.set_language("zh")
 
     def _build_parameter_form(self, layout: QVBoxLayout) -> None:
@@ -374,6 +382,8 @@ class CurvePage(QWidget):
         ):
             button.setText(text[key])
         self.help_label.setText(text["help"])
+        if getattr(self, "curve_picker", None) is not None:
+            self.curve_picker.set_language(self.language)
         if hasattr(self, "controller"):
             operation = self._selected_operation()
             result = (
@@ -388,6 +398,8 @@ class CurvePage(QWidget):
         self.controller = controller
         self.commands = CurveCommandService(controller)
         self._selected_operation_id = None
+        self._loaded_preview_key = None
+        self._precomputed_preview = None
         self._last_error = None
         self._auto_hide_model_on_result = True
         self._install_generation_event_pump()
@@ -395,6 +407,8 @@ class CurvePage(QWidget):
             self.viewer.clear_model()
         else:
             self.viewer.load_model(controller.cad_model)
+        if getattr(self, "curve_picker", None) is not None:
+            self.curve_picker.set_model(controller.cad_model, auto_populate=False)
         self._set_pick_kind()
         self.refresh()
 
@@ -427,11 +441,20 @@ class CurvePage(QWidget):
         self._refresh_buttons(operation, result, state)
         self._update_status_label(state)
         if result is not None and state is not None and state.status in {"ready", "warning"}:
-            self.viewer.load_gcode_preview(_preview_from_toolpath(result.preview_toolpath))
-            self._set_path_display(self.path_display_combo.currentIndex())
-            if self._auto_hide_model_on_result:
-                self.show_model_checkbox.setChecked(False)
-                self._auto_hide_model_on_result = False
+            preview_key = (operation.operation_id, id(result.preview_toolpath))
+            if getattr(self, "_loaded_preview_key", None) != preview_key:
+                cached = getattr(self, "_precomputed_preview", None)
+                if cached is not None and cached[0] == preview_key:
+                    preview_obj = cached[1]
+                else:
+                    preview_obj = _preview_from_toolpath(result.preview_toolpath)
+                if hasattr(self.viewer, "set_quality_mode"):
+                    self.viewer.set_quality_mode(str(self.path_display_combo.currentData()))
+                self.viewer.load_gcode_preview(preview_obj)
+                self._loaded_preview_key = preview_key
+                if self._auto_hide_model_on_result:
+                    self.show_model_checkbox.setChecked(False)
+                    self._auto_hide_model_on_result = False
 
     def _update_status_label(self, state: Any = None) -> None:
         if self._generation_in_progress:
@@ -533,15 +556,32 @@ class CurvePage(QWidget):
         return edge_ids, flags or tuple(False for _ in edge_ids)
 
     def _generate(self) -> None:
+        from .ux.background_runner import run_in_background_thread
+
         operation = self._selected_operation()
         if operation is None:
             return
         self._generation_in_progress = True
+        self._loaded_preview_key = None
+        self._precomputed_preview = None
         self.refresh()
+        win = self.window()
+        hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+        op_id = operation.operation_id
+
+        def _job():
+            resp = self.commands.execute_command("generate_operation", op_id, origin="gui")
+            res = self.controller.product_result(op_id)
+            precomputed = None
+            if res is not None and getattr(res, "preview_toolpath", None) is not None:
+                precomputed = ((op_id, id(res.preview_toolpath)), _preview_from_toolpath(res.preview_toolpath))
+            return resp, res, precomputed
+
         try:
-            response = self.commands.execute_command(
-                "generate_operation", operation.operation_id, origin="gui"
+            response, result, precomputed = run_in_background_thread(
+                _job, parent=self, controller=self.controller, hud=hud
             )
+            self._precomputed_preview = precomputed
             self._last_error = (
                 None
                 if response.payload.get("status") != "cancelled"
@@ -551,7 +591,6 @@ class CurvePage(QWidget):
                     else "Generation cancelled; previous valid result retained."
                 )
             )
-            result = self.controller.product_result(operation.operation_id)
             if result is not None:
                 self.preview_ready.emit(result.preview_toolpath)
         except (CommandError, ValueError, TypeError) as exc:
@@ -564,19 +603,44 @@ class CurvePage(QWidget):
         self.commands.execute_command("cancel_generation", origin="gui")
 
     def _export(self) -> None:
+        from pathlib import Path
+        from .postprocessing.indexed_tube import GenerationCancelled
+        from .ux.background_runner import run_export_with_hud
+
         operation = self._selected_operation()
         if operation is None:
             return
         destination = QFileDialog.getExistingDirectory(self, self._t("export"))
-        if destination:
-            try:
-                self.commands.execute_command(
-                    "export_operation", operation.operation_id, destination, origin="gui"
-                )
-                self._last_error = None
-            except (CommandError, ValueError, TypeError) as exc:
-                self._last_error = str(exc)
-            self.refresh()
+        if not destination:
+            return
+        win = self.window() if hasattr(self, "window") else None
+        hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+        op_id = operation.operation_id
+
+        def _do_export(cancelled, progress_cb):
+            if hasattr(self.controller, "export_operation_product"):
+                try:
+                    return self.controller.export_operation_product(
+                        op_id, destination, cancelled=cancelled, progress_callback=progress_cb
+                    )
+                except TypeError:
+                    return self.controller.export_operation_product(op_id, destination)
+            return self.commands.execute_command("export_operation", op_id, destination, origin="gui")
+
+        try:
+            run_export_with_hud(
+                _do_export,
+                parent=self,
+                target_name=Path(destination).name or destination,
+                hud=hud,
+                language=self.language,
+            )
+            self._last_error = None
+        except GenerationCancelled:
+            self._last_error = None
+        except (CommandError, ValueError, TypeError, OSError) as exc:
+            self._last_error = str(exc)
+        self.refresh()
 
     def _undo(self) -> None:
         if self.commands.kernel.can_undo:
@@ -598,6 +662,65 @@ class CurvePage(QWidget):
         edges = self.viewer.selection.ordered_edge_ids()
         self.edge_ids_edit.setText(",".join(edges))
         self.reverse_flags_edit.setText(",".join("0" for _ in edges))
+        if getattr(self, "curve_picker", None) is not None and not self._syncing_curve_picker:
+            self.curve_picker.sync_from_selection(
+                edges,
+                [False for _ in edges],
+                normal_mode=str(self.normal_mode_combo.currentData() or "adjacent_face"),
+                normal_face_id=self.normal_face_edit.text().strip() or None,
+            )
+
+    def _on_viewer_picked(self, kind: str | None, entity_id: str | None) -> None:
+        if (
+            self.curve_picker is None
+            or self._syncing_curve_picker
+            or kind is None
+            or not entity_id
+        ):
+            return
+        if kind == "edge":
+            edges = list(self.viewer.selection.ordered_edge_ids())
+            if not edges:
+                edges = [entity_id]
+            self.curve_picker.apply_viewer_edges(edges)
+        elif kind == "face":
+            self.curve_picker.apply_viewer_face(entity_id)
+
+    def auto_prepare_for_slice(self) -> bool:
+        """Ensure CurvePage has an operation with complete guide-curve geometry before slicing."""
+        if self.controller.cad_model is None:
+            return False
+        if not self.controller.operations:
+            self._create()
+        operation = self._selected_operation()
+        if operation is None:
+            return False
+        if not operation.geometry.is_complete:
+            if not self.edge_ids_edit.text().strip():
+                if self.curve_picker is not None:
+                    self.curve_picker.auto_detect_and_apply(highlight=False)
+                else:
+                    from .ux.curve_picker import detect_curve_geometry
+
+                    detected = detect_curve_geometry(self.controller.cad_model)
+                    if detected is not None:
+                        self.edge_ids_edit.setText(",".join(detected["edge_ids"]))
+                        self.reverse_flags_edit.setText(
+                            ",".join("1" if f else "0" for f in detected["reversed_flags"])
+                        )
+                        idx = self.normal_mode_combo.findData(detected["normal_mode"])
+                        if idx >= 0:
+                            self.normal_mode_combo.setCurrentIndex(idx)
+                        self.normal_face_edit.setText(detected["support_face_id"] or "")
+            operation = self._selected_operation()
+            if (
+                operation is not None
+                and not operation.geometry.is_complete
+                and self.edge_ids_edit.text().strip()
+            ):
+                self._apply()
+        operation = self._selected_operation()
+        return bool(operation is not None and operation.geometry.is_complete)
 
     def _load_controls(self, operation: Any) -> None:
         self.edge_ids_edit.setText(
@@ -620,6 +743,17 @@ class CurvePage(QWidget):
             )
         for name, widget in self._spins.items():
             widget.setValue(getattr(operation.parameters, name))
+        if getattr(self, "curve_picker", None) is not None and not self._syncing_curve_picker:
+            self.curve_picker.sync_from_selection(
+                [item.edge.object_id for item in operation.geometry.edges],
+                [bool(item.reversed) for item in operation.geometry.edges],
+                normal_mode=operation.geometry.normal_mode,
+                normal_face_id=(
+                    None
+                    if operation.geometry.normal_face is None
+                    else operation.geometry.normal_face.object_id
+                ),
+            )
 
     def _selected_operation(self):
         if self._selected_operation_id is None:
@@ -645,34 +779,94 @@ class CurvePage(QWidget):
 
 
 def _preview_from_toolpath(toolpath: GeneratedToolpath) -> GCodePreview:
+    import numpy as np
+    from .gcode_preview import (
+        GCodeTimelineArrays,
+        MOVE_CODES,
+        ROLE_CODES,
+        TIMELINE_FLAG_HAS_SPATIAL_AXIS,
+        TIMELINE_FLAG_HAS_SPATIAL_LENGTH,
+    )
+
     segments = toolpath.to_preview_segments()
-    layers = [segment.layer for segment in segments]
-    points = [point for segment in segments for point in (segment.start, segment.end)]
+    count = len(segments)
+    move_counts: Counter[str] = Counter()
+    role_counts: Counter[str] = Counter()
     bounds = None
-    if points:
+    layer_min = 0
+    layer_max = -1
+    timeline_arrays: GCodeTimelineArrays | None = None
+    if count:
+        starts_arr = np.empty((count, 3), dtype=np.float32)
+        ends_arr = np.empty((count, 3), dtype=np.float32)
+        layers_arr = np.empty(count, dtype=np.int32)
+        line_numbers_arr = np.empty(count, dtype=np.int64)
+        move_codes_arr = np.empty(count, dtype=np.uint8)
+        role_codes_arr = np.empty(count, dtype=np.uint8)
+        feedrates_arr = np.empty(count, dtype=np.float32)
+        delta_es_arr = np.empty(count, dtype=np.float32)
+        widths_arr = np.empty(count, dtype=np.float32)
+        heights_arr = np.empty(count, dtype=np.float32)
+        flags_arr = np.empty(count, dtype=np.uint8)
+        default_move = MOVE_CODES["noop"]
+        default_role = ROLE_CODES["unknown"]
+        spatial_flags = np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS | TIMELINE_FLAG_HAS_SPATIAL_LENGTH)
+        zero_flag = np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS)
+        for i, segment in enumerate(segments):
+            starts_arr[i] = segment.start
+            ends_arr[i] = segment.end
+            layers_arr[i] = segment.layer
+            line_numbers_arr[i] = segment.line_number
+            mt = segment.move_type
+            er = segment.extrusion_role
+            move_counts[mt] += 1
+            role_counts[er] += 1
+            move_codes_arr[i] = MOVE_CODES.get(mt, default_move)
+            role_codes_arr[i] = ROLE_CODES.get(er, default_role)
+            feedrates_arr[i] = segment.feedrate or 0.0
+            delta_es_arr[i] = segment.delta_e
+            widths_arr[i] = segment.width
+            heights_arr[i] = segment.height
+            flags_arr[i] = spatial_flags if segment.has_spatial_length else zero_flag
+        layer_min = int(layers_arr.min())
+        layer_max = int(layers_arr.max())
+        s_min = np.minimum(starts_arr.min(axis=0), ends_arr.min(axis=0))
+        s_max = np.maximum(starts_arr.max(axis=0), ends_arr.max(axis=0))
         bounds = (
-            (
-                min(point[0] for point in points),
-                min(point[1] for point in points),
-                min(point[2] for point in points),
-            ),
-            (
-                max(point[0] for point in points),
-                max(point[1] for point in points),
-                max(point[2] for point in points),
-            ),
+            (float(s_min[0]), float(s_min[1]), float(s_min[2])),
+            (float(s_max[0]), float(s_max[1]), float(s_max[2])),
+        )
+        empty_rot = np.zeros((count, 2), dtype=np.float32)
+        timeline_arrays = GCodeTimelineArrays(
+            line_numbers=line_numbers_arr,
+            layers=layers_arr,
+            starts=starts_arr,
+            ends=ends_arr,
+            rotary_starts=empty_rot,
+            rotary_ends=empty_rot,
+            move_codes=move_codes_arr,
+            role_codes=role_codes_arr,
+            feedrates=feedrates_arr,
+            delta_es=delta_es_arr,
+            widths=widths_arr,
+            heights=heights_arr,
+            machine_starts=starts_arr,
+            machine_ends=ends_arr,
+            flags=flags_arr,
+            path_segment_indices=np.arange(count, dtype=np.int32),
         )
     return GCodePreview(
         source_path=Path(f"<generated:{toolpath.operation_id}>"),
         segments=segments,
-        total_segment_count=len(segments),
-        layer_min=min(layers, default=0),
-        layer_max=max(layers, default=-1),
+        total_segment_count=count,
+        layer_min=layer_min,
+        layer_max=layer_max,
         bounds=bounds,
-        move_counts=dict(Counter(segment.move_type for segment in segments)),
-        role_counts=dict(Counter(segment.extrusion_role for segment in segments)),
+        move_counts=dict(move_counts),
+        role_counts=dict(role_counts),
         rotary_axes=[],
         coordinate_transform=toolpath.coordinate_frame,
+        timeline_arrays=timeline_arrays,
     )
 
 

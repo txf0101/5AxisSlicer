@@ -283,6 +283,7 @@ class PlanarController:
         destination: str = "",
         *,
         cancelled: Callable[[], bool] | None = None,
+        progress_callback: Callable[[int, str, str], None] | None = None,
     ):
         operation = self._operation_by_id(operation_id)
         result = self._product_results.get(operation.operation_id)
@@ -293,7 +294,12 @@ class PlanarController:
             raise ValueError("Planar product is not Ready for export")
         if not str(destination).strip():
             raise ValueError("destination is required")
-        return export_planar_product(result, destination, cancelled=cancelled)
+        return export_planar_product(
+            result,
+            destination,
+            cancelled=cancelled,
+            progress_callback=progress_callback,
+        )
 
     def cancel_generation(self) -> None:
         self._generation_cancelled.set()

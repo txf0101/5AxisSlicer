@@ -104,12 +104,24 @@ def show_home(host: Any) -> None:
     commit_editor = getattr(host, "_commit_local_setup_editor", None)
     if callable(commit_editor) and not commit_editor():
         return
-    host.stack.setCurrentWidget(host.home_page)
+    landing = getattr(host, "import_landing_page", None)
+    host.stack.setCurrentWidget(landing if landing is not None else host.home_page)
 
 
 def show_after_model_import(host: Any, started_from_home: bool) -> None:
+    interactive = bool(getattr(host, "_interactive_import_pending", False))
+    if interactive:
+        host._interactive_import_pending = False
+        from .ux.setup_initializer import auto_initialize_model_setup
+
+        auto_initialize_model_setup(host, getattr(host, "model", None))
+        landing = getattr(host, "import_landing_page", None)
+        if landing is not None:
+            host.stack.setCurrentWidget(landing)
+            return
     if started_from_home:
-        host.stack.setCurrentWidget(host.session_page)
+        landing = getattr(host, "import_landing_page", None)
+        host.stack.setCurrentWidget(landing if landing is not None else host.session_page)
     else:
         show_session(host)
 
@@ -184,6 +196,48 @@ def active_viewer(host: Any) -> Any:
     return host.viewer
 
 
+def track_page_history(host: Any) -> None:
+    """Record the caller page whenever the stacked widget switches pages.
+    在主窗口页面切换时记录来源页面，确保“从哪里打开就退回哪里”。
+    """
+    host._nav_last_widget = host.stack.currentWidget()
+    host._nav_return_map = {}
+
+    def _on_changed(_index: int) -> None:
+        current = host.stack.currentWidget()
+        prev = getattr(host, "_nav_last_widget", None)
+        if prev is not None and prev is not current:
+            host._nav_return_map[current] = prev
+        host._nav_last_widget = current
+
+    host.stack.currentChanged.connect(_on_changed)
+
+
+def return_to_previous_page(host: Any, *, fallback: Any = None) -> None:
+    """Return to the exact page that opened the current page (or fallback to Home).
+    退回打开当前页的来源页；若无记录则回退到 fallback 或首页。
+    """
+    commit_editor = getattr(host, "_commit_local_setup_editor", None)
+    if callable(commit_editor) and not commit_editor():
+        return
+    current = host.stack.currentWidget()
+    return_map = getattr(host, "_nav_return_map", {})
+    target = return_map.pop(current, None)
+    if target is None or target is current or host.stack.indexOf(target) < 0:
+        target = host.home_page if fallback is None else fallback
+    host.stack.setCurrentWidget(target)
+
+
+def return_from_tube_page(host: Any) -> None:
+    """Return to caller when leaving Common Setup mode; otherwise return to Home.
+    从公共制造设置返回时退回来源工作台；从管状工作台返回时退回首页。
+    """
+    if getattr(host.tube_page, "_common_setup_mode", False):
+        return_to_previous_page(host, fallback=host.home_page)
+    else:
+        show_home(host)
+
+
 __all__ = [
     "active_viewer",
     "active_workbench_viewer",
@@ -193,7 +247,10 @@ __all__ = [
     "open_gcode_from_shell",
     "operation_label",
     "populate_operation_combo",
+    "return_from_tube_page",
+    "return_to_previous_page",
     "show_home",
     "show_after_model_import",
     "show_session",
+    "track_page_history",
 ]

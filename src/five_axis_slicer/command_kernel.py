@@ -247,6 +247,16 @@ class CommandKernel:
             return self._revision
 
     def execute(self, invocation: CommandInvocation) -> CommandResult:
+        # Task-control cancellation only flips a thread-safe Event; running it
+        # lock-free prevents the UI thread from blocking while a background
+        # worker holds self._lock inside generate_operation.
+        try:
+            canonical_probe = self._canonical(invocation)
+        except CommandError:
+            canonical_probe = None
+        if canonical_probe is not None and canonical_probe.name == "cancel_generation":
+            outcome = self._invoke(self._controller, canonical_probe)
+            return self._result(canonical_probe, outcome, changed=False)
         with self._lock:
             self.synchronize_external_state()
             current = self._canonical(invocation)

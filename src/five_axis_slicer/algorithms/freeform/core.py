@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 from ...manufacturing.coordinates import RigidTransform
@@ -112,6 +112,15 @@ def build_freeform_plan(
         )
     if not paths:
         raise FreeformGeometryError("freeform.no_paths")
+    if len(operation.geometry.guides) > 1:
+        # Layer-synchronous across guides: layer k of every guide precedes
+        # layer k+1, so no guide is built to full height beside an empty one.
+        paths = [
+            replace(path, path_id=f"path-{index + 1:04d}")
+            for index, path in enumerate(
+                sorted(paths, key=lambda item: (item.height_offset_mm, item.guide_index))
+            )
+        ]
     return FreeformPlan(
         f"{operation.operation_id}-freeform-plan-v1",
         operation.operation_id,

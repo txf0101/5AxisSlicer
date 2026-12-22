@@ -127,7 +127,14 @@ class TubeGenerationControllerMixin:
             self._generation_event_pump()
         return self._generation_cancelled.is_set()
 
-    def export_operation_product(self: Any, operation_id: str, destination: str | Path) -> Path:
+    def export_operation_product(
+        self: Any,
+        operation_id: str,
+        destination: str | Path,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+        progress_callback: Callable[[int, str, str], None] | None = None,
+    ) -> Path:
         identifier = str(operation_id).strip()
         operation = self._operation_for_id(identifier)
         self._mark_product_stale(operation)
@@ -141,7 +148,12 @@ class TubeGenerationControllerMixin:
             raise ValueError("Export requires a valid applied Setup")
         if result.input_semantic_sha256 != state.input_semantic_sha256:
             raise ValueError("Generate a current exportable result before export")
-        return export_tube_product(result, destination)
+        return export_tube_product(
+            result,
+            destination,
+            cancelled=cancelled,
+            progress_callback=progress_callback,
+        )
 
     def _mark_product_stale(self: Any, operation: TubeOperationDefinition) -> None:
         state = self._product_states.get(operation.operation_id)

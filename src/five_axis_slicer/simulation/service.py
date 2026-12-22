@@ -12,13 +12,18 @@ from typing import Any, Callable, Mapping
 
 from ..manufacturing.machine import MachineProfile
 from .contracts import SimulationEvent, SimulationReport, SimulationScene, SimulationSource
+from .deposition_curve import CurveResolutionError
 from .geometry import CollisionGeometry
 from .kinematics import ScenePose, evaluate_scene_pose
 from .material import DepositStep, DepositedBead, MaterialLedger, merge_events
 from .motion import MotionValidator
+from .motion_pose import MotionPoseCache
 from .process_contact import allows_bottom_contact
 from .material_sweep import collision_tools, rotary_sweep_bounds, transformed_geometry_bounds
 from .nominal_material import NominalMaterialBackend
+from .screen import ALLOWED, CERTIFIED, SimulationScreen
+from .screen_beads import BeadTable
+from .screen_candidates import fast_tool_bounds
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +77,7 @@ class _RunState:
     cancelled: bool = False
     event_boundaries: set[int] = field(default_factory=set)
     previous_event_type: str | None = None
+    screen: SimulationScreen | None = None
 
     def note_event_boundary(self, index: int, event_type: str,
                             steps: tuple[DepositStep | None, ...]) -> None:
@@ -88,9 +94,24 @@ class _RunState:
 
 class SimulationService:
     def __init__(self, *, max_queries_per_pair: int = 20000,
-                 minimum_u_span: float = 1 / 256) -> None:
+                 minimum_u_span: float = 1 / 256,
+                 fast_fcl: bool = False, screening: bool = True) -> None:
         self.max_queries_per_pair = max_queries_per_pair
         self.minimum_u_span = minimum_u_span
+        # Vectorised lower-bound certificates; skipped pairs are exactly those
+        # the interval validator would certify separated (see screen.py).
+        self.screening = bool(screening)
+        self._candidate_cache: tuple[SimulationScene, MotionPoseCache | None] | None = None
+        self._bead_table = BeadTable()
+        # 快速 FCL 预检档：跳过慢速 OCCT 名义实体布尔核验 / Fast FCL tier: skip slow OCCT solid booleans.
+        self.fast_fcl = bool(fast_fcl)
+
+    @classmethod
+    def fast_screening(cls) -> SimulationService:
+        """Create a fast FCL screening service for interactive checks.
+        创建用于日常交互快速预检的 FCL 仿真服务实例。
+        """
+        return cls(max_queries_per_pair=256, minimum_u_span=1 / 32, fast_fcl=True)
 
     def run(
         self,
@@ -135,12 +156,24 @@ class SimulationService:
         validator = MotionValidator(scene, profile, geometries,
                                     minimum_u_span=self.minimum_u_span,
                                     max_queries=self.max_queries_per_pair)
-        if any(shape.nozzle_profile is not None for shape in geometries.values()):
+        if not self.fast_fcl and any(shape.nozzle_profile is not None for shape in geometries.values()):
             validator.backend.backend_id += "+" + NominalMaterialBackend.backend_id
         candidates, pairs, ignored = self._scene_pairs(scene, geometries)
         unknown = self._initial_unknown(scene, source, geometries, input_issues)
-        return _RunState(validator, candidates, pairs, ignored, unknown, [],
-                         MaterialLedger(machine=profile), [0, 0, 0, 0])
+        if self.fast_fcl:
+            unknown.append("fast_fcl_screening_mode")
+        state = _RunState(validator, candidates, pairs, ignored, unknown, [],
+                          MaterialLedger(machine=profile), [0, 0, 0, 0])
+        if self.screening:
+            try:
+                state.screen = SimulationScreen(
+                    scene, profile, geometries, validator,
+                    minimum_u_span=self.minimum_u_span,
+                    max_queries=self.max_queries_per_pair, fast_fcl=self.fast_fcl,
+                    bead_table=self._bead_table)
+            except (ValueError, KeyError, AssertionError):
+                state.screen = None
+        return state
 
     @staticmethod
     def _scene_pairs(scene: SimulationScene,
@@ -200,7 +233,13 @@ class SimulationService:
         cancel: Callable[[], bool] | None,
     ) -> None:
         state.note_event_boundary(index, segment.event_type, deposit_steps)
-        for first, second in state.pairs:
+        certified = (state.screen.scene_pairs(state.pairs, segment.start_positions,
+                                              segment.end_positions, clearance_mm)
+                     if state.screen is not None else [False] * len(state.pairs))
+        for (first, second), skip in zip(state.pairs, certified):
+            if skip:
+                state.checked += 1
+                continue
             motion = state.validator.check_pair(first, second, segment.start_positions,
                                                 segment.end_positions,
                                                 clearance_mm=clearance_mm, cancel=cancel)
@@ -253,9 +292,14 @@ class SimulationService:
                                           segment, step.link_id, lo, hi, existing,
                                           state.material_stats),
                 lo, hi, state.raw, material_unresolved, state.material_stats, cancel,
+                state.screen,
             ))
         except _Cancelled:
             state.cancelled = True
+        except CurveResolutionError:
+            state.unresolved += 1
+            state.material_stats[1] += 1
+            material_unresolved.append(f"curved_material_unresolved:{index}")
         state.unknown.extend(material_unresolved)
 
     def _report(self, state: _RunState, scene: SimulationScene, source: SimulationSource,
@@ -314,6 +358,30 @@ class SimulationService:
             candidates = material.query_aabb(link_id, minimum_rotary, maximum_rotary)
             stats[1] += (len(existing) - len(candidates)) * tool_count
             return candidates
+        cache = self._candidate_pose_cache(scene, profile) if self.screening else None
+        if cache is not None:
+            # Same FK values and the same per-element arithmetic order as below.
+            minimum, maximum = fast_tool_bounds(cache, scene, geometries,
+                                                tool_items, positions, link_id)
+        else:
+            minimum, maximum = self._tool_bounds(scene, profile, geometries, tool_items,
+                                                 positions, link_id)
+        # With fixed rotary axes, prismatic FK translates every tool body
+        # linearly in the workpiece frame. The union of endpoint AABBs therefore
+        # contains its complete swept volume. Rotary motion uses displacement bounds.
+        candidates = material.query_aabb(
+            link_id,
+            (minimum[0], minimum[1], minimum[2]),
+            (maximum[0], maximum[1], maximum[2]),
+        )
+        stats[1] += (len(existing) - len(candidates)) * tool_count
+        return candidates
+
+    @staticmethod
+    def _tool_bounds(scene: SimulationScene, profile: MachineProfile,
+                     geometries: Mapping[str, CollisionGeometry], tool_items: list[Any],
+                     positions: tuple[dict[str, float], dict[str, float]], link_id: str,
+                     ) -> tuple[list[float], list[float]]:
         minimum = [float("inf")] * 3
         maximum = [float("-inf")] * 3
         for q in positions:
@@ -327,16 +395,22 @@ class SimulationService:
                 for axis in range(3):
                     minimum[axis] = min(minimum[axis], lower[axis] - pad)
                     maximum[axis] = max(maximum[axis], upper[axis] + pad)
-        # With fixed rotary axes, prismatic FK translates every tool body
-        # linearly in the workpiece frame. The union of endpoint AABBs therefore
-        # contains its complete swept volume. Rotary motion uses displacement bounds.
-        candidates = material.query_aabb(
-            link_id,
-            (minimum[0], minimum[1], minimum[2]),
-            (maximum[0], maximum[1], maximum[2]),
-        )
-        stats[1] += (len(existing) - len(candidates)) * tool_count
-        return candidates
+        return minimum, maximum
+
+    def _candidate_pose_cache(self, scene: SimulationScene,
+                              profile: MachineProfile) -> MotionPoseCache | None:
+        """FK cache for candidate bounds; None where evaluate_scene_pose could raise."""
+        cached = self._candidate_cache
+        if (cached is None or cached[0] is not scene
+                or (cached[1] is not None and cached[1].profile is not profile)):
+            links = {profile.root_link_id, *(joint.child_link_id for joint in profile.joints)}
+            datum = scene.T_tool_from_tcp
+            invalid = (any(item.link_id not in links for item in scene.instances)
+                       or (profile.tool_link_id is not None and datum is not None
+                           and datum.target_frame != profile.tool_link_id))
+            cached = (scene, None if invalid else MotionPoseCache(profile))
+            self._candidate_cache = cached
+        return cached[1]
 
     def _check_material(
         self, scene: SimulationScene, profile: MachineProfile,
@@ -347,64 +421,124 @@ class SimulationService:
         unresolved: list[str],
         stats: list[int],
         cancel: Callable[[], bool] | None,
+        screen: SimulationScreen | None = None,
     ) -> None:
-        # The public full-motion validator only accepts saved scene instances.
-        # A bead is a temporary workpiece-linked instance in the same FK chain.
-        from .contracts import SceneInstance
-        for bead in existing:
+        q0 = _mix(segment.start_positions, segment.end_positions, lo)
+        q1 = _mix(segment.start_positions, segment.end_positions, hi)
+        codes = (screen.material_codes(existing, q0, q1, segment.event_type)
+                 if screen is not None else {})
+        tools = [tool for tool in scene.instances if tool.role == "tool"]
+        for position, bead in enumerate(existing):
             if cancel is not None and cancel():
                 raise _Cancelled()
-            instance = SceneInstance(
-                bead.bead_id, bead.bead_id, "workpiece", bead.link_id,
-                scene.instances[0].visual_asset_id, scene.instances[0].visual_asset_id,
-                bead.bead_id, bead.T_link_from_bead(), "calibrated",
+            self._check_bead_tools(
+                scene, profile, geometries, validator, tools, bead, position,
+                codes, q0, q1, segment.event_type, index, lo, hi,
+                raw, unresolved, stats, cancel,
             )
-            temporary = replace(scene, instances=scene.instances + (instance,))
-            bead_geometry = bead.collision_geometry()
-            child = MotionValidator(temporary, profile,
-                                    {**geometries, bead.bead_id: bead_geometry},
-                                    backend=validator.backend,
-                                    pose_cache=validator.pose_cache,
-                                    minimum_u_span=max(self.minimum_u_span, 1 / 64),
-                                    max_queries=self.max_queries_per_pair)
-            for tool in scene.instances:
-                if tool.role != "tool" or tool.link_id == bead.link_id:
-                    continue
-                _select_material_backend(child, validator, geometries, tool.instance_id, bead)
-                q0 = _mix(segment.start_positions, segment.end_positions, lo)
-                q1 = _mix(segment.start_positions, segment.end_positions, hi)
-                if allows_bottom_contact(child, tool, bead, q0, q1, segment.event_type):
-                    stats[0] += 1
-                    stats[3] += 1
-                    if bead.sweep is None and "allowed_contact_uses_bead_proxy" not in unresolved:
-                        unresolved.append("allowed_contact_uses_bead_proxy")
-                    continue
-                motion = child.check_pair(tool.instance_id, bead.bead_id, q0, q1,
-                                          cancel=cancel)
+
+    def _check_bead_tools(
+        self, scene: SimulationScene, profile: MachineProfile,
+        geometries: Mapping[str, CollisionGeometry], validator: MotionValidator,
+        tools: list[Any], bead: DepositedBead, position: int,
+        codes: Mapping[tuple[int, str], int],
+        q0: dict[str, float], q1: dict[str, float], event_type: str,
+        index: int, lo: float, hi: float, raw: list[SimulationEvent],
+        unresolved: list[str], stats: list[int], cancel: Callable[[], bool] | None,
+    ) -> None:
+        child: MotionValidator | None = None
+        selected: list[str] = []
+        for tool in tools:
+            if tool.link_id == bead.link_id:
+                continue
+            code = codes.get((position, tool.instance_id))
+            if code == CERTIFIED:
                 stats[0] += 1
-                for cell in motion.cells:
-                    if cell.classification == "indeterminate":
-                        stats[2] += 1
-                        unresolved.append(f"material:{index}:{tool.instance_id}:{bead.bead_id}")
-                        continue
-                    if cell.classification != "collision":
-                        continue
-                    raw.append(SimulationEvent(
-                        f"raw:{index}:{tool.instance_id}:{bead.bead_id}:{len(raw)}",
-                        "collision", tool.instance_id, bead.bead_id, index,
-                        lo + (hi - lo) * cell.u_start,
-                        lo + (hi - lo) * cell.u_end,
-                        contact_point_machine_mm=cell.contact_point_machine_mm,
-                    ))
+                selected.append(tool.instance_id)
+                continue
+            if code == ALLOWED:
+                selected.append(tool.instance_id)
+                _record_allowed_contact(bead, unresolved, stats)
+                continue
+            if child is None:
+                child = _material_child_validator(self, scene, profile, geometries,
+                                                  validator, bead, selected)
+            selected.append(tool.instance_id)
+            _select_material_backend(child, validator, geometries, tool.instance_id,
+                                     bead, fast_fcl=self.fast_fcl)
+            if allows_bottom_contact(child, tool, bead, q0, q1, event_type):
+                _record_allowed_contact(bead, unresolved, stats)
+                continue
+            motion = child.check_pair(tool.instance_id, bead.bead_id, q0, q1, cancel=cancel)
+            _record_material_cells(motion, index, tool.instance_id, bead.bead_id,
+                                   lo, hi, raw, unresolved, stats)
+
+
+def _record_allowed_contact(bead: DepositedBead, unresolved: list[str],
+                            stats: list[int]) -> None:
+    stats[0] += 1
+    stats[3] += 1
+    if bead.sweep is None and "allowed_contact_uses_bead_proxy" not in unresolved:
+        unresolved.append("allowed_contact_uses_bead_proxy")
+
+
+def _record_material_cells(motion: Any, index: int, tool_id: str, bead_id: str,
+                           lo: float, hi: float, raw: list[SimulationEvent],
+                           unresolved: list[str], stats: list[int]) -> None:
+    stats[0] += 1
+    for cell in motion.cells:
+        if cell.classification == "indeterminate":
+            stats[2] += 1
+            unresolved.append(f"material:{index}:{tool_id}:{bead_id}")
+        elif cell.classification == "collision":
+            raw.append(SimulationEvent(
+                f"raw:{index}:{tool_id}:{bead_id}:{len(raw)}",
+                "collision", tool_id, bead_id, index,
+                lo + (hi - lo) * cell.u_start,
+                lo + (hi - lo) * cell.u_end,
+                contact_point_machine_mm=cell.contact_point_machine_mm,
+            ))
+
+
+def _material_child_validator(service: SimulationService, scene: SimulationScene,
+                              profile: MachineProfile,
+                              geometries: Mapping[str, CollisionGeometry],
+                              validator: MotionValidator, bead: DepositedBead,
+                              selected: list[str]) -> MotionValidator:
+    # The public full-motion validator only accepts saved scene instances.
+    # A bead is a temporary workpiece-linked instance in the same FK chain.
+    from .contracts import SceneInstance
+    instance = SceneInstance(
+        bead.bead_id, bead.bead_id, "workpiece", bead.link_id,
+        scene.instances[0].visual_asset_id, scene.instances[0].visual_asset_id,
+        bead.bead_id, bead.T_link_from_bead(), "calibrated",
+    )
+    temporary = replace(scene, instances=scene.instances + (instance,))
+    bead_geometry = bead.collision_geometry()
+    child = MotionValidator(temporary, profile,
+                            {**geometries, bead.bead_id: bead_geometry},
+                            backend=validator.backend,
+                            pose_cache=validator.pose_cache,
+                            minimum_u_span=max(service.minimum_u_span, 1 / 64),
+                            max_queries=service.max_queries_per_pair)
+    # Earlier tools of this bead select backends on the shared child; their
+    # sticky minimum span must also apply to later tools, as in the serial loop.
+    for tool_id in selected:
+        _select_material_backend(child, validator, geometries, tool_id, bead,
+                                 fast_fcl=service.fast_fcl)
+    return child
 
 
 def _select_material_backend(child: MotionValidator, parent: MotionValidator,
                              geometries: Mapping[str, CollisionGeometry],
-                             tool_id: str, bead: DepositedBead) -> None:
+                             tool_id: str, bead: DepositedBead,
+                             *, fast_fcl: bool = False) -> None:
     shape = geometries.get(tool_id)
     child.backend = parent.backend
     child.interval_uncertainty = None
-    child.stop_at_first_collision = False
+    child.stop_at_first_collision = fast_fcl
+    if fast_fcl:
+        return
     if shape is not None and shape.nozzle_profile is not None and bead.sweep is not None:
         child.backend = NominalMaterialBackend(parent.backend, tool_id, shape.nozzle_profile, bead)
         from .nominal_interval import NominalMaterialInterval
@@ -536,8 +670,9 @@ class SimulationJobOwner:
             input_issues: tuple[str, ...] = (),
             clearance_mm: float = 0.0,
             progress: Callable[[int, int], None] | None = None,
-            workers: int = 1, working_directory: str | None = None,
-            checkpoint_directory: str | None = None) -> SimulationResult:
+            workers: int | None = None, working_directory: str | None = None,
+            checkpoint_directory: str | None = None,
+            reserve_ui_core: bool = False) -> SimulationResult:
         from .job_io import SimulationJobInput
         from .parallel import run_job
 
@@ -550,7 +685,8 @@ class SimulationJobOwner:
         result = run_job(job, service=self.service, workers=workers,
                          working_directory=working_directory,
                          checkpoint_directory=checkpoint_directory,
-                         cancel=self._cancel.is_set, clearance_mm=clearance_mm, progress=progress)
+                         cancel=self._cancel.is_set, clearance_mm=clearance_mm,
+                         progress=progress, reserve_ui_core=reserve_ui_core)
         with self._lock:
             if result.report.job_status != "cancelled":
                 self.current = result

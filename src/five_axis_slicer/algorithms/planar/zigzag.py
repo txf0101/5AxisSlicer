@@ -8,7 +8,8 @@ import math
 from ...manufacturing.toolpath import GeneratedToolpath, ToolpathEvent, ToolpathPoint
 from ...models import Vector3
 from .region import PlanarRegion, PlanarSliceLayer
-from .offset import inset_region
+from .offset import _contains, inset_region
+from .seam_wipe import SEAM_POSITIONS, rotate_loop_to_seam, wipe_points_along_loop
 
 _EPSILON = 1.0e-8
 
@@ -28,6 +29,14 @@ class ZigzagParameters:
     deposition_feedrate_mm_min: float = 600.0
     travel_feedrate_mm_min: float = 1800.0
     retract_length_mm: float = 1.0
+    # 连续折返连接同一填充岛内相邻填充线，减少起停回抽 / Link adjacent hatches in each island.
+    link_adjacent_hatches: bool = True
+    # 非沉积空移抬刀高度（0 表示不抬刀）/ Non-deposition travel Z-hop height in mm (0 disables).
+    z_hop_mm: float = 0.0
+    # 闭合外轮廓接缝位置策略 / Closed-perimeter Z-seam placement mode.
+    seam_position: str = "default"
+    # 回抽前沿外轮廓无挤出擦嘴距离（mm，0 表示关闭）/ Wipe-on-retract distance along closed perimeter (mm).
+    wipe_distance_mm: float = 0.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -41,6 +50,12 @@ class ZigzagParameters:
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0.0:
                 raise PlanarZigzagError("planar.zigzag_parameter_invalid", name)
+        if not math.isfinite(self.z_hop_mm) or self.z_hop_mm < 0.0:
+            raise PlanarZigzagError("planar.zigzag_parameter_invalid", "z_hop_mm")
+        if self.seam_position not in SEAM_POSITIONS:
+            raise PlanarZigzagError("planar.zigzag_parameter_invalid", "seam_position")
+        if not math.isfinite(self.wipe_distance_mm) or self.wipe_distance_mm < 0.0:
+            raise PlanarZigzagError("planar.zigzag_parameter_invalid", "wipe_distance_mm")
 
 
 def generate_zigzag_toolpath(
@@ -54,9 +69,9 @@ def generate_zigzag_toolpath(
     if not layers:
         raise PlanarZigzagError("planar.zigzag_layers_missing", "at least one layer is required")
     builder = _ZigzagBuilder(operation_id, parameters)
-    for layer in sorted(layers, key=lambda item: (item.z_mm, item.layer_id)):
+    for layer_idx, layer in enumerate(sorted(layers, key=lambda item: (item.z_mm, item.layer_id))):
         for region in sorted(layer.regions, key=_region_key):
-            builder.add_region(layer, region)
+            builder.add_region(layer, region, layer_index=layer_idx)
     if not builder.points:
         raise PlanarZigzagError("planar.zigzag_empty", "sections contain no fillable region")
     return GeneratedToolpath(
@@ -75,24 +90,39 @@ class _ZigzagBuilder:
         self.events: list[ToolpathEvent] = []
         self.sequence = 0
 
-    def add_region(self, layer: PlanarSliceLayer, region: PlanarRegion) -> None:
+    def add_region(
+        self, layer: PlanarSliceLayer, region: PlanarRegion, *, layer_index: int = 0
+    ) -> None:
         width = self.parameters.bead_width_mm
         perimeters = inset_region(region, width / 2)
         if not perimeters:
             raise PlanarZigzagError("planar.zigzag_region_too_narrow", region.region_id)
         for island in perimeters:
             for loop in (island.outer, *sorted(island.holes, key=_loop_key)):
-                self._add_path(layer, region, tuple(point[:2] for point in loop), "skin")
-        # The perimeter occupies one bead width of the material boundary.
-        # Hatches fill the remaining domain; their endpoint caps meet the skin.
-        segments = tuple(
-            segment
-            for island in inset_region(region, width)
-            for segment in _hatch_segments(island, self.parameters.line_spacing_mm)
-        )
+                loop_2d = rotate_loop_to_seam(
+                    tuple(point[:2] for point in loop),
+                    self.parameters.seam_position,
+                    layer_index=layer_index,
+                )
+                self._add_path(layer, region, loop_2d, "skin", wipe_loop=loop_2d)
+        # 外轮廓占一道宽，内部填充域缩进一道宽并在岛内连续折返 / Perimeters own 1 bead width; hatches link inside each island.
         origin = self.points[-1].position[:2]
-        for segment in _ordered_segments(segments, origin):
-            self._add_path(layer, region, segment, "infill")
+        max_link = max(2.5 * self.parameters.line_spacing_mm, 2.5 * width)
+        for island in inset_region(region, width):
+            segments = _hatch_segments(island, self.parameters.line_spacing_mm)
+            ordered = tuple(_ordered_segments(segments, origin))
+            if not ordered:
+                continue
+            # 仅在稀疏填充（线距大于挤出宽）时用沉积线连接相邻填充段，避免100%实心填充沿墙过挤出。
+            # Link adjacent hatches only for sparse infill (spacing > bead width) to avoid 100%-fill wall over-extrusion.
+            can_link = (
+                self.parameters.link_adjacent_hatches
+                and self.parameters.line_spacing_mm > width + _EPSILON
+            )
+            polylines = _link_island_hatches(island, ordered, max_link) if can_link else ordered
+            for polyline in polylines:
+                self._add_path(layer, region, polyline, "infill")
+                origin = polyline[-1]
 
     def _add_path(
         self,
@@ -101,6 +131,7 @@ class _ZigzagBuilder:
         points: tuple[tuple[float, float], ...],
         role: str,
         stage_id: str = "planar",
+        wipe_loop: tuple[tuple[float, float], ...] | None = None,
     ) -> None:
         if len(points) < 2:
             return
@@ -108,7 +139,7 @@ class _ZigzagBuilder:
         tangent = _unit(_subtract(_at_z(points[1], layer.z_mm), start))
         if self.points:
             self._event("retract", layer, region, stage_id)
-            self._point(layer, region, start, tangent, "travel", stage_id=stage_id)
+            self._emit_travel(layer, region, start, tangent, stage_id)
         else:
             self._point(layer, region, start, tangent, "approach", stage_id=stage_id)
         self._event("prime", layer, region, stage_id)
@@ -130,6 +161,35 @@ class _ZigzagBuilder:
                 stage_id,
             )
             previous = current
+        if wipe_loop is not None and self.parameters.wipe_distance_mm > 0.0:
+            for wpt in wipe_points_along_loop(wipe_loop, self.parameters.wipe_distance_mm):
+                target = _at_z(wpt, layer.z_mm)
+                if math.dist(previous, target) > _EPSILON:
+                    self._point(layer, region, target, _unit(_subtract(target, previous)), "travel", stage_id=stage_id)
+                    previous = target
+
+    def _emit_travel(
+        self,
+        layer: PlanarSliceLayer,
+        region: PlanarRegion,
+        target: Vector3,
+        target_tangent: Vector3,
+        stage_id: str,
+    ) -> None:
+        """Emit direct travel or Z-hop (lift -> horizontal traverse -> plunge).
+        生成直接空移或抬刀空移（垂直抬升 -> 水平移动 -> 垂直下刀）。
+        """
+        previous = self.points[-1].position
+        hop = self.parameters.z_hop_mm
+        if hop > 0.0 and math.hypot(target[0] - previous[0], target[1] - previous[1]) > _EPSILON:
+            hop_z = max(previous[2], target[2]) + hop
+            lift = (previous[0], previous[1], hop_z)
+            over = (target[0], target[1], hop_z)
+            self._point(layer, region, lift, (0.0, 0.0, 1.0), "travel", stage_id=stage_id)
+            self._point(
+                layer, region, over, _unit(_subtract(over, lift)), "travel", stage_id=stage_id
+            )
+        self._point(layer, region, target, target_tangent, "travel", stage_id=stage_id)
 
     def _point(
         self,
@@ -206,6 +266,90 @@ def _hatch_segments(
             if right - left > _EPSILON:
                 result.append(((left, y), (right, y)))
     return tuple(result)
+
+
+def _link_island_hatches(
+    island: PlanarRegion,
+    segments: tuple[tuple[tuple[float, float], tuple[float, float]], ...],
+    max_link_mm: float,
+) -> tuple[tuple[tuple[float, float], ...], ...]:
+    """Merge consecutive hatches into continuous zig-zag polylines inside *island*.
+    当相邻填充线的短连接段完全位于填充岛内部时，合并为连续往复折线以减少回抽。
+    """
+    if not segments:
+        return ()
+    z_val = island.outer[0][2]
+    chains: list[list[tuple[float, float]]] = [[segments[0][0], segments[0][1]]]
+    for start, end in segments[1:]:
+        prev_end = chains[-1][-1]
+        if (
+            math.dist(prev_end, start) <= max_link_mm
+            and _connector_inside_island(island, prev_end, start, z_val)
+        ):
+            if math.dist(prev_end, start) > _EPSILON:
+                chains[-1].append(start)
+            chains[-1].append(end)
+        else:
+            chains.append([start, end])
+    return tuple(tuple(chain) for chain in chains)
+
+
+def _connector_inside_island(
+    island: PlanarRegion,
+    a: tuple[float, float],
+    b: tuple[float, float],
+    z_val: float,
+) -> bool:
+    """Verify the short stepover (a -> b) stays inside/on the island without crossing holes.
+    校验连接段 (a -> b) 位于岛内或外边界上，且不穿越外轮廓外部或内孔。
+    """
+    if math.dist(a, b) <= _EPSILON:
+        return True
+    for frac in (0.25, 0.5, 0.75):
+        pt = (a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac, z_val)
+        if not (_contains(pt, island.outer) or _on_loop_boundary(pt, island.outer)):
+            return False
+        if any(_contains(pt, hole) and not _on_loop_boundary(pt, hole) for hole in island.holes):
+            return False
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    p0 = (a[0] + dx * 1.0e-4, a[1] + dy * 1.0e-4, z_val)
+    p1 = (b[0] - dx * 1.0e-4, b[1] - dy * 1.0e-4, z_val)
+    for loop in (island.outer, *island.holes):
+        for left, right in zip(loop, loop[1:], strict=False):
+            if _strictly_crosses(p0, p1, left, right):
+                return False
+    return True
+
+
+def _on_loop_boundary(point: Vector3, loop: tuple[Vector3, ...]) -> bool:
+    """Check whether *point* lies on any edge of *loop* within tolerance. / 判断点是否在轮廓边上。"""
+    px, py = point[0], point[1]
+    for left, right in zip(loop, loop[1:], strict=False):
+        lx, ly, rx, ry = left[0], left[1], right[0], right[1]
+        if (
+            min(lx, rx) - _EPSILON <= px <= max(lx, rx) + _EPSILON
+            and min(ly, ry) - _EPSILON <= py <= max(ly, ry) + _EPSILON
+        ):
+            dx, dy = rx - lx, ry - ly
+            length = math.hypot(dx, dy)
+            if length <= _EPSILON:
+                if math.hypot(px - lx, py - ly) <= _EPSILON:
+                    return True
+            elif abs(dx * (py - ly) - dy * (px - lx)) <= _EPSILON * length:
+                return True
+    return False
+
+
+def _strictly_crosses(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> bool:
+    """True only when segment ab properly crosses cd (ignoring collinear boundary overlap).
+    仅当线段 ab 与 cd 严格相交时返回 True（允许沿外边界共线）。
+    """
+    def _orient(p: Vector3, q: Vector3, r: Vector3) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    o1, o2 = _orient(a, b, c), _orient(a, b, d)
+    o3, o4 = _orient(c, d, a), _orient(c, d, b)
+    return (o1 * o2 < -_EPSILON) and (o3 * o4 < -_EPSILON)
 
 
 def _ordered_segments(segments, origin):

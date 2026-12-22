@@ -38,6 +38,8 @@ def retranslate_page(page: SimulationPage, language: str) -> None:
         page.language, "pause" if page.play_timer.isActive() else "play"
     ))
     page.clearance.setSuffix(sim_text(page.language, "clearance_unit"))
+    page.advanced_tabs.setTabText(0, "Repair" if page.language == "en" else "修正")
+    page.advanced_tabs.setTabText(1, "Video" if page.language == "en" else "视频")
     page.repairs.set_language(page.language)
     page.video.set_language(page.language)
     page._show_scope()

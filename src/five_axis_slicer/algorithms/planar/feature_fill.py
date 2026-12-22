@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 
 from ...models import Vector3
+from ..parallel import parallel_map
 from .offset import PlanarOffsetError, inset_region
 from .region import PlanarRegion, PlanarSliceLayer
 from .zigzag import _hatch_segments
@@ -76,12 +77,25 @@ def plan_feature_fill(
     top = set(occupied[-parameters.top_solid_layers :]) if parameters.top_solid_layers else set()
     from .local_skin import local_skin_masks
 
-    skin_masks = local_skin_masks(layers, parameters, bottom | top)
-    result = []
     cache: dict[object, FeatureRegionPlan] = {}
+    unique_regions: dict[object, PlanarRegion] = {}
+    for layer in layers:
+        for region in layer.regions:
+            gkey = _region_xy_key(region)
+            if gkey not in unique_regions:
+                unique_regions[gkey] = region
+
+    unique_keys = list(unique_regions.keys())
+    partition_results = parallel_map(
+        _partition_region_task,
+        [(unique_regions[gkey], parameters) for gkey in unique_keys],
+        min_items=16,
+    )
     geometry_cache: dict[
         object, tuple[tuple[tuple[Vector3, ...], ...], tuple[PlanarRegion, ...]]
-    ] = {}
+    ] = dict(zip(unique_keys, partition_results, strict=True))
+    staged: list[tuple[int, PlanarSliceLayer, list[FeatureRegionPlan], float, float]] = []
+    active_skin_indices: set[int] = set()
     for index, layer in enumerate(layers):
         is_skin = index in bottom or index in top
         fraction = 1.0 if is_skin else parameters.infill_fraction
@@ -101,12 +115,25 @@ def plan_feature_fill(
                 )
                 cache[key] = template
             plans.append(_relocate_plan(template, layer, region))
-        plans = _local_plans(plans, skin_masks[index], parameters, angle, layer.z_mm, fraction)
-        result.append(
-            FeatureLayerPlan(
-                layer.layer_id, layer.z_mm, tuple(plans), index in bottom, index in top
-            )
+        if not is_skin and fraction < 1.0 and any(p.internal_regions for p in plans):
+            active_skin_indices.add(index)
+        staged.append((index, layer, plans, angle, fraction))
+
+    skin_masks = (
+        local_skin_masks(layers, parameters, bottom | top, active_indices=active_skin_indices)
+        if active_skin_indices
+        else [None] * len(layers)
+    )
+    result = [
+        FeatureLayerPlan(
+            layer.layer_id,
+            layer.z_mm,
+            tuple(_local_plans(plans, skin_masks[index], parameters, angle, layer.z_mm, fraction)),
+            index in bottom,
+            index in top,
         )
+        for index, layer, plans, angle, fraction in staged
+    ]
     return tuple(result)
 
 
@@ -118,14 +145,15 @@ def _local_plans(plans, mask, parameters, angle, z_mm, fraction):
 
 def _apply_local_skin(plan, mask, parameters, angle, z_mm):
     from dataclasses import replace
+    import cadquery as cq
+    from .local_skin import _repair_or_fallback
     from .support_geometry import layer_shape, shape_regions
 
     if not plan.internal_regions:
         return plan
     internal = layer_shape(PlanarSliceLayer(plan.layer_id, z_mm, plan.internal_regions))
-    skin, sparse = internal.intersect(mask), internal.cut(mask)
-    if not skin.isValid() or not sparse.isValid():
-        raise ValueError(f"planar.local_skin_partition_invalid: {plan.layer_id}/{plan.region_id}")
+    skin = _repair_or_fallback(internal.intersect(mask), internal)
+    sparse = _repair_or_fallback(internal.cut(mask), cq.Compound.makeCompound([]))
     dense_segments = tuple(
         segment
         for region in shape_regions(skin, z_mm, f"{plan.region_id}-skin")
@@ -179,21 +207,41 @@ def _plan_region(
     )
 
 
+def _partition_region_task(
+    args: tuple[PlanarRegion, FeatureFillParameters],
+) -> tuple[tuple[tuple[Vector3, ...], ...], tuple[PlanarRegion, ...]]:
+    """Top-level picklable worker entry for multi-core region wall/infill partitioning."""
+    region, parameters = args
+    return _partition_region(region, parameters)
+
+
 def _partition_region(
     region: PlanarRegion, parameters: FeatureFillParameters
 ) -> tuple[tuple[tuple[Vector3, ...], ...], tuple[PlanarRegion, ...]]:
+    _INNER_VANISH_CODES = frozenset(
+        {"planar.offset_output_self_intersection", "planar.offset_kernel_failed"}
+    )
     walls: list[tuple[Vector3, ...]] = []
     for pass_index in range(parameters.wall_count):
         distance = (pass_index + 0.5) * parameters.bead_width_mm
-        islands = inset_region(region, distance)
+        try:
+            islands = inset_region(region, distance)
+        except PlanarOffsetError as err:
+            if pass_index > 0 and err.code in _INNER_VANISH_CODES:
+                break
+            raise
         for island in islands:
             walls.extend((island.outer, *island.holes))
-    internal = inset_region(region, parameters.wall_count * parameters.bead_width_mm)
+    try:
+        internal = inset_region(region, parameters.wall_count * parameters.bead_width_mm)
+    except PlanarOffsetError as err:
+        if walls and err.code in _INNER_VANISH_CODES:
+            internal = ()
+        else:
+            raise
     if not walls and not internal:
-        raise PlanarOffsetError(
-            "planar.feature_below_bead_width",
-            f"{region.region_id}: no inset centreline fits the requested bead width",
-        )
+        # Sub-nozzle thin tip sliver (< bead_width): skip cleanly instead of aborting the whole part.
+        return (), ()
     return tuple(walls), tuple(internal)
 
 

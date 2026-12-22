@@ -1,21 +1,79 @@
-MIT License
+5AxisSclicer 非商业源码可用许可协议
+5AxisSclicer Non-Commercial Source-Available License (v1.0)
 
-Copyright (c) 2026 5AxisSclicer contributors
+Copyright (c) 2026 Tang Xufeng (5AxisSclicer). All Rights Reserved.
+版权所有 (c) 2026 Tang Xufeng（5AxisSclicer 著作权人）。保留所有权利。
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+========================================================================
+中文条款（具有同等法律效力，如有歧义以中文条款为准）
+========================================================================
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. 授权范围（仅限非商业用途）
+   在严格遵守本协议全部条款的前提下，著作权人授予您一项非独占、不可转让、不可再许可、可撤销的有限许可，仅允许您将本软件及其源代码、文档、模型与界面资源（以下统称“本软件”）用于：
+   (a) 个人学习与技术研究；
+   (b) 非营利性学术研究与教学演示（公开发表论文或报告须明确署名本项目来源与版权声明）。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. 严禁未经许可的商业用途
+   未经著作权人事先书面商业授权，严禁任何个人、企业、机构或组织将本软件的全部或部分用于任何直接或间接的商业用途，包括但不限于：
+   (a) 出售、出租、分销、捆绑销售本软件或其衍生版本；
+   (b) 将本软件集成或嵌入商业软件、商业硬件、工业设备或商业切片/CAM 系统；
+   (c) 基于本软件向第三方提供有偿切片、代打印、云端 SaaS、API 调用或技术咨询服务；
+   (d) 在企业或商业机构内部用于商业生产、商业研发或营利性制造流程。
+
+3. 严禁利用人工智能/智能体进行复刻、反向或覆写
+   未经著作权人事先书面许可，严禁任何主体直接或间接利用人工智能模型、大语言模型（LLM）、编程智能体（AI Agent）、自动化脚本或所谓“洁净室（Clean-Room）AI 辅助重写”方式，对本软件的源代码、算法逻辑、几何/运动学/碰撞处理流程、数据结构或界面设计实施以下行为：
+   (a) 复刻、克隆、转译（跨语言重写）或功能等价覆写；
+   (b) 反向工程、反编译、架构抽取、逻辑还原或规则提炼；
+   (c) 将本软件作为训练数据、微调语料、提示词上下文或知识库输入，用于训练模型或生成替代性、竞争性及衍生软件产品。
+
+4. 违约后果与法律责任
+   任何违反本协议第 2 条或第 3 条的行为，均导致本许可自动立即终止，并构成对著作权人著作权及其他合法知识产权的侵权。著作权人保留依据《中华人民共和国著作权法》及相关法律法规，追究侵权方民事赔偿（包括但不限于停止侵害、消除影响、赔偿损失及维权合理开支）、行政责任乃至刑事责任的全部法律权利。
+
+5. 商业授权联系
+   如需将本软件用于商业用途或获取企业定制/商业许可，必须事先联系著作权人并签署正式书面商业授权协议。
+
+6. 免责声明
+   本软件按“现状（AS IS）”提供，不附带任何明示或默示的担保（包括但不限于适销性、特定用途适用性及非侵权担保）。在任何情况下，著作权人均不对因使用或无法使用本软件（包括机床运动、碰撞或制造加工后果）所导致的任何直接、间接、附带或后果性损害承担责任。
+
+========================================================================
+ENGLISH TERMS (For Reference; Chinese Terms Prevail in Case of Conflict)
+========================================================================
+
+1. Grant of Non-Commercial License
+   Subject to full compliance with this License, the Copyright Holder grants
+   you a limited, non-exclusive, non-transferable, non-sublicensable, revocable
+   license to use, inspect, and modify this software and its accompanying
+   documentation and assets (the "Software") SOLELY for non-commercial personal
+   learning, non-profit academic research, and educational demonstration,
+   provided that all copyright and license notices remain intact.
+
+2. Strict Prohibition of Commercial Use
+   Without prior written commercial authorization from the Copyright Holder,
+   any direct or indirect commercial use of the Software (in whole or in part)
+   is strictly prohibited, including without limitation: selling, sublicensing,
+   bundling with commercial software or hardware, offering paid SaaS/API/slicing
+   or manufacturing services, or deploying the Software in commercial production
+   or for-profit R&D workflows.
+
+3. Strict Prohibition of AI/Agent Cloning, Reverse Engineering, and Rewriting
+   Without prior written permission from the Copyright Holder, you may NOT use
+   any AI model, large language model (LLM), autonomous coding agent, automated
+   tool, or AI-assisted "clean-room" workflow to:
+   (a) clone, replicate, transpile, refactor, or functionally overwrite the
+       Software, its algorithms, kinematics/collision logic, or UI;
+   (b) reverse engineer, decompile, extract architecture, or distill proprietary
+       design rules from the Software; or
+   (c) ingest the Software for AI model training, fine-tuning, or automated
+       generation of competing, substitute, or derivative implementations.
+
+4. Termination and Legal Enforcement
+   Any breach of Section 2 or Section 3 automatically and immediately terminates
+   this License and constitutes unlawful copyright infringement. The Copyright
+   Holder reserves all rights to pursue civil, administrative, and criminal
+   remedies under applicable copyright and intellectual property laws, including
+   injunctive relief, statutory/actual damages, and legal enforcement costs.
+
+5. Disclaimer of Warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
+   DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.

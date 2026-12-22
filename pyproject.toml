@@ -8,11 +8,12 @@ dynamic = ["version"]
 description = "Five-axis additive manufacturing setup and toolpath preview workbench."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
-license = "MIT"
+license = "LicenseRef-5AxisSclicer-NonCommercial"
 license-files = ["LICENSE"]
-authors = [{ name = "5AxisSclicer contributors" }]
+authors = [{ name = "Tang Xufeng (5AxisSclicer)" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "License :: Other/Proprietary License",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -60,6 +61,7 @@ five-axis-slicer = "five_axis_slicer.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"five_axis_slicer" = ["locales/*.json"]
 "five_axis_slicer.manufacturing" = ["profiles/*.json"]
 
 [tool.setuptools.data-files]
@@ -69,7 +71,7 @@ where = ["src"]
 "share/doc/five-axis-slicer/guides/assets/motion_simulation" = ["docs/guides/assets/motion_simulation/*"]
 
 [tool.setuptools_scm]
-fallback_version = "2.7"
+fallback_version = "3.0"
 
 [tool.ruff]
 target-version = "py310"

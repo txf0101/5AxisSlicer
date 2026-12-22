@@ -9,11 +9,13 @@ from dataclasses import dataclass, replace as dataclass_replace
 from functools import lru_cache
 from typing import Callable, Iterable, overload
 
+import numpy as np
+
 from ..manufacturing.coordinates import RigidTransform
 from ..manufacturing.machine import MachineProfile
 from .contracts import ContactRule, SimulationEvent
 from .geometry import CollisionBody, CollisionGeometry, Point3
-from .bead_geometry import BeadSweep, mesh_volume
+from .bead_geometry import BeadSweep
 from .curved_deposit import CurvedDepositCell
 from .curved_command import CurvedCommand
 
@@ -187,6 +189,9 @@ class MaterialLedger:
         self.max_substep_mm = max_substep_mm
         self.machine = machine
         self._beads: list[DepositedBead] = []
+        self._bounds: list[tuple[float, float, float, float, float, float]] = []
+        self._bounds_buf = np.empty((2048, 6), dtype=float)
+        self._link_slots: dict[str, list[int]] = {}
         self.maximum_collision_margin_mm = 0.0
         self._cell_mm = max(5.0, 4 * max_substep_mm)
         self._cells: dict[tuple[str, int, int, int], list[int]] = {}
@@ -273,9 +278,7 @@ class MaterialLedger:
                 if step.geometry_version == "rounded_ruled_v3":
                     bead = dataclass_replace(bead, material_mm3=sweep.nominal_volume(lo, hi))
                 else:
-                    geometry = bead.collision_geometry()
-                    bead = dataclass_replace(bead, material_mm3=mesh_volume(
-                        geometry.vertices_mm, geometry.triangles))
+                    bead = dataclass_replace(bead, material_mm3=sweep.slice_volume(lo, hi))
             self._beads.append(bead)
             self._index(bead, len(self._beads) - 1)
             created.append(bead)
@@ -288,6 +291,8 @@ class MaterialLedger:
         if not 0 <= checkpoint <= len(self._beads):
             raise ValueError("invalid material checkpoint")
         del self._beads[checkpoint:]
+        self._bounds.clear()
+        self._link_slots.clear()
         self._cells.clear()
         self._links.clear()
         self.maximum_collision_margin_mm = 0.0
@@ -300,17 +305,41 @@ class MaterialLedger:
             raise ValueError("nonfinite material query bounds")
         if any(left > right for left, right in zip(minimum, maximum, strict=True)):
             raise ValueError("reversed material query bounds")
+        if link_id not in self._links:
+            return ()
         cells = self._cell_range(minimum, maximum)
-        if math.prod(len(axis) for axis in cells) > 100000:
-            return tuple(bead for bead in self._beads if bead.link_id == link_id)
-        indices = self._candidate_indices(link_id, cells)
-        matches = []
-        for index in sorted(indices):
-            bead = self._beads[index]
-            bead_min, bead_max = self._bead_bounds(bead)
-            if _bounds_overlap(bead_min, bead_max, minimum, maximum):
-                matches.append(bead)
-        return tuple(matches)
+        if math.prod(len(axis) for axis in cells) > 256:
+            return self._vector_overlapping_beads(link_id, minimum, maximum)
+        return self._overlapping_beads(self._candidate_indices(link_id, cells), minimum, maximum)
+
+    def _vector_overlapping_beads(self, link_id: str, minimum: Point3,
+                                  maximum: Point3) -> tuple[DepositedBead, ...]:
+        beads = self._beads
+        if len(self._links) == 1:
+            arr = self._bounds_buf[:len(beads)]
+            mask = ((arr[:, 0] <= maximum[0]) & (arr[:, 3] >= minimum[0])
+                    & (arr[:, 1] <= maximum[1]) & (arr[:, 4] >= minimum[1])
+                    & (arr[:, 2] <= maximum[2]) & (arr[:, 5] >= minimum[2]))
+            return tuple(beads[int(i)] for i in np.flatnonzero(mask))
+        slots = np.asarray(self._link_slots.get(link_id, ()), dtype=np.intp)
+        arr = self._bounds_buf[slots]
+        mask = ((arr[:, 0] <= maximum[0]) & (arr[:, 3] >= minimum[0])
+                & (arr[:, 1] <= maximum[1]) & (arr[:, 4] >= minimum[1])
+                & (arr[:, 2] <= maximum[2]) & (arr[:, 5] >= minimum[2]))
+        return tuple(beads[int(i)] for i in slots[mask])
+
+    def _overlapping_beads(self, indices: set[int], minimum: Point3,
+                           maximum: Point3) -> tuple[DepositedBead, ...]:
+        min0, min1, min2 = minimum
+        max0, max1, max2 = maximum
+        bounds = self._bounds
+        beads = self._beads
+        return tuple(
+            beads[i] for i in sorted(indices)
+            if (bounds[i][0] <= max0 and bounds[i][3] >= min0
+                and bounds[i][1] <= max1 and bounds[i][4] >= min1
+                and bounds[i][2] <= max2 and bounds[i][5] >= min2)
+        )
 
     def _candidate_indices(self, link_id: str,
                            cells: tuple[range, range, range]) -> set[int]:
@@ -332,6 +361,14 @@ class MaterialLedger:
              + max(bead.width_mm, bead.height_mm)) / 2 + bead.curve_error_mm + 5e-7,
         )
         minimum, maximum = self._bead_bounds(bead)
+        box = (*minimum, *maximum)
+        self._bounds.append(box) if index == len(self._bounds) else self._bounds.__setitem__(index, box)
+        if index >= len(self._bounds_buf):
+            grown = np.empty((max(len(self._bounds_buf) * 2, 2048), 6), dtype=float)
+            grown[:index] = self._bounds_buf[:index]
+            self._bounds_buf = grown
+        self._bounds_buf[index] = box
+        self._link_slots.setdefault(bead.link_id, []).append(index)
         cells = self._cell_range(minimum, maximum)
         for x in cells[0]:
             for y in cells[1]:
@@ -429,12 +466,6 @@ def merge_events(events: Iterable[SimulationEvent], *, gap_u: float = 1e-6,
 def _cross(a: Point3, b: Point3) -> Point3:
     return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
             a[0] * b[1] - a[1] * b[0])
-
-
-def _bounds_overlap(a_min: Point3, a_max: Point3,
-                    b_min: Point3, b_max: Point3) -> bool:
-    return all(a_min[axis] <= b_max[axis] and a_max[axis] >= b_min[axis]
-               for axis in range(3))
 
 
 def _lerp(a: Point3, b: Point3, u: float) -> Point3:

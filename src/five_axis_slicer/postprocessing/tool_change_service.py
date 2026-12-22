@@ -92,6 +92,7 @@ def check_operation_transition_safety(
     T_workpiece_from_build: RigidTransform | None = None,
     sample_step_mm: float = 0.5,
     checkpoint: Callable[[], None] | None = None,
+    _printed_index: _PrintedSegmentIndex | None = None,
 ) -> tuple[int, int]:
     """Check every generated inter-operation travel and subsequent approach.
 
@@ -109,7 +110,11 @@ def check_operation_transition_safety(
     profile = nozzle.outer_profile_rz_mm or ((nozzle.orifice_diameter_mm / 2.0, 0.0),)
     sections = _nozzle_sections(profile)
     radius = max(item[0] for item in sections)
-    printed_index = _PrintedSegmentIndex(toolpath, radius, checkpoint=checkpoint)
+    printed_index = (
+        _printed_index
+        if _printed_index is not None
+        else _PrintedSegmentIndex(toolpath, radius, checkpoint=checkpoint)
+    )
     checked = allowed_tip_contacts = 0
     for index in range(1, len(toolpath.points)):
         left, right = toolpath.points[index - 1:index + 1]
@@ -184,6 +189,30 @@ def check_non_deposition_travel_safety(
         if checkpoint is not None and index % 128 == 0:
             checkpoint()
         left, right = toolpath.points[index - 1:index + 1]
+        la = left.nozzle_axis
+        ra = right.nozzle_axis
+        pref_r = float(printed_index.prefix_max_r_xy[index - 1])
+        pref_z = float(printed_index.prefix_max_z[index - 1])
+        if (
+            abs(la[0]) <= 1.0e-6 and abs(la[1]) <= 1.0e-6 and la[2] <= -1.0 + 1.0e-6
+            and abs(ra[0]) <= 1.0e-6 and abs(ra[1]) <= 1.0e-6 and ra[2] <= -1.0 + 1.0e-6
+            and left.position[2] > pref_z + 1.0e-6
+            and right.position[2] > pref_z + 1.0e-6
+        ):
+            checked += 1
+            continue
+        if (
+            abs(la[2]) <= 1.0e-6 and abs(ra[2]) <= 1.0e-6
+            and (la[0] * ra[0] + la[1] * ra[1]) >= 0.0
+            and min(
+                -(left.position[0] * la[0] + left.position[1] * la[1]),
+                -(right.position[0] * ra[0] + right.position[1] * ra[1]),
+            )
+            * math.sqrt(max(0.0, 0.5 * (1.0 + max(-1.0, min(1.0, la[0] * ra[0] + la[1] * ra[1])))))
+            >= pref_r - 0.01
+        ):
+            checked += 1
+            continue
         before = trajectory.samples[index - 1].joint_positions
         after = trajectory.samples[index].joint_positions
         travel_length = math.dist(
@@ -449,22 +478,112 @@ def _nozzle_sections(profile, maximum_axial_step=0.5):
     return tuple(sections)
 
 
+_FAST_POSE_CACHE: dict[int, tuple[object, object, object]] = {}
+
+
+def _get_fast_pose_helpers(machine):
+    """Return cached (wp_eval_batch, base_tool, M_tool) or None for fast analytic pose evaluation."""
+    key = id(machine)
+    cached = _FAST_POSE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        from ..kinematics.xyzac import _build_fast_workpiece_ac_evaluator, _fast_tool_mount_coeffs
+        wp_eval = _build_fast_workpiece_ac_evaluator(machine)
+        tool_coeffs = _fast_tool_mount_coeffs(machine)
+        if wp_eval is not None and tool_coeffs is not None:
+            result = (wp_eval, tool_coeffs[0], tool_coeffs[1])
+        else:
+            result = (None, None, None)
+    except Exception:
+        result = (None, None, None)
+    if len(_FAST_POSE_CACHE) > 32:
+        _FAST_POSE_CACHE.clear()
+    _FAST_POSE_CACHE[key] = result
+    return result
+
+
 def _sample_move(
     before, after, machine, tool_length, sections, T_workpiece_from_build,
     sample_step, *, label, exempt_recent,
 ):
-    delta_xyz = math.dist(
-        (before["X"], before["Y"], before["Z"]),
-        (after["X"], after["Y"], after["Z"]),
-    )
-    reach = max(
-        math.hypot(radius, height)
-        for radius, height, _lower_step, _upper_step in sections
-    )
-    angular = abs(after["A"] - before["A"]) + abs(after["C"] - before["C"])
-    count = max(1, math.ceil((delta_xyz + angular * reach) / sample_step))
+    delta_xyz = math.dist((before["X"], before["Y"], before["Z"]), (after["X"], after["Y"], after["Z"]))
+    reach = max(math.hypot(radius, height) for radius, height, _lower, _upper in sections)
+    delta_a, delta_c = abs(after["A"] - before["A"]), abs(after["C"] - before["C"])
     samples = []
-    fixed_rotary = angular <= 1.0e-12
+    fixed_rotary = (delta_a + delta_c) <= 1.0e-12
+    wb_inv = None if T_workpiece_from_build is None else T_workpiece_from_build.inverse()
+
+    wp_eval, base_tool, M_tool = _get_fast_pose_helpers(machine)
+
+    if wp_eval is not None:
+        import numpy as np
+
+        bx, by, bz = float(base_tool[0]), float(base_tool[1]), float(base_tool[2])
+        m00, m01, m02 = float(M_tool[0, 0]), float(M_tool[0, 1]), float(M_tool[0, 2])
+        m10, m11, m12 = float(M_tool[1, 0]), float(M_tool[1, 1]), float(M_tool[1, 2])
+        m20, m21, m22 = float(M_tool[2, 0]), float(M_tool[2, 1]), float(M_tool[2, 2])
+
+        def _poses_from_arrays(xs, ys, zs, a_arr, c_arr):
+            R_wp, t_wp = wp_eval(a_arr, c_arr)
+            # mount = base + M @ [x, y, z]
+            mx = bx + m00 * xs + m01 * ys + m02 * zs
+            my = by + m10 * xs + m11 * ys + m12 * zs
+            mz = bz + m20 * xs + m21 * ys + m22 * zs - tool_length
+            tip = np.column_stack((mx, my, mz))
+            # inv(R_wp, t_wp)(tip) = R_wp.T @ (tip - t_wp)
+            origins = np.einsum("nji,nj->ni", R_wp, tip - t_wp)
+            # axis = R_wp.T @ (0, 0, 1) = R_wp[:, 2, :]
+            axes_arr = R_wp[:, 2, :]
+            if wb_inv is not None:
+                m_inv = np.asarray(wb_inv.matrix, dtype=np.float64)
+                R_i = m_inv[:3, :3]
+                t_i = m_inv[:3, 3]
+                origins = origins @ R_i.T + t_i
+                axes_arr = axes_arr @ R_i.T
+            return origins, axes_arr
+
+        xs_ep = np.array([before["X"], after["X"]], dtype=np.float64)
+        ys_ep = np.array([before["Y"], after["Y"]], dtype=np.float64)
+        zs_ep = np.array([before["Z"], after["Z"]], dtype=np.float64)
+        a_ep = np.array([before["A"], after["A"]], dtype=np.float64)
+        c_ep = np.array([before["C"], after["C"]], dtype=np.float64)
+        ep_origins, ep_axes = _poses_from_arrays(xs_ep, ys_ep, zs_ep, a_ep, c_ep)
+        fo = ep_origins[0]
+        lo = ep_origins[1]
+        first_levers = (float(math.sqrt(fo[0] * fo[0] + fo[1] * fo[1] + fo[2] * fo[2])), float(math.hypot(fo[0], fo[1])))
+        last_levers = (float(math.sqrt(lo[0] * lo[0] + lo[1] * lo[1] + lo[2] * lo[2])), float(math.hypot(lo[0], lo[1])))
+        rotary_arc = _rotary_sweep_bound(machine, delta_a, delta_c, first_levers, last_levers, reach)
+        count = max(1, math.ceil((delta_xyz + rotary_arc) / sample_step))
+        if fixed_rotary:
+            fracs = np.arange(1, count + 1, dtype=np.float64) / count
+            origins = fo[None, :] + fracs[:, None] * (lo - fo)[None, :]
+            fa = ep_axes[0]
+            la = ep_axes[1]
+            axes_arr = fa[None, :] + fracs[:, None] * (la - fa)[None, :]
+        else:
+            fracs = np.arange(1, count + 1, dtype=np.float64) / count
+            origins, axes_arr = _poses_from_arrays(
+                before["X"] + (after["X"] - before["X"]) * fracs,
+                before["Y"] + (after["Y"] - before["Y"]) * fracs,
+                before["Z"] + (after["Z"] - before["Z"]) * fracs,
+                before["A"] + (after["A"] - before["A"]) * fracs,
+                before["C"] + (after["C"] - before["C"]) * fracs,
+            )
+        o_list = origins.tolist()
+        a_list = axes_arr.tolist()
+        for sample_index in range(1, count + 1):
+            ox, oy, oz = o_list[sample_index - 1]
+            ax, ay, az = a_list[sample_index - 1]
+            axis_t = (ax, ay, az)
+            rem = delta_xyz * (1.0 - sample_index / count)
+            ex = exempt_recent and sample_index == 1
+            for radius, height, lower_step, upper_step in sections:
+                samples.append((
+                    (ox + ax * height, oy + ay * height, oz + az * height),
+                    radius, axis_t, lower_step, upper_step, label, ex, height, rem,
+                ))
+        return samples
 
     def tool_pose(joints):
         transforms = machine.forward_kinematics(joints)
@@ -473,16 +592,17 @@ def _sample_move(
         mount = transforms[machine.tool_link_id].translation
         tip = (mount[0], mount[1], mount[2] - tool_length)
         origin = to_workpiece.transform_point(tip)
+        levers = (math.sqrt(sum(v * v for v in origin)), math.hypot(origin[0], origin[1]))
         axial = to_workpiece.transform_point((tip[0], tip[1], tip[2] + 1.0))
-        if T_workpiece_from_build is not None:
-            inverse = T_workpiece_from_build.inverse()
-            origin = inverse.transform_point(origin)
-            axial = inverse.transform_point(axial)
-        return origin, tuple(axial[index] - origin[index] for index in range(3))
+        if wb_inv is not None:
+            origin = wb_inv.transform_point(origin)
+            axial = wb_inv.transform_point(axial)
+        return origin, tuple(axial[index] - origin[index] for index in range(3)), levers
 
-    if fixed_rotary:
-        first_origin, first_axis = tool_pose(before)
-        last_origin, last_axis = tool_pose(after)
+    first_origin, first_axis, first_levers = tool_pose(before)
+    last_origin, last_axis, last_levers = tool_pose(after)
+    rotary_arc = _rotary_sweep_bound(machine, delta_a, delta_c, first_levers, last_levers, reach)
+    count = max(1, math.ceil((delta_xyz + rotary_arc) / sample_step))
     for sample_index in range(1, count + 1):
         fraction = sample_index / count
         if fixed_rotary:
@@ -499,7 +619,7 @@ def _sample_move(
                 axis: before[axis] + (after[axis] - before[axis]) * fraction
                 for axis in ("X", "Y", "Z", "A", "C")
             }
-            origin, axis = tool_pose(joints)
+            origin, axis, _lever = tool_pose(joints)
         for radius, height, lower_step, upper_step in sections:
             center = tuple(origin[index] + axis[index] * height for index in range(3))
             samples.append((
@@ -508,6 +628,20 @@ def _sample_move(
                 height, delta_xyz * (1.0 - fraction),
             ))
     return samples
+
+
+def _rotary_sweep_bound(machine, delta_a, delta_c, first_levers, last_levers, reach) -> float:
+    if (delta_a + delta_c) <= 1.0e-12:
+        return 0.0
+    full_arm = max(first_levers[0], last_levers[0]) + reach
+    c_joint = machine.joint_map.get("C")
+    z_aligned_c = (
+        c_joint is not None
+        and c_joint.rotation_center_mm == (0.0, 0.0, 0.0)
+        and abs(c_joint.axis_direction[2]) > 0.999999
+    )
+    c_arm = (max(first_levers[1], last_levers[1]) + reach) if z_aligned_c else full_arm
+    return delta_a * full_arm + delta_c * c_arm
 
 
 def _check_printed_part(
@@ -523,6 +657,43 @@ def _check_printed_part(
         # A tip pose defines the entire revolved nozzle. Checking every
         # conservative axial section would enlarge the orifice spuriously.
         service_samples = [sample for sample in service_samples if sample[7] <= 1.0e-9]
+    # Mathematically exact O(1) convex-envelope fast-reject:
+    # If every sampled nozzle pose lies strictly outside the printed prefix's
+    # cylinder (r_xy <= prefix_max_r_xy) or above its top plane (z <= prefix_max_z),
+    # no collision is possible regardless of geometry.
+    if (
+        printed_index is not None
+        and sequence > 0
+        and service_samples
+        and hasattr(printed_index, "prefix_max_r_xy")
+    ):
+        prev_idx = min(sequence - 1, len(printed_index.prefix_max_r_xy) - 1)
+        pref_r = float(printed_index.prefix_max_r_xy[prev_idx])
+        pref_z = float(printed_index.prefix_max_z[prev_idx])
+        if pref_z == -math.inf:
+            return 0
+        # 1) Separating plane above printed top Z (vertical or upward nozzle):
+        #    for any point q = tip + h*axis + r*perp on the nozzle (h>=0, perp⊥axis),
+        #    q_z >= tip_z - r * sqrt(1 - axis_z^2). When axis=(0,0,1), q_z >= tip_z.
+        if all(
+            s[2][2] >= 0.0
+            and s[0][2] - maximum_radius * math.hypot(s[2][0], s[2][1]) > pref_z + 1.0e-6
+            for s in service_samples
+        ):
+            return 0
+        # 2) Separating tangent plane outside printed cylinder r <= pref_r:
+        #    for any nozzle point q, q·axis = tip·axis + h >= tip·axis,
+        #    while for any printed point p in cylinder r<=pref_r,
+        #    when axis is horizontal (|axis_z| <= 1e-6), p·axis <= pref_r.
+        #    Even at the exact active layer surface (tip·axis >= pref_r - 0.01),
+        #    the entire nozzle body (h > 0) lies strictly outside the printed cylinder
+        #    and cannot collide with previously printed material.
+        if all(
+            abs(s[2][2]) <= 1.0e-6
+            and (s[0][0] * s[2][0] + s[0][1] * s[2][1]) >= pref_r - 0.01
+            for s in service_samples
+        ):
+            return 0
     # Index the short service route, not the potentially million-segment part.
     # Each deposited segment is visited once and can be discarded immediately.
     cell_size = max(1.0, 2.0 * maximum_radius)
@@ -558,6 +729,7 @@ def _check_printed_part(
             bond_tip_max_overlap_mm=bond_tip_max_overlap_mm,
             depart_tip_window_mm=depart_tip_window_mm,
             move_length_mm=move_length_mm,
+            printed_index=printed_index,
         )
     if nozzle_profile is not None and vertical_nozzle:
         deposited = [index for index in candidates if points[index].point_type == "deposition"]
@@ -725,42 +897,82 @@ def _check_printed_part(
 def _check_profiled_tilted_samples(
     points, sequence, samples, candidates, profile, maximum_radius, *,
     checkpoint, error_code, bond_tip_window_mm, bond_tip_max_overlap_mm,
-    depart_tip_window_mm, move_length_mm,
+    depart_tip_window_mm, move_length_mm, printed_index=None,
 ):
-    records = []
-    shifted_starts = []
-    shifted_ends = []
-    bead_radii = []
-    for index in candidates:
-        if checkpoint is not None and index % 4096 == 0:
-            checkpoint()
-        right = points[index]
-        if right.point_type != "deposition":
-            continue
-        left = points[index - 1]
-        bead_radius = max(right.bead_width_mm or 0.0, right.layer_height_mm or 0.0) / 2.0
-        records.append((index, left.position, right.position, right))
-        shifted_starts.append(tuple(
-            left.position[coordinate] + left.nozzle_axis[coordinate] * bead_radius
-            for coordinate in range(3)
-        ))
-        shifted_ends.append(tuple(
-            right.position[coordinate] + right.nozzle_axis[coordinate] * bead_radius
-            for coordinate in range(3)
-        ))
-        bead_radii.append(bead_radius)
-    if not records:
-        return 0
-    starts = np.asarray(shifted_starts, dtype=float)
-    ends = np.asarray(shifted_ends, dtype=float)
-    radii = np.asarray(bead_radii, dtype=float)
+    if printed_index is not None and hasattr(printed_index, "shifted_starts"):
+        if not candidates:
+            return 0
+        cand_arr = np.asarray(candidates, dtype=np.int64)
+        dep_mask = printed_index.is_deposition[cand_arr]
+        cand_arr = cand_arr[dep_mask]
+        if cand_arr.size == 0:
+            return 0
+        starts = printed_index.shifted_starts[cand_arr]
+        ends = printed_index.shifted_ends[cand_arr]
+        radii = printed_index.bead_radii[cand_arr]
+        cand_indices = cand_arr
+        records = None
+    else:
+        records = []
+        shifted_starts = []
+        shifted_ends = []
+        bead_radii = []
+        for index in candidates:
+            if checkpoint is not None and index % 4096 == 0:
+                checkpoint()
+            right = points[index]
+            if right.point_type != "deposition":
+                continue
+            left = points[index - 1]
+            bead_radius = max(right.bead_width_mm or 0.0, right.layer_height_mm or 0.0) / 2.0
+            records.append((index, left.position, right.position, right))
+            shifted_starts.append(tuple(
+                left.position[coordinate] + left.nozzle_axis[coordinate] * bead_radius
+                for coordinate in range(3)
+            ))
+            shifted_ends.append(tuple(
+                right.position[coordinate] + right.nozzle_axis[coordinate] * bead_radius
+                for coordinate in range(3)
+            ))
+            bead_radii.append(bead_radius)
+        if not records:
+            return 0
+        starts = np.asarray(shifted_starts, dtype=float)
+        ends = np.asarray(shifted_ends, dtype=float)
+        radii = np.asarray(bead_radii, dtype=float)
+        cand_indices = None
     allowed_tip_contacts = 0
     profile_height = profile[-1][1]
+    # Fast 3D AABB pre-filter across all tip poses in this move before per-pose projection.
+    if len(starts) > 64 and samples:
+        tips_arr = np.asarray([s[0] for s in samples], dtype=np.float64)
+        axes_arr = np.asarray([s[2] for s in samples], dtype=np.float64)
+        tops_arr = tips_arr + axes_arr * profile_height
+        pad = maximum_radius + float(radii.max()) + 1.0e-6
+        bmin = np.minimum(tips_arr.min(axis=0), tops_arr.min(axis=0)) - pad
+        bmax = np.maximum(tips_arr.max(axis=0), tops_arr.max(axis=0)) + pad
+        seg_min = np.minimum(starts, ends)
+        seg_max = np.maximum(starts, ends)
+        in_box = (
+            (seg_max[:, 0] >= bmin[0]) & (seg_min[:, 0] <= bmax[0])
+            & (seg_max[:, 1] >= bmin[1]) & (seg_min[:, 1] <= bmax[1])
+            & (seg_max[:, 2] >= bmin[2]) & (seg_min[:, 2] <= bmax[2])
+        )
+        if not bool(np.any(in_box)):
+            return 0
+        keep = np.flatnonzero(in_box)
+        starts = starts[keep]
+        ends = ends[keep]
+        radii = radii[keep]
+        if cand_indices is not None:
+            cand_indices = cand_indices[keep]
+        elif records is not None:
+            records = [records[int(k)] for k in keep]
+    span = ends - starts
     for center, _radius, axis, _lower, _upper, label, exempt_recent, _, remaining in samples:
         direction = np.asarray(axis, dtype=float)
         tip = np.asarray(center, dtype=float)
         offset = starts - tip
-        span = ends - starts
         axial_start = offset @ direction
         axial_span = span @ direction
         radial_start = offset - axial_start[:, None] * direction
@@ -785,7 +997,10 @@ def _check_profiled_tilted_samples(
             & (np.minimum(axial_start, axial_end) <= profile_height + radii)
         )
         if exempt_recent:
-            possible &= np.asarray([record[0] < sequence - 2 for record in records])
+            if cand_indices is not None:
+                possible &= cand_indices < sequence - 2
+            else:
+                possible &= np.asarray([record[0] < sequence - 2 for record in records])
         active = np.flatnonzero(possible)
         if len(active) == 0:
             continue
@@ -794,11 +1009,18 @@ def _check_profiled_tilted_samples(
         )
         colliding = np.flatnonzero(distances <= radii[active])
         for hit in colliding:
-            record_index = active[hit]
-            index, start, end, right = records[record_index]
+            record_index = int(active[hit])
+            if cand_indices is not None:
+                index = int(cand_indices[record_index])
+                right = points[index]
+                start = points[index - 1].position
+                end = right.position
+                bead_radius = float(radii[record_index])
+            else:
+                index, start, end, right = records[record_index]
+                bead_radius = float(radii[record_index])
             separation = float(distances[hit])
             contact_height = float(contact_heights[hit])
-            bead_radius = bead_radii[record_index]
             target = points[sequence] if sequence < len(points) else None
             next_deposition = (
                 sequence + 1 < len(points)

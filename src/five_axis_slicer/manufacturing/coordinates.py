@@ -105,9 +105,39 @@ def _scale(vector: Vector3, factor: float) -> Vector3:
 
 
 def _matrix_multiply(left: Matrix4, right: Matrix4) -> Matrix4:
-    return tuple(
-        tuple(sum(left[i][k] * right[k][j] for k in range(4)) for j in range(4)) for i in range(4)
-    )  # type: ignore[return-value]
+    """Unrolled 4x4 matrix multiply (~10x faster than nested generator expressions)."""
+    l0, l1, l2, l3 = left
+    r0, r1, r2, r3 = right
+    r00, r01, r02, r03 = r0
+    r10, r11, r12, r13 = r1
+    r20, r21, r22, r23 = r2
+    r30, r31, r32, r33 = r3
+    return (
+        (
+            l0[0] * r00 + l0[1] * r10 + l0[2] * r20 + l0[3] * r30,
+            l0[0] * r01 + l0[1] * r11 + l0[2] * r21 + l0[3] * r31,
+            l0[0] * r02 + l0[1] * r12 + l0[2] * r22 + l0[3] * r32,
+            l0[0] * r03 + l0[1] * r13 + l0[2] * r23 + l0[3] * r33,
+        ),
+        (
+            l1[0] * r00 + l1[1] * r10 + l1[2] * r20 + l1[3] * r30,
+            l1[0] * r01 + l1[1] * r11 + l1[2] * r21 + l1[3] * r31,
+            l1[0] * r02 + l1[1] * r12 + l1[2] * r22 + l1[3] * r32,
+            l1[0] * r03 + l1[1] * r13 + l1[2] * r23 + l1[3] * r33,
+        ),
+        (
+            l2[0] * r00 + l2[1] * r10 + l2[2] * r20 + l2[3] * r30,
+            l2[0] * r01 + l2[1] * r11 + l2[2] * r21 + l2[3] * r31,
+            l2[0] * r02 + l2[1] * r12 + l2[2] * r22 + l2[3] * r32,
+            l2[0] * r03 + l2[1] * r13 + l2[2] * r23 + l2[3] * r33,
+        ),
+        (
+            l3[0] * r00 + l3[1] * r10 + l3[2] * r20 + l3[3] * r30,
+            l3[0] * r01 + l3[1] * r11 + l3[2] * r21 + l3[3] * r31,
+            l3[0] * r02 + l3[1] * r12 + l3[2] * r22 + l3[3] * r32,
+            l3[0] * r03 + l3[1] * r13 + l3[2] * r23 + l3[3] * r33,
+        ),
+    )
 
 
 def _determinant3(rotation: Sequence[Sequence[float]]) -> float:

@@ -6,6 +6,7 @@ import math
 from typing import Mapping
 
 from .bead_geometry import BeadSweep
+from .curve_jet import FullJet
 from .curved_sections import section_envelope
 from .deposition_curve import CurveResolutionError, DepositionCurveSampler
 
@@ -33,12 +34,14 @@ def curved_deposit_cells(sampler: DepositionCurveSampler, start: Mapping[str, fl
                          max_cells: int = 4096) -> tuple[CurvedDepositCell, ...]:
     """The sweep is an approximant; geometry_error bounds the true flow boundary."""
     _validate(widths_mm, heights_mm, material_mm3, geometry_tolerance_mm, max_cells)
+    a, delta = sampler._inputs(start, end, heights_mm, 1, 1, 1)
+    jets: dict[float, FullJet] = {}
     pending = [(0.0, 1.0)]
     accepted = []
     reason = "finite-width error exceeds budget"
     while pending:
         lo, hi = pending.pop()
-        curve = sampler.certify_interval(start, end, heights_mm, lo, hi)
+        curve = sampler.certify_interval_cached(a, delta, heights_mm, lo, hi, jets)
         widths = _values(widths_mm, lo, hi)
         heights = _values(heights_mm, lo, hi)
         try:
@@ -55,7 +58,7 @@ def curved_deposit_cells(sampler: DepositionCurveSampler, start: Mapping[str, fl
             raise CurveResolutionError("curved material cell budget exhausted: "+reason)
         mid = (lo+hi)/2
         if mid in (lo, hi):
-            raise CurveResolutionError("curved material parameter resolution exhausted")
+            raise CurveResolutionError("curved material parameter resolution exhausted: "+reason)
         pending.extend(((mid, hi), (lo, mid)))
     return tuple(sorted(accepted, key=lambda item: item.lo))
 

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
+import pickle
 from queue import Full
 from typing import Any
 
@@ -35,10 +38,18 @@ _history: WorkerHistory | None = None
 
 
 def initialize(job_path: str, budget: int, minimum_span: float,
-               cancel: Any, progress: Any) -> None:
+               cancel: Any, progress: Any,
+               fast_fcl: bool = False, screening: bool = True) -> None:
     global _job, _service, _cancel, _progress, _history
-    _job = load_job(job_path)
-    _service = SimulationService(max_queries_per_pair=budget, minimum_u_span=minimum_span)
+    for env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[env_key] = "1"
+    if str(job_path).endswith(".pkl"):
+        with Path(job_path).open("rb") as fh:
+            _job = pickle.load(fh)  # noqa: S301
+    else:
+        _job = load_job(job_path)
+    _service = SimulationService(max_queries_per_pair=budget, minimum_u_span=minimum_span,
+                                 fast_fcl=fast_fcl, screening=screening)
     _cancel, _progress = cancel, progress
     _history = None
     _progress.cancel_join_thread()

@@ -215,7 +215,11 @@ class _PairCheck:
         if query.classification != "indeterminate" or certificate is None or self.clearance != 0:
             return False
         pair = self._bodies(sample_u)
-        if not certificate(self.start, self.end, hi - lo, pair[self.first], pair[self.second]):
+        certify_at = getattr(certificate, "certify_at", None)
+        ok = (certify_at(self.start, self.end, lo, hi, sample_u, pair[self.first], pair[self.second])
+              if certify_at is not None
+              else certificate(self.start, self.end, hi - lo, pair[self.first], pair[self.second]))
+        if not ok:
             return False
         self._cell(lo, hi, "indeterminate", query.distance_mm, "geometry_uncertainty_interval")
         return True

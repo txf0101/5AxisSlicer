@@ -9,16 +9,15 @@ import math
 from functools import lru_cache
 from typing import Any
 
-import cadquery as cq
 import numpy as np
-from OCP.gp import gp_Trsf
 
 from ..manufacturing.coordinates import RigidTransform
 from ..manufacturing.resources import NozzleProfile
 from .geometry import CollisionBody
 from .material import DepositedBead
-from .rounded_loft import rounded_ruled_solid
-from .overlap_witness import overlap_ball
+from .motion_pose import _fast_rigid, _mul4
+from .nominal_rz_distance import rz_bead_lower_bound, top_patch_annulus_distance
+from .overlap_witness import minimum_witness_radius, overlap_ball
 from .static_collision import CollisionBackend, StaticQuery
 
 DISTANCE_TOLERANCE_MM = 1e-7
@@ -35,15 +34,35 @@ class NominalMaterialBackend:
         self.base, self.nozzle_id = base, nozzle_id
         self.profile, self.bead = profile, bead
         self._solids: tuple[Any, Any] | None = None
+        self._certified_valid = False
 
     def query(self, first: CollisionBody, second: CollisionBody,
               *, clearance_mm: float = 0) -> StaticQuery:
+        fast = self._try_fast(first, second, clearance_mm)
+        if fast is not None:
+            return fast
         coarse = self.base.query(first, second, clearance_mm=clearance_mm)
         if (coarse.classification == "separated" and coarse.distance_mm is not None
                 and coarse.distance_mm > clearance_mm + 2 * coarse.uncertainty_mm):
             return coarse
         if first.instance_id != self.nozzle_id or second.instance_id != self.bead.bead_id:
             return coarse
+        return self._query_solids(first, second, coarse, clearance_mm)
+
+    def _try_fast(self, first: CollisionBody, second: CollisionBody,
+                  clearance_mm: float) -> StaticQuery | None:
+        if (first.instance_id != self.nozzle_id or second.instance_id != self.bead.bead_id
+                or not first.geometry.watertight or not second.geometry.watertight):
+            return None
+        fast, valid = _fast_nominal_query(
+            self.profile, self.bead, first.T_machine_from_body,
+            second.T_machine_from_body, clearance_mm,
+        )
+        self._certified_valid |= valid
+        return fast
+
+    def _query_solids(self, first: CollisionBody, second: CollisionBody,
+                      coarse: StaticQuery, clearance_mm: float) -> StaticQuery:
         try:
             if self._solids is None:
                 self._solids = nozzle_solid(self.profile), rounded_bead_solid(self.bead)
@@ -89,6 +108,8 @@ class NominalMaterialBackend:
 
 @lru_cache(maxsize=32)
 def nozzle_solid(profile: NozzleProfile) -> Any:
+    import cadquery as cq
+
     points = profile.outer_profile_rz_mm
     if not points or points[0][1] != 0:
         raise ValueError("nominal nozzle requires the saved tip-based R-Z profile")
@@ -106,6 +127,9 @@ def nozzle_solid(profile: NozzleProfile) -> Any:
 
 @lru_cache(maxsize=256)
 def rounded_bead_solid(bead: DepositedBead) -> Any:
+    import cadquery as cq
+    from .rounded_loft import rounded_ruled_solid
+
     sweep = bead.sweep
     if sweep is None:
         raise ValueError("legacy bead has no nominal rounded definition")
@@ -139,6 +163,113 @@ def rounded_bead_solid(bead: DepositedBead) -> Any:
 
 
 def moved(shape: Any, transform: RigidTransform) -> Any:
+    import cadquery as cq
+    from OCP.gp import gp_Trsf
+
     native = gp_Trsf()
     native.SetValues(*(value for row in transform.matrix[:3] for value in row))
     return shape.moved(cq.Location(native))
+
+
+def _fast_nominal_query(profile: NozzleProfile, bead: DepositedBead,
+                        world_from_tool: RigidTransform,
+                        world_from_bead: RigidTransform,
+                        clearance_mm: float) -> tuple[StaticQuery | None, bool]:
+    """Certify exact nominal separation or under-tip error-band tangency without OCCT."""
+    sweep = bead.sweep
+    pts = profile.outer_profile_rz_mm
+    if (sweep is None or not math.isfinite(clearance_mm) or clearance_mm < 0
+            or len(pts) < 2 or pts[0][1] != 0 or pts[-1][1] <= 0):
+        return None, False
+    r_bore = profile.orifice_diameter_mm / 2
+    if (any(z < 0 or r < r_bore for r, z in pts)
+            or any(b[1] < a[1] for a, b in zip(pts[:-1], pts[1:]))):
+        return None, False
+    try:
+        return _evaluate_fast_nominal(profile, bead, sweep, world_from_tool,
+                                      world_from_bead, clearance_mm)
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None, False
+
+
+def _inv4(m: Any) -> Any:
+    r00, r01, r02, tx = m[0]
+    r10, r11, r12, ty = m[1]
+    r20, r21, r22, tz = m[2]
+    return (
+        (r00, r10, r20, -(r00 * tx + r10 * ty + r20 * tz)),
+        (r01, r11, r21, -(r01 * tx + r11 * ty + r21 * tz)),
+        (r02, r12, r22, -(r02 * tx + r12 * ty + r22 * tz)),
+        (0.0, 0.0, 0.0, 1.0),
+    )
+
+
+@lru_cache(maxsize=4096)
+def _bead_from_link_matrix(bead: DepositedBead) -> Any:
+    return _inv4(bead.T_link_from_bead().matrix)
+
+
+def _evaluate_fast_nominal(profile: NozzleProfile, bead: DepositedBead, sweep: Any,
+                           world_from_tool: RigidTransform,
+                           world_from_bead: RigidTransform,
+                           clearance_mm: float) -> tuple[StaticQuery | None, bool]:
+    vx = sweep.end_mm[0] - sweep.start_mm[0]
+    vy = sweep.end_mm[1] - sweep.start_mm[1]
+    vz = sweep.end_mm[2] - sweep.start_mm[2]
+    vlen = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if vlen <= 1e-6:
+        return None, False
+    t = (vx / vlen, vy / vlen, vz / vlen)
+    n0, n1 = _unit_vec(sweep.start_normal), _unit_vec(sweep.end_normal)
+    if math.dist(n0, n1) >= 0.2:
+        return None, False
+    l0, l1 = _unit_vec(_cross_vec(n0, t)), _unit_vec(_cross_vec(n1, t))
+    corr = sweep.nominal_width_adjustment()
+    if min(sweep.start_width_mm + corr - sweep.start_height_mm,
+           sweep.end_width_mm + corr - sweep.end_height_mm) < -1e-10:
+        return None, False
+    rmat = _mul4(_mul4(_inv4(world_from_tool.matrix), world_from_bead.matrix),
+                 _bead_from_link_matrix(bead))
+    rel = _fast_rigid(rmat, bead.link_id, world_from_tool.source_frame)
+    uncertainty = bead.curve_error_mm + DISTANCE_TOLERANCE_MM
+    need_sep = max(clearance_mm, 0.0) + uncertainty + 1e-9
+    height = rmat[2][3] + sweep.support_bound(rmat[2][:3], bead.u_start, bead.u_end)
+    r_bore = profile.orifice_diameter_mm / 2
+    d_rz = max(-height, rz_bead_lower_bound(profile, sweep, corr, l0, n0, l1, n1, rel,
+                                            bead.u_start, bead.u_end, need_sep))
+    if d_rz > need_sep:
+        return StaticQuery("separated", d_rz - 1e-9, uncertainty, "nominal_solid_distance"), True
+    if not _cannot_overlap(bead, sweep, corr, vlen, height, clearance_mm):
+        return None, False
+    r_out = max(r_bore, profile.outer_profile_rz_mm[0][0] - 1e-8)
+    r_in = min(r_out, r_bore + 1e-8)
+    d_ann = top_patch_annulus_distance(sweep, corr, l0, n0, l1, n1, rel, rmat[2][:3],
+                                       r_in, r_out, bead.u_start, bead.u_end, uncertainty)
+    if d_ann is None:
+        return None, False
+    return StaticQuery("indeterminate", d_ann, uncertainty, "nominal_curve_annulus_error_band"), True
+
+
+def _cannot_overlap(bead: DepositedBead, sweep: Any, corr: float,
+                    vlen: float, height: float, clearance_mm: float) -> bool:
+    if clearance_mm != 0:
+        return False
+    if bead.curve_error_mm > 0:
+        limit = bead.curve_error_mm + 2.0 * (minimum_witness_radius(OVERLAP_TOLERANCE_MM3)
+                                             + DISTANCE_TOLERANCE_MM)
+        return height + 1e-8 < limit
+    w_bound = max(sweep.start_width_mm, sweep.end_width_mm) + abs(corr) + 1e-6
+    l_bound = vlen * (bead.u_end - bead.u_start) + max(sweep.start_height_mm, sweep.end_height_mm)
+    return max(0.0, height + 1e-9) * w_bound * l_bound < 0.25 * OVERLAP_TOLERANCE_MM3
+
+
+def _unit_vec(v: tuple[float, ...]) -> tuple[float, float, float]:
+    norm = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if not math.isfinite(norm) or norm <= 1e-10:
+        raise ValueError("degenerate section vector")
+    return (v[0] / norm, v[1] / norm, v[2] / norm)
+
+
+def _cross_vec(a: tuple[float, float, float],
+               b: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])

@@ -85,8 +85,10 @@ def plan_machine_operation_transitions(
     old_index = 0
     deposited_radius = 0.0
     group_by_start = {start: end for start, end in groups}
+    time_shift = 0.0
+    just_crossed = False
     while old_index < len(points):
-        if checkpoint is not None and old_index % 512 == 0:
+        if checkpoint is not None and (old_index & 4095) == 0:
             checkpoint()
         if old_index in group_by_start:
             end = group_by_start[old_index]
@@ -123,27 +125,45 @@ def plan_machine_operation_transitions(
                 "safe_approach": len(new_points) - 1,
             }
             old_index = end
+            just_crossed = True
             continue
         index_map[old_index] = len(new_points)
         point = points[old_index]
         old_sample = trajectory.samples[old_index]
         new_points.append(point)
         if point.point_type == "deposition":
-            position = (
+            pos = (
                 point.position if T_workpiece_from_build is None
                 else T_workpiece_from_build.transform_point(point.position)
             )
-            deposited_radius = max(
-                deposited_radius, math.sqrt(sum(value * value for value in position)),
+            r_pt = math.sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2])
+            if r_pt > deposited_radius:
+                deposited_radius = r_pt
+        if just_crossed:
+            _append_sample(
+                new_samples, point, old_sample.joint_positions,
+                machine, trajectory.tool_length_mm,
+                tool_tip_machine_mm=old_sample.tool_tip_machine_mm,
+                singular=old_sample.singular,
+                fk_position_error=old_sample.fk_position_error_mm,
+                fk_orientation_error=old_sample.fk_orientation_error_rad,
             )
-        _append_sample(
-            new_samples, point, old_sample.joint_positions,
-            machine, trajectory.tool_length_mm,
-            tool_tip_machine_mm=old_sample.tool_tip_machine_mm,
-            singular=old_sample.singular,
-            fk_position_error=old_sample.fk_position_error_mm,
-            fk_orientation_error=old_sample.fk_orientation_error_rad,
-        )
+            time_shift = new_samples[-1].time_s - old_sample.time_s
+            just_crossed = False
+        elif time_shift == 0.0:
+            new_samples.append(old_sample)
+        else:
+            new_samples.append(
+                MachineAxisSample(
+                    old_sample.source_point_id,
+                    old_sample.time_s + time_shift,
+                    old_sample.joint_positions,
+                    old_sample.tool_tip_machine_mm,
+                    old_sample.singular,
+                    old_sample.fk_position_error_mm,
+                    old_sample.fk_orientation_error_rad,
+                )
+            )
         old_index += 1
     index_map[len(points)] = len(new_points)
     new_events = []
@@ -158,10 +178,12 @@ def plan_machine_operation_transitions(
                     event_index = event_positions[start].get(event.event_type, event_index)
                     break
         new_events.append(replace(event, context=dict(event.context) | {"sequence_index": event_index}))
-    revised_path = replace(
-        toolpath,
-        toolpath_id=f"{toolpath.toolpath_id}-machine-transition-v1",
-        points=tuple(new_points), events=tuple(new_events),
+    revised_path = GeneratedToolpath.create_trusted(
+        f"{toolpath.toolpath_id}-machine-transition-v1",
+        toolpath.operation_id,
+        toolpath.coordinate_frame,
+        tuple(new_points),
+        tuple(new_events),
     )
     retained_issues = tuple(
         issue for issue in trajectory.issues
@@ -194,6 +216,8 @@ def plan_machine_non_deposition_travels(
     T_workpiece_from_build: RigidTransform | None = None,
     sample_step_mm: float = 0.5,
     checkpoint: Callable[[], None] | None = None,
+    _stats: dict[str, int] | None = None,
+    progress: Callable[[float, str], None] | None = None,
 ) -> tuple[GeneratedToolpath, MachineAxisTrajectory]:
     """Replace colliding same-operation air moves with checked machine hops.
 
@@ -220,13 +244,25 @@ def plan_machine_non_deposition_travels(
     profile = nozzle.outer_profile_rz_mm or ((nozzle.orifice_diameter_mm / 2.0, 0.0),)
     sections = _nozzle_sections(profile)
     radius = max(section[0] for section in sections)
+    if progress is not None:
+        progress(0.02, f"正在构建已沉积路径空间索引（共 {len(points):,} 个点）...")
     printed_index = _PrintedSegmentIndex(toolpath, radius, checkpoint=checkpoint)
+    total_air_moves = sum(
+        1
+        for i in range(1, len(points))
+        if points[i].point_type != "deposition"
+        and points[i - 1].stage_id != "operation-transition"
+        and points[i].stage_id != "operation-transition"
+    )
+    air_checked = 0
+    air_report_step = max(1, total_air_moves // 24)
     new_points: list[ToolpathPoint] = []
     new_samples: list[MachineAxisSample] = []
     index_map: dict[int, int] = {}
     deposited_radius = 0.0
     have_deposition = False
     changed = False
+    allowed_tip_contacts = 0
     for index, point in enumerate(points):
         if checkpoint is not None and index % 128 == 0:
             checkpoint()
@@ -236,107 +272,145 @@ def plan_machine_non_deposition_travels(
             and points[index - 1].stage_id != "operation-transition"
             and point.stage_id != "operation-transition"
         ):
+            air_checked += 1
+            if progress is not None and (air_checked % air_report_step == 0 or air_checked == total_air_moves):
+                progress(
+                    0.08 + 0.90 * (air_checked / max(1, total_air_moves)),
+                    f"空移碰撞校核：{air_checked:,} / {total_air_moves:,} 段（{point.layer_id}）",
+                )
             before = trajectory.samples[index - 1].joint_positions
             after = old_sample.joint_positions
-            travel_length = math.dist(
-                tuple(before[axis] for axis in ("X", "Y", "Z")),
-                tuple(after[axis] for axis in ("X", "Y", "Z")),
-            )
-            samples = _sample_move(
-                before, after, machine, trajectory.tool_length_mm,
-                sections, T_workpiece_from_build, sample_step_mm,
-                label=f"same_operation_direct:{points[index - 1].point_id}->{point.point_id}",
-                exempt_recent=False,
-            )
-            target_tip_bond = (
-                index + 1 < len(points) and points[index + 1].point_type == "deposition"
-            )
-            try:
-                _check_printed_part(
-                    toolpath, index, samples, radius,
-                    checkpoint=checkpoint,
-                    error_code="motion.non_deposition_travel_collision",
-                    bond_tip_window_mm=(
-                        2.0 * nozzle.orifice_diameter_mm if target_tip_bond else 0.0
-                    ),
-                    depart_tip_window_mm=(
-                        2.0 * nozzle.orifice_diameter_mm
-                        if points[index - 1].point_type == "deposition" else 0.0
-                    ),
-                    move_length_mm=travel_length,
-                    bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
-                    nozzle_profile=profile,
-                    printed_index=printed_index,
+            # O(1) exact separating-plane pre-check before expensive _sample_move:
+            # skips thousands of safe moves strictly above printed Z or outside printed cylinder.
+            prev_pt = points[index - 1]
+            la = prev_pt.nozzle_axis
+            ra = point.nozzle_axis
+            pref_idx = index - 1
+            pref_r = float(printed_index.prefix_max_r_xy[pref_idx])
+            pref_z = float(printed_index.prefix_max_z[pref_idx])
+            if (
+                abs(la[0]) <= 1.0e-6 and abs(la[1]) <= 1.0e-6 and la[2] <= -1.0 + 1.0e-6
+                and abs(ra[0]) <= 1.0e-6 and abs(ra[1]) <= 1.0e-6 and ra[2] <= -1.0 + 1.0e-6
+                and prev_pt.position[2] > pref_z + 1.0e-6
+                and point.position[2] > pref_z + 1.0e-6
+            ):
+                pass
+            elif (
+                abs(la[2]) <= 1.0e-6 and abs(ra[2]) <= 1.0e-6
+                and (la[0] * ra[0] + la[1] * ra[1]) >= 0.0
+                and min(
+                    -(prev_pt.position[0] * la[0] + prev_pt.position[1] * la[1]),
+                    -(point.position[0] * ra[0] + point.position[1] * ra[1]),
                 )
-            except ToolChangeCollisionError:
-                local_z = max(before["Z"], after["Z"]) + safe_clearance_mm
+                * math.sqrt(max(0.0, 0.5 * (1.0 + max(-1.0, min(1.0, la[0] * ra[0] + la[1] * ra[1])))))
+                >= pref_r - 0.01
+            ):
+                pass
+            else:
+                travel_length = math.dist(
+                    tuple(before[axis] for axis in ("X", "Y", "Z")),
+                    tuple(after[axis] for axis in ("X", "Y", "Z")),
+                )
+                samples = _sample_move(
+                    before, after, machine, trajectory.tool_length_mm,
+                    sections, T_workpiece_from_build, sample_step_mm,
+                    label=f"same_operation_direct:{prev_pt.point_id}->{point.point_id}",
+                    exempt_recent=False,
+                )
+                target_tip_bond = (
+                    index + 1 < len(points) and points[index + 1].point_type == "deposition"
+                )
                 try:
-                    machine.joint_map["Z"].effective_position(local_z)
-                    route = _find_route(
-                        toolpath, index, before, after, local_z,
-                        machine, nozzle, trajectory.tool_length_mm, sections, radius,
-                        T_workpiece_from_build, sample_step_mm, checkpoint, printed_index,
-                        source_deposition=points[index - 1].point_type == "deposition",
-                        target_tip_bond=target_tip_bond,
-                        route_kind="same_operation_hop",
+                    allowed_tip_contacts += _check_printed_part(
+                        toolpath, index, samples, radius,
+                        checkpoint=checkpoint,
+                        error_code="motion.non_deposition_travel_collision",
+                        bond_tip_window_mm=(
+                            2.0 * nozzle.orifice_diameter_mm if target_tip_bond else 0.0
+                        ),
+                        depart_tip_window_mm=(
+                            2.0 * nozzle.orifice_diameter_mm
+                            if prev_pt.point_type == "deposition" else 0.0
+                        ),
+                        move_length_mm=travel_length,
+                        bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
+                        nozzle_profile=profile,
+                        printed_index=printed_index,
                     )
-                except (OperationTransitionError, ValueError) as local_error:
-                    if (
-                        isinstance(local_error, OperationTransitionError)
-                        and local_error.context["reason"]
-                        == "target nozzle pose intersects previously printed material"
-                    ):
-                        raise OperationTransitionError(
-                            point.point_id, local_error.context["reason"],
-                            context=local_error.context,
-                            code="motion.non_deposition_route_unavailable",
-                        ) from local_error
-                    clearance_z = _conservative_clearance_z(
-                        toolpath, index, machine, nozzle, trajectory.tool_length_mm,
-                        before, after, safe_clearance_mm, deposited_radius,
-                    )
+                except ToolChangeCollisionError:
+                    local_z = max(before["Z"], after["Z"]) + safe_clearance_mm
                     try:
+                        machine.joint_map["Z"].effective_position(local_z)
                         route = _find_route(
-                            toolpath, index, before, after, clearance_z,
+                            toolpath, index, before, after, local_z,
                             machine, nozzle, trajectory.tool_length_mm, sections, radius,
-                            T_workpiece_from_build, sample_step_mm, checkpoint,
-                            printed_index,
-                            source_deposition=points[index - 1].point_type == "deposition",
+                            T_workpiece_from_build, sample_step_mm, checkpoint, printed_index,
+                            source_deposition=prev_pt.point_type == "deposition",
                             target_tip_bond=target_tip_bond,
                             route_kind="same_operation_hop",
                         )
-                    except OperationTransitionError as exc:
+                    except (OperationTransitionError, ValueError) as local_error:
+                        if (
+                            isinstance(local_error, OperationTransitionError)
+                            and local_error.context["reason"]
+                            == "target nozzle pose intersects previously printed material"
+                        ):
+                            raise OperationTransitionError(
+                                point.point_id, local_error.context["reason"],
+                                context=local_error.context,
+                                code="motion.non_deposition_route_unavailable",
+                            ) from local_error
+                        clearance_z = _conservative_clearance_z(
+                            toolpath, index, machine, nozzle, trajectory.tool_length_mm,
+                            before, after, safe_clearance_mm, deposited_radius,
+                        )
+                        try:
+                            route = _find_route(
+                                toolpath, index, before, after, clearance_z,
+                                machine, nozzle, trajectory.tool_length_mm, sections, radius,
+                                T_workpiece_from_build, sample_step_mm, checkpoint,
+                                printed_index,
+                                source_deposition=prev_pt.point_type == "deposition",
+                                target_tip_bond=target_tip_bond,
+                                route_kind="same_operation_hop",
+                            )
+                        except OperationTransitionError as exc:
+                            raise OperationTransitionError(
+                                point.point_id, exc.context["reason"], context=exc.context,
+                                code="motion.non_deposition_route_unavailable",
+                            ) from exc
+                    if not route:
                         raise OperationTransitionError(
-                            point.point_id, exc.context["reason"], context=exc.context,
+                            point.point_id, "empty safe air route",
                             code="motion.non_deposition_route_unavailable",
-                        ) from exc
-                if not route:
-                    raise OperationTransitionError(
-                        point.point_id, "empty safe air route",
-                        code="motion.non_deposition_route_unavailable",
-                    )
-                changed = True
-                index_map[index] = len(new_points)
-                for label, joints in route[:-1]:
-                    route_point = _point_from_machine(
-                        point, f"air-hop-{label}", joints, machine,
-                        trajectory.tool_length_mm, T_workpiece_from_build,
-                    )
-                    new_points.append(route_point)
-                    _append_sample(
-                        new_samples, route_point, joints, machine,
-                        trajectory.tool_length_mm,
-                    )
-        index_map.setdefault(index, len(new_points))
-        new_points.append(point)
-        _append_sample(
-            new_samples, point, old_sample.joint_positions,
-            machine, trajectory.tool_length_mm,
-            tool_tip_machine_mm=old_sample.tool_tip_machine_mm,
-            singular=old_sample.singular,
-            fk_position_error=old_sample.fk_position_error_mm,
-            fk_orientation_error=old_sample.fk_orientation_error_rad,
-        )
+                        )
+                    if not changed:
+                        changed = True
+                        new_points = list(points[:index])
+                        new_samples = list(trajectory.samples[:index])
+                        index_map = {prev_i: prev_i for prev_i in range(index)}
+                    index_map[index] = len(new_points)
+                    for label, joints in route[:-1]:
+                        route_point = _point_from_machine(
+                            point, f"air-hop-{label}", joints, machine,
+                            trajectory.tool_length_mm, T_workpiece_from_build,
+                        )
+                        new_points.append(route_point)
+                        _append_sample(
+                            new_samples, route_point, joints, machine,
+                            trajectory.tool_length_mm,
+                        )
+        if changed:
+            index_map.setdefault(index, len(new_points))
+            new_points.append(point)
+            _append_sample(
+                new_samples, point, old_sample.joint_positions,
+                machine, trajectory.tool_length_mm,
+                tool_tip_machine_mm=old_sample.tool_tip_machine_mm,
+                singular=old_sample.singular,
+                fk_position_error=old_sample.fk_position_error_mm,
+                fk_orientation_error=old_sample.fk_orientation_error_rad,
+            )
         if point.point_type == "deposition":
             have_deposition = True
             position = (
@@ -346,14 +420,20 @@ def plan_machine_non_deposition_travels(
             deposited_radius = max(
                 deposited_radius, math.sqrt(sum(value * value for value in position)),
             )
+    if _stats is not None:
+        _stats["changed"] = 1 if changed else 0
+        _stats["allowed_tip_contacts"] = allowed_tip_contacts
+        if not changed:
+            _stats["printed_index"] = printed_index
     if not changed:
         return toolpath, trajectory
     index_map[len(points)] = len(new_points)
-    revised_path = replace(
-        toolpath,
-        toolpath_id=f"{toolpath.toolpath_id}-machine-air-v1",
-        points=tuple(new_points),
-        events=tuple(replace(
+    revised_path = GeneratedToolpath.create_trusted(
+        f"{toolpath.toolpath_id}-machine-air-v1",
+        toolpath.operation_id,
+        toolpath.coordinate_frame,
+        tuple(new_points),
+        tuple(replace(
             event,
             context=dict(event.context) | {
                 "sequence_index": index_map[int(event.context.get("sequence_index", 0))]

@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import (
     QFormLayout,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,6 +26,7 @@ from PyQt5.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -139,7 +141,15 @@ class TubeSetupPage(QWidget):
         super().__init__(parent)
         self.language = "zh"
         self._common_setup_mode = False
+        self._advanced_cs_mode = False
+        self._step4_slicing_mode = False
         self._local_setup_workbench: str | None = None
+        self._body_layout: QHBoxLayout | None = None
+        self.step4_sidebar_tabs: QTabWidget | None = None
+        self.left_sidebar_tabs: QTabWidget | None = None
+        self.tube_picker: Any | None = None
+        self.craft_panel: Any | None = None
+        self._syncing_step4_controls = False
         self.model: CadModel | None = None
         self.resource_library = resource_library or UserResourceLibrary(
             default_user_resource_library_root()
@@ -183,12 +193,14 @@ class TubeSetupPage(QWidget):
         root.setSpacing(8)
         body = QHBoxLayout()
         body.setSpacing(10)
+        self._body_layout = body
         body.addWidget(self._build_tree_panel())
         body.addWidget(self._build_viewer_panel(), 1)
         body.addWidget(self._build_editor_panel())
         root.addLayout(body, 1)
 
         issue_panel = QFrame()
+        self.issue_panel = issue_panel
         issue_panel.setObjectName("glassPanel")
         issue_layout = QVBoxLayout(issue_panel)
         issue_layout.setContentsMargins(10, 8, 10, 8)
@@ -651,6 +663,7 @@ class TubeSetupPage(QWidget):
             operation_type = self.operation_type_combo.itemData(index)
             self.operation_type_combo.setItemText(index, t(f"operation_type_{operation_type}"))
         tube_operation_ui.retranslate(self, t)
+        self._retranslate_step4_sidebar()
         english = self.language == "en"
         self.tree_panel.setFixedWidth(340)
         self.editor_panel.setFixedWidth(540 if english else 460)
@@ -707,11 +720,440 @@ class TubeSetupPage(QWidget):
     def set_common_setup_mode(self, enabled: bool) -> None:
         self._local_setup_workbench = None
         self._common_setup_mode = bool(enabled)
+        if enabled and self._step4_slicing_mode:
+            self.set_step4_slicing_mode(False)
+        if not enabled:
+            self.set_advanced_cs_mode(False)
         self.operation_type_combo.setVisible(not enabled)
         self.create_operation_button.setVisible(not enabled)
         self._update_page_heading()
 
+    def set_step4_slicing_mode(self, enabled: bool) -> None:
+        """Switch TubeSetupPage into a clean Step 4 slicing layout (or restore full Setup UI).
+
+        第 4 步切片专属极简模式：隐藏重复的树形设置栏、右侧 Setup 面板与空问题栏，
+        左侧挂载“① 几何选区（弯管自动识别）| ② 打印工艺（仿拓竹 5 分类）”双选项卡，
+        让中间 3D 视口最大化展示。
+        """
+        self._step4_slicing_mode = bool(enabled)
+        if self._step4_slicing_mode:
+            self._local_setup_workbench = None
+            self._common_setup_mode = False
+            self._advanced_cs_mode = False
+            tabs = self._ensure_step4_sidebar()
+            self.tree_panel.setVisible(False)
+            self.editor_panel.setVisible(False)
+            self.issue_panel.setVisible(self.issue_list.count() > 0)
+            tabs.setVisible(True)
+            if self.model is not None and self.tube_picker is not None:
+                if getattr(self.tube_picker, "_model", None) is not self.model:
+                    self.tube_picker.set_model(self.model, auto_populate=True)
+                elif self.tube_picker.latest_detection is None:
+                    self.tube_picker.auto_detect_and_apply(highlight=False)
+            self._sync_step4_operation_controls()
+        else:
+            if self.step4_sidebar_tabs is not None:
+                self.step4_sidebar_tabs.setVisible(False)
+            self.tree_panel.setVisible(True)
+            self.editor_panel.setVisible(True)
+            self.issue_panel.setVisible(not self._advanced_cs_mode)
+
+    def _ensure_step4_sidebar(self) -> QTabWidget:
+        if self.step4_sidebar_tabs is not None:
+            return self.step4_sidebar_tabs
+        from .postprocessing.process_gcode import ProcessGCodeSettings
+        from .ux.step_pages import PrintCraftPanel
+        from .ux.tube_picker import TubeGeometryPickerWidget
+
+        tabs = QTabWidget(self)
+        tabs.setMinimumWidth(420)
+        tabs.setMaximumWidth(500)
+
+        geom_scroll = QScrollArea(tabs)
+        geom_scroll.setWidgetResizable(True)
+        geom_scroll.setFrameShape(QFrame.NoFrame)
+        geom_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        geom_inner = QWidget(geom_scroll)
+        geom_lay = QVBoxLayout(geom_inner)
+        geom_lay.setContentsMargins(6, 6, 6, 6)
+        geom_lay.setSpacing(8)
+
+        self.step4_hint_label = QLabel(
+            "本页用于选定五轴弯管的管体、起止参考端面与可选底座基体；"
+            "常规层高、线宽、速度、支撑与风扇请直接点上方【② 打印工艺】选项卡。",
+            geom_inner,
+        )
+        self.step4_hint_label.setWordWrap(True)
+        self.step4_hint_label.setStyleSheet(
+            "background:#F4F6F8;border:1px solid #C6CCD4;color:#2A3138;"
+            "padding:5px 7px;font-size:12px;"
+        )
+        geom_lay.addWidget(self.step4_hint_label)
+
+        self.tube_picker = TubeGeometryPickerWidget(
+            geom_inner,
+            on_selection_changed=self._on_tube_picker_changed,
+            on_highlight_entities=self._highlight_tube_entities,
+        )
+        geom_lay.addWidget(self.tube_picker)
+
+        self.step4_tuning_box = QGroupBox("参考端口与截面微调 (可选)", geom_inner)
+        tuning_lay = QVBoxLayout(self.step4_tuning_box)
+        tuning_lay.setSpacing(6)
+        pick_row = QHBoxLayout()
+        self.step4_pick_entry_btn = QPushButton("3D 重选起始端口", self.step4_tuning_box)
+        self.step4_pick_exit_btn = QPushButton("3D 重选终止端口", self.step4_tuning_box)
+        self.step4_pick_entry_btn.clicked.connect(
+            lambda _c=False: tube_operation_ui.start_pick(self, "entry_port_id")
+        )
+        self.step4_pick_exit_btn.clicked.connect(
+            lambda _c=False: tube_operation_ui.start_pick(self, "exit_port_id")
+        )
+        pick_row.addWidget(self.step4_pick_entry_btn)
+        pick_row.addWidget(self.step4_pick_exit_btn)
+        tuning_lay.addLayout(pick_row)
+
+        wedge_form = QFormLayout()
+        self.step4_wedge_spin = _make_spin(0.1, 90.0, 15.0, 2)
+        self.step4_wedge_spin.setSuffix(" °")
+        self.step4_wedge_spin.valueChanged.connect(self._on_step4_wedge_changed)
+        self.step4_wedge_label = QLabel("最大楔形倾角:", self.step4_tuning_box)
+        wedge_form.addRow(self.step4_wedge_label, self.step4_wedge_spin)
+        tuning_lay.addLayout(wedge_form)
+        geom_lay.addWidget(self.step4_tuning_box)
+
+        self.step4_action_box = QGroupBox("五轴弯管切片与结果", geom_inner)
+        action_lay = QVBoxLayout(self.step4_action_box)
+        action_lay.setSpacing(6)
+        act_grid = QGridLayout()
+        self.step4_generate_button = QPushButton("▶ 生成五轴弯管刀路", self.step4_action_box)
+        self.step4_generate_button.setObjectName("primaryButton")
+        self.step4_cancel_button = QPushButton("取消生成", self.step4_action_box)
+        self.step4_preview_button = QPushButton("3D 预览刀路", self.step4_action_box)
+        self.step4_export_button = QPushButton("导出结果包", self.step4_action_box)
+        self.step4_simulation_button = QPushButton("运动仿真与碰撞检查", self.step4_action_box)
+        self.step4_simulation_button.setObjectName("primaryButton")
+        self.step4_generate_button.clicked.connect(self._step4_generate_clicked)
+        self.step4_cancel_button.clicked.connect(lambda _c=False: tube_operation_ui.cancel(self))
+        self.step4_preview_button.clicked.connect(lambda _c=False: tube_operation_ui.preview(self))
+        self.step4_export_button.clicked.connect(lambda _c=False: tube_operation_ui.export(self))
+        self.step4_simulation_button.clicked.connect(
+            lambda _c=False: self.simulation_requested.emit(self._selected_operation_id or "")
+        )
+        act_grid.addWidget(self.step4_generate_button, 0, 0)
+        act_grid.addWidget(self.step4_cancel_button, 0, 1)
+        act_grid.addWidget(self.step4_preview_button, 1, 0)
+        act_grid.addWidget(self.step4_export_button, 1, 1)
+        act_grid.addWidget(self.step4_simulation_button, 2, 0, 1, 2)
+        action_lay.addLayout(act_grid)
+
+        self.step4_status_label = QLabel("", self.step4_action_box)
+        self.step4_status_label.setWordWrap(True)
+        action_lay.addWidget(self.step4_status_label)
+        geom_lay.addWidget(self.step4_action_box)
+        geom_lay.addStretch(1)
+        geom_scroll.setWidget(geom_inner)
+
+        win = self.window() if hasattr(self, "window") else None
+        cur_settings = (
+            getattr(win, "process_gcode_settings", None)
+            if win is not None
+            else None
+        ) or ProcessGCodeSettings()
+        self.craft_panel = PrintCraftPanel(
+            tabs,
+            cur_settings,
+            self.language,
+            on_changed=self._on_craft_panel_changed,
+        )
+        tabs.addTab(geom_scroll, "① 几何选区")
+        tabs.addTab(self.craft_panel, "② 打印工艺")
+        tabs.setCurrentIndex(0)
+        if self._body_layout is not None:
+            self._body_layout.insertWidget(0, tabs, 0)
+        self.step4_sidebar_tabs = tabs
+        self.left_sidebar_tabs = tabs
+        self._retranslate_step4_sidebar()
+        return tabs
+
+    def _retranslate_step4_sidebar(self) -> None:
+        tabs = getattr(self, "step4_sidebar_tabs", None)
+        if tabs is None:
+            return
+        is_en = self.language == "en"
+        tabs.setTabText(0, "① Geometry" if is_en else "① 几何选区")
+        tabs.setTabText(1, "② Print Process" if is_en else "② 打印工艺")
+        if hasattr(self, "step4_hint_label"):
+            self.step4_hint_label.setText(
+                "Select the tube body, entry/exit reference ports, and optional flange base here; "
+                "switch to [② Print Process] above for layer height, line width, speed, and cooling."
+                if is_en
+                else "本页用于选定五轴弯管的管体、起止参考端面与可选底座基体；"
+                "常规层高、线宽、速度、支撑与风扇请直接点上方【② 打印工艺】选项卡。"
+            )
+        if hasattr(self, "tube_picker") and self.tube_picker is not None:
+            self.tube_picker.set_language(self.language)
+        if hasattr(self, "craft_panel") and self.craft_panel is not None:
+            self.craft_panel.set_language(self.language)
+        if hasattr(self, "step4_tuning_box"):
+            self.step4_tuning_box.setTitle(
+                "Reference Ports & Section Tuning (Optional)" if is_en else "参考端口与截面微调 (可选)"
+            )
+        if hasattr(self, "step4_pick_entry_btn"):
+            self.step4_pick_entry_btn.setText("3D Pick Entry Port" if is_en else "3D 重选起始端口")
+        if hasattr(self, "step4_pick_exit_btn"):
+            self.step4_pick_exit_btn.setText("3D Pick Exit Port" if is_en else "3D 重选终止端口")
+        if hasattr(self, "step4_wedge_label"):
+            self.step4_wedge_label.setText("Max Wedge Angle:" if is_en else "最大楔形倾角:")
+        if hasattr(self, "step4_action_box"):
+            self.step4_action_box.setTitle("5-Axis Tube Slicing & Results" if is_en else "五轴弯管切片与结果")
+        if hasattr(self, "step4_generate_button"):
+            self.step4_generate_button.setText("▶ Generate Tube Toolpath" if is_en else "▶ 生成五轴弯管刀路")
+        if hasattr(self, "step4_cancel_button"):
+            self.step4_cancel_button.setText("Cancel" if is_en else "取消生成")
+        if hasattr(self, "step4_preview_button"):
+            self.step4_preview_button.setText("3D Preview" if is_en else "3D 预览刀路")
+        if hasattr(self, "step4_export_button"):
+            self.step4_export_button.setText("Export Bundle" if is_en else "导出结果包")
+        if hasattr(self, "step4_simulation_button"):
+            self.step4_simulation_button.setText("Motion Simulation & Collision" if is_en else "运动仿真与碰撞检查")
+
+    def _highlight_tube_entities(
+        self,
+        body_ids: list[str],
+        face_ids: list[str],
+        edge_ids: list[str],
+    ) -> None:
+        if hasattr(self.viewer, "set_selection"):
+            self.viewer.set_selection(
+                body_ids=body_ids,
+                face_ids=face_ids,
+                edge_ids=edge_ids,
+                vertex_ids=[],
+            )
+
+    def _on_tube_picker_changed(
+        self,
+        detection: Any,
+        strategy: str,
+        include_planar_base: bool,
+    ) -> None:
+        if self._syncing_step4_controls:
+            return
+        self.auto_prepare_for_slice(
+            detection=detection,
+            operation_type=strategy,
+            include_planar_base=include_planar_base,
+        )
+
+    def _on_step4_wedge_changed(self, value: float) -> None:
+        if self._syncing_step4_controls:
+            return
+        spin = self._operation_parameter_spins.get("max_wedge_angle_deg")
+        if spin is not None:
+            spin.setValue(float(value))
+            if self._selected_operation_id is not None and not self._operation_apply_failed:
+                tube_operation_ui.apply(self)
+
+    def _on_craft_panel_changed(self, settings: Any, vals: dict[str, float]) -> None:
+        win = self.window() if hasattr(self, "window") else None
+        if win is not None and hasattr(win, "process_gcode_settings"):
+            win.process_gcode_settings = settings
+        if self._syncing_step4_controls:
+            return
+        self._apply_craft_values_to_spins(vals)
+        if self._selected_operation_id is not None and self.controller.operations:
+            tube_operation_ui.apply(self)
+
+    def _apply_craft_values_to_spins(self, vals: dict[str, float]) -> None:
+        mapping = (
+            ("layer_height_mm", "layer_height_mm"),
+            ("bead_width_mm", "bead_width_mm"),
+            ("feedrate_mm_min", "deposition_feedrate_mm_min"),
+            ("travel_feedrate_mm_min", "travel_feedrate_mm_min"),
+        )
+        for src_key, dst_key in mapping:
+            if src_key in vals and dst_key in self._operation_parameter_spins:
+                self._operation_parameter_spins[dst_key].setValue(float(vals[src_key]))
+        bead_w = vals.get("bead_width_mm")
+        if bead_w is not None and hasattr(self, "operation_maximum_pass_spacing_mm"):
+            if self.operation_maximum_pass_spacing_mm.value() > float(bead_w):
+                self.operation_maximum_pass_spacing_mm.setValue(float(bead_w))
+
+    def _step4_generate_clicked(self) -> None:
+        if self.auto_prepare_for_slice():
+            tube_operation_ui.generate(self)
+
+    def _sync_step4_operation_controls(self) -> None:
+        if self.step4_sidebar_tabs is None:
+            return
+        self.step4_generate_button.setEnabled(self.operation_generate_button.isEnabled())
+        self.step4_cancel_button.setEnabled(self.operation_cancel_button.isEnabled())
+        self.step4_preview_button.setEnabled(self.operation_preview_button.isEnabled())
+        self.step4_export_button.setEnabled(self.operation_export_button.isEnabled())
+        self.step4_simulation_button.setEnabled(self.operation_simulation_button.isEnabled())
+        self.step4_status_label.setText(self.operation_generation_status.text())
+        wedge_spin = self._operation_parameter_spins.get("max_wedge_angle_deg")
+        if wedge_spin is not None and hasattr(self, "step4_wedge_spin"):
+            self._syncing_step4_controls = True
+            try:
+                self.step4_wedge_spin.setValue(float(wedge_spin.value()))
+            finally:
+                self._syncing_step4_controls = False
+
+    def auto_prepare_for_slice(
+        self,
+        *,
+        detection: Any | None = None,
+        operation_type: str | None = None,
+        include_planar_base: bool | None = None,
+    ) -> bool:
+        """Create/update and apply the Tube operation from TubeGeometryPickerWidget in one step.
+
+        一键准备弯管切片操作：自动补齐/选中操作、填入识别出的管体/端面/基体与工艺参数并立即应用，
+        确保点击右上角【▶ 开始切片】即可一步生成五轴弯管刀路。
+        """
+        if self.model is None:
+            return False
+        from .ux.tube_picker import detect_tube_geometry
+
+        if detection is None:
+            if self.tube_picker is not None:
+                if getattr(self.tube_picker, "_model", None) is not self.model:
+                    self.tube_picker.set_model(self.model, auto_populate=False)
+                detection = self.tube_picker.latest_detection
+                if detection is None:
+                    detection = detect_tube_geometry(self.model)
+            else:
+                detection = detect_tube_geometry(self.model)
+        if detection is None:
+            return False
+
+        target_type = (
+            operation_type
+            or (
+                self.tube_picker.selected_strategy()
+                if self.tube_picker is not None
+                else detection.recommended_operation_type
+            )
+            or "tube_buildup"
+        )
+        if include_planar_base is None:
+            include_planar_base = (
+                self.tube_picker.include_planar_base()
+                if self.tube_picker is not None
+                else (detection.substrate_body_id is not None)
+            )
+
+        # Find or create an operation of target_type.
+        existing = next(
+            (op for op in self.controller.operations if op.operation_type == target_type),
+            None,
+        )
+        if existing is None and self.controller.can_create_operation:
+            idx = self.operation_type_combo.findData(target_type)
+            if idx >= 0:
+                self.operation_type_combo.setCurrentIndex(idx)
+            self._execute_command("create_operation", operation_type=target_type)
+            existing = next(
+                (op for op in reversed(self.controller.operations) if op.operation_type == target_type),
+                None,
+            )
+        if existing is None and self.controller.operations:
+            existing = self.controller.operations[0]
+        if existing is None:
+            return False
+
+        self._selected_operation_id = existing.operation_id
+        self._selected_operation_type = existing.operation_type
+        self.select_setup_node(f"operation:{existing.operation_id}")
+        tube_operation_ui.populate_editor(self, existing.operation_id)
+
+        self._syncing_step4_controls = True
+        try:
+            role_values = {
+                "tube_body_id": detection.tube_body_id,
+                "entry_port_id": detection.entry_port_id,
+                "exit_port_id": detection.exit_port_id,
+                "substrate_body_id": detection.substrate_body_id,
+            }
+            for key, value in role_values.items():
+                combo = self._operation_geometry_combos.get(key)
+                if combo is None or not value:
+                    continue
+                combo.blockSignals(True)
+                idx = combo.findData(value)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+
+            if existing.operation_type == "tube_buildup":
+                self.operation_include_planar_base.setChecked(
+                    bool(include_planar_base and detection.substrate_body_id)
+                )
+                before_idx = self.operation_base_order.findData("before_tube")
+                if before_idx >= 0:
+                    self.operation_base_order.setCurrentIndex(before_idx)
+
+            if self.craft_panel is not None:
+                self._apply_craft_values_to_spins(
+                    {
+                        "layer_height_mm": self.craft_panel.layer_h_spin.value(),
+                        "bead_width_mm": self.craft_panel.bead_w_spin.value(),
+                        "feedrate_mm_min": self.craft_panel.print_speed_spin.value() * 60.0,
+                        "travel_feedrate_mm_min": self.craft_panel.travel_speed_spin.value() * 60.0,
+                    }
+                )
+        finally:
+            self._syncing_step4_controls = False
+
+        tube_operation_ui.apply(self)
+        self._sync_step4_operation_controls()
+        return not self._operation_apply_failed
+
+    def set_advanced_cs_mode(self, enabled: bool) -> None:
+        """Trim redundant buttons, non-CS tree nodes, and noise when opened from Step 3 Advanced CS.
+        从第 3 步“高级 3D 拾取坐标系”进入时，精简冗余按钮/非坐标树节点/底部噪音，仅保留左上角返回与坐标系拾取。
+        """
+        self._advanced_cs_mode = bool(enabled)
+        show_full = not self._advanced_cs_mode
+        for w in (
+            self.open_button,
+            self.update_source_button,
+            self.save_button,
+            self.coordinate_status,
+            self.setup_status,
+            self.issue_panel,
+            getattr(self, "path_display_combo", None),
+        ):
+            if w is not None:
+                w.setVisible(show_full)
+        if self._advanced_cs_mode:
+            self.back_button.setText(
+                "← Back to 3. Coordinates" if self.language == "en" else "← 返回：3. 坐标系装夹"
+            )
+            self.title_label.setText(
+                "Advanced 3D Coordinate Picker" if self.language == "en" else "高级 3D 坐标系拾取"
+            )
+            self.subtitle_label.setText(
+                "Pick origin/axes on the 3D model, click Apply on the right, then return."
+                if self.language == "en"
+                else "在中间 3D 模型上拾取原点与方向，点右侧【应用】后点上方按钮返回。"
+            )
+        else:
+            self.back_button.setText(self._t("back"))
+            self._update_page_heading()
+        self._apply_advanced_cs_tree_filter()
+
+    def _apply_advanced_cs_tree_filter(self) -> None:
+        hide_nodes = {"model", "part", "machine", "nozzle", "material"}
+        for key, item in self._tree_items.items():
+            if key in hide_nodes:
+                item.setHidden(self._advanced_cs_mode)
+
     def set_local_setup_mode(self, workbench: str) -> None:
+        if self._step4_slicing_mode:
+            self.set_step4_slicing_mode(False)
         self._local_setup_workbench = workbench
         self._common_setup_mode = True
         self.operation_type_combo.setVisible(False)
@@ -750,6 +1192,11 @@ class TubeSetupPage(QWidget):
             self.viewer.load_model(model)
         self._populate_part_table()
         self._populate_coordinate_candidates()
+        if self.tube_picker is not None:
+            self.tube_picker.set_model(
+                model,
+                auto_populate=self._step4_slicing_mode and not self.controller.operations,
+            )
         self.set_view_mode("model")
         self.refresh()
 
@@ -787,6 +1234,11 @@ class TubeSetupPage(QWidget):
         _sync_material_editor(self)
         self._populate_part_table()
         self._populate_coordinate_candidates()
+        if self.tube_picker is not None:
+            self.tube_picker.set_model(
+                model,
+                auto_populate=self._step4_slicing_mode and not self.controller.operations,
+            )
         self.refresh()
 
         # Tree rebuilding blocks selection signals; explicitly bind the new editor state.
@@ -824,6 +1276,7 @@ class TubeSetupPage(QWidget):
         project.addChild(setup)
         if self._local_setup_workbench is None:
             project.addChild(operations)
+            operations.setHidden(self._common_setup_mode)
         self._tree_items["model"] = model
         for node in _NODE_ORDER:
             item = QTreeWidgetItem((self._t(node),))
@@ -838,9 +1291,8 @@ class TubeSetupPage(QWidget):
                 operations.addChild(item)
                 self._tree_items[operation_node] = item
             self._tree_items[OPERATION_NODE] = operations
-        project.setExpanded(True)
-        setup.setExpanded(True)
-        operations.setExpanded(True)
+        project.setExpanded(True); setup.setExpanded(True); operations.setExpanded(True)
+        self._apply_advanced_cs_tree_filter()
         selected = (
             selected
             if isinstance(selected, str)
@@ -867,6 +1319,9 @@ class TubeSetupPage(QWidget):
             self.language,
         )
         self._refresh_overlays()
+        if self._step4_slicing_mode:
+            self.issue_panel.setVisible(self.issue_list.count() > 0)
+            self._sync_step4_operation_controls()
         self.state_changed.emit(self.controller.state_json())
 
     def activate_selected_editor(self) -> None:

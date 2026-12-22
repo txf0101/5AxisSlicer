@@ -67,6 +67,7 @@ def generate_solid_fill_product_path(
     *,
     T_build_from_source: RigidTransform,
     cancelled: CancelCheck | None = None,
+    progress: Callable[[float, str], None] | None = None,
 ) -> tuple[SolidFillPlan, GeneratedToolpath]:
     """Generate any persisted solid-fill operation through one domain entry point."""
 
@@ -127,11 +128,14 @@ def generate_solid_fill_product_path(
                 metric_across_samples=parameters.metric_across_samples,
                 metric_along_samples=parameters.metric_along_samples,
                 surface_growth_strategy=parameters.surface_growth_strategy,
+                growth_order=parameters.growth_order,
             ),
             cancelled=cancelled,
         )
     elif isinstance(geometry, RadialSolidGeometrySelection):
         _require_source_z_axis(geometry)
+        has_sub = geometry.substrate_body is not None
+        blade_scale = 0.72 if has_sub else 0.94
         raw_paths, audit = generate_radial_solid_fill(
             model,
             tuple(
@@ -153,8 +157,18 @@ def generate_solid_fill_product_path(
                 retract_length_mm=parameters.retract_length_mm,
                 sample_segments=parameters.sample_segments,
                 face_metric_samples=parameters.face_metric_samples,
+                blade_order=(
+                    "blade_sequential"
+                    if parameters.growth_order == "body_sequential"
+                    else "layer_synchronous"
+                ),
             ),
             cancelled=cancelled,
+            progress=(
+                None
+                if progress is None
+                else lambda f, msg: progress(f * blade_scale, msg)
+            ),
         )
     else:  # pragma: no cover - guarded by the operation contract
         raise ValueError(f"unsupported solid-fill geometry: {type(geometry).__name__}")
@@ -162,6 +176,8 @@ def generate_solid_fill_product_path(
     _checkpoint(cancelled)
     substrate = geometry.substrate_body
     if substrate is not None:
+        if progress is not None:
+            progress(0.75, f"中心基体/轮毂 {substrate.object_id}：正在生成分层打印路径...")
         base_path = generate_substrate_toolpath(
             model,
             substrate.object_id,
@@ -172,9 +188,12 @@ def generate_solid_fill_product_path(
                 deposition_feedrate_mm_min=parameters.deposition_feedrate_mm_min,
                 travel_feedrate_mm_min=parameters.travel_feedrate_mm_min,
                 retract_length_mm=parameters.retract_length_mm,
+                z_hop_mm=max(0.4, 2.0 * parameters.layer_height_mm),
             ),
         )
         raw_paths = (base_path, *raw_paths)
+    if progress is not None:
+        progress(0.95, "正在合并基体与特征刀路并应用坐标系变换...")
     source_ids = tuple(path.toolpath_id for path in raw_paths)
     source_path = _combine_operation_paths(operation.operation_id, raw_paths, parameters)
     toolpath = transform_toolpath(source_path, T_build_from_source)

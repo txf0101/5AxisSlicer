@@ -40,7 +40,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("job", type=Path)
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--clearance-mm", type=float, default=0.0)
-    run.add_argument("--workers", type=int, default=1)
+    run.add_argument("--workers", type=int, default=0,
+                     help="Worker processes (0 = auto hardware-adaptive multi-core)")
     run.add_argument("--chunks", type=int)
     run.add_argument("--checkpoints", type=Path)
     commands.add_parser("inspect").add_argument("output", type=Path)

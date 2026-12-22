@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .manufacturing.setup import ManufacturingSetup
+from .ux import CollapsibleSection
 
 
 _NODES = (
@@ -73,12 +74,15 @@ def draft_setup_prompt(parent: QWidget, language: str, *, saving: bool = False) 
     return prompt
 
 
-def _resource_label(snapshot: object | None, missing: str) -> str:
+def _resource_label(snapshot: object | None, missing: str, language: str = "zh") -> str:
     if snapshot is None:
         return missing
     payload = getattr(snapshot, "payload", {})
     name = payload.get("display_name") or payload.get("name") if hasattr(payload, "get") else None
     readable = str(name or getattr(snapshot, "resource_id", "")).split("\ufffd", 1)[0].strip()
+    if " / " in readable:
+        left, right = readable.split(" / ", 1)
+        readable = right.strip() if language == "en" else left.strip()
     return readable or str(getattr(snapshot, "resource_id", missing))
 
 
@@ -97,8 +101,8 @@ class WorkbenchSetupPanel(QScrollArea):
         self.key = key
         self._edit_node = edit_node
         self.setObjectName(f"{key}SetupPanel")
-        self.setMinimumWidth(230)
-        self.setMaximumWidth(270)
+        self.setMinimumWidth(190)
+        self.setMaximumWidth(220)
         self.setFrameShape(QFrame.NoFrame)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -115,7 +119,8 @@ class WorkbenchSetupPanel(QScrollArea):
         self.resources.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.nodes = QListWidget()
         self.nodes.setObjectName(f"{key}SetupNodes")
-        self.nodes.setMinimumHeight(225)
+        self.nodes.setMinimumHeight(176)
+        self.nodes.setMaximumHeight(196)
         for node, label in _NODES:
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, node)
@@ -137,18 +142,12 @@ class WorkbenchSetupPanel(QScrollArea):
         self.note = QLabel()
         self.note.setWordWrap(True)
         self.note.setObjectName("mutedText")
-        for widget in (
-            self.title,
-            self.scope,
-            self.resources,
-            self.nodes,
-            self.copy_button,
-            self.save_local_button,
-            self.use_common_button,
-            self.publish_button,
-            self.note,
-        ):
+        for widget in (self.title, self.scope, self.resources, self.nodes):
             layout.addWidget(widget)
+        self.sync_section = CollapsibleSection("设置同步 / 副本管理", "Setup Sync & Copy", content)
+        for widget in (self.copy_button, self.save_local_button, self.use_common_button, self.publish_button, self.note):
+            self.sync_section.add_widget(widget)
+        layout.addWidget(self.sync_section)
         layout.addStretch(1)
         self.setWidget(content)
         self.set_language("zh")
@@ -173,6 +172,7 @@ class WorkbenchSetupPanel(QScrollArea):
             if zh
             else "Open a node to edit the active Setup. Save Project keeps local settings."
         )
+        self.sync_section.set_language(language)
         for index, (node, label) in enumerate(_NODES):
             item = self.nodes.item(index)
             if item is not None:
@@ -188,7 +188,7 @@ class WorkbenchSetupPanel(QScrollArea):
         missing = "未设置" if language != "en" else "Not set"
         self.resources.setText(
             "\n".join(
-                f"{label}: {_resource_label(snapshot, missing)}"
+                f"{label}: {_resource_label(snapshot, missing, language)}"
                 for label, snapshot in (
                     ("机床 / Machine" if language != "en" else "Machine", setup.machine),
                     ("喷嘴 / Nozzle" if language != "en" else "Nozzle", setup.nozzle),

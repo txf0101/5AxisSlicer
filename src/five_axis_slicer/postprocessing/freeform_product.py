@@ -240,8 +240,20 @@ def generate_freeform_product(
     source_path: str | Path | None = None,
     cancelled: CancelCheck | None = None,
     thermal_parameters: ThermalProgramParameters | None = None,
+    progress: Callable[[int, str, str], None] | None = None,
 ) -> FreeformProductResult:
+    def _report(pct: int, stage: str, detail: str = "") -> None:
+        if progress is not None:
+            progress(pct, stage, detail)
+
     _checkpoint(cancelled)
+    STAGE_1 = "⚙ [1/5] 几何分层与刀路生成"
+    STAGE_2 = "⚙ [2/5] 五轴运动学求解 (XYZAC)"
+    STAGE_3 = "⚙ [3/5] 空移规划与防碰撞校核"
+    STAGE_4 = "⚙ [4/5] G-code 编译与回读校验"
+    STAGE_5 = "⚙ [5/5] 3D 刀路预览与校验报告"
+
+    _report(10, STAGE_1, "准备读取实体与曲面边界...")
     plan: FreeformPlan | SolidFillPlan
     toolpath: GeneratedToolpath
     if operation.operation_type in SOLID_FILL_OPERATION_TYPES:
@@ -250,6 +262,7 @@ def generate_freeform_product(
             operation,
             T_build_from_source=T_build_from_source,
             cancelled=cancelled,
+            progress=lambda frac, detail: _report(10 + int(frac * 32), STAGE_1, detail),
         )
         plan = solid_plan
     else:
@@ -257,7 +270,13 @@ def generate_freeform_product(
             model, operation, T_build_from_source=T_build_from_source, cancelled=cancelled
         )
         plan = freeform_plan
+        _report(26, STAGE_1, f"正在沿 {len(freeform_plan.paths)} 条导引曲线生成五轴刀路...")
         toolpath = generate_freeform_toolpath(freeform_plan, operation, cancelled=cancelled)
+    _report(
+        42,
+        STAGE_2,
+        f"共 {len(toolpath.points):,} 个刀路点，正在批量解算 A/C 旋转轴与 XYZ 线性轴...",
+    )
     trajectory = solve_xyzac_trajectory(
         toolpath,
         machine,
@@ -266,6 +285,7 @@ def generate_freeform_product(
         checkpoint=lambda: _checkpoint(cancelled),
     )
     _checkpoint(cancelled)
+    _report(56, STAGE_3, "正在规划工序间安全过渡路径（基体 → 特征）...")
     transition_error: ValueError | None = None
     try:
         toolpath, trajectory = plan_machine_operation_transitions(
@@ -280,6 +300,7 @@ def generate_freeform_product(
     except ValueError as exc:
         transition_error = exc
     travel_error: ValueError | None = None
+    travel_stats: dict[str, Any] = {}
     if transition_error is None:
         try:
             toolpath, trajectory = plan_machine_non_deposition_travels(
@@ -290,6 +311,8 @@ def generate_freeform_product(
                 ),
                 T_workpiece_from_build=T_workpiece_from_build,
                 checkpoint=lambda: _checkpoint(cancelled),
+                _stats=travel_stats,
+                progress=lambda frac, detail: _report(58 + int(frac * 16), STAGE_3, detail),
             )
         except ValueError as exc:
             travel_error = exc
@@ -311,26 +334,31 @@ def generate_freeform_product(
                 toolpath, trajectory, machine, nozzle,
                 T_workpiece_from_build=T_workpiece_from_build,
                 checkpoint=lambda: _checkpoint(cancelled),
+                _printed_index=travel_stats.get("printed_index"),
             )
         except ValueError as exc:
             transition_error = exc
     travel_tip_contacts = 0
     if transition_error is None and travel_error is None:
-        try:
-            _, travel_tip_contacts = check_non_deposition_travel_safety(
-                toolpath, trajectory, machine, nozzle,
-                T_workpiece_from_build=T_workpiece_from_build,
-                checkpoint=lambda: _checkpoint(cancelled),
-            )
-        except ValueError as exc:
-            travel_error = exc
+        if travel_stats and not travel_stats.get("changed", 1):
+            travel_tip_contacts = int(travel_stats.get("allowed_tip_contacts", 0))
+        else:
+            try:
+                _, travel_tip_contacts = check_non_deposition_travel_safety(
+                    toolpath, trajectory, machine, nozzle,
+                    T_workpiece_from_build=T_workpiece_from_build,
+                    checkpoint=lambda: _checkpoint(cancelled),
+                )
+            except ValueError as exc:
+                travel_error = exc
+    _report(75, STAGE_3, f"正在校核沉积阶段喷嘴本体干涉 IPW（共 {len(toolpath.points):,} 点）...")
     validation = _validate(
         plan, toolpath, trajectory, operation, controller,
         service_plan=service_plan, service_error=service_error,
-        transition_error=transition_error,
-        travel_error=travel_error,
-        transition_tip_contacts=transition_tip_contacts,
-        travel_tip_contacts=travel_tip_contacts,
+        transition_error=transition_error, travel_error=travel_error,
+        transition_tip_contacts=transition_tip_contacts, travel_tip_contacts=travel_tip_contacts,
+        deposition_ipw_issues=_deposition_ipw_issues(
+            toolpath, nozzle, transition_error, travel_error, cancelled),
     )
     manifest = GeneratedResultManifest(
         f"{toolpath.toolpath_id}-result-v1",
@@ -358,27 +386,28 @@ def generate_freeform_product(
             ),
             thermal_parameters,
         )
+    _report(80, STAGE_4, f"开始编码 G-code（共 {len(toolpath.points):,} 点）...")
     motion_gcode = postprocess_own_ac(
         toolpath, trajectory, machine, nozzle, controller,
         checkpoint=lambda: _checkpoint(cancelled),
         service_plan=service_plan,
-    )
-    readback = readback_own_ac(
-        motion_gcode, toolpath, trajectory, machine, nozzle, controller,
-        checkpoint=lambda: _checkpoint(cancelled),
-        service_plan=service_plan,
+        progress=lambda frac, detail: _report(80 + int(frac * 8), STAGE_4, detail),
     )
     gcode = motion_gcode
+    checked_motion_gcode = motion_gcode
     if thermal_parameters is not None:
         gcode = wrap_thermal_program(motion_gcode, thermal_parameters)
         recovered = unwrap_checked_thermal_program(gcode, thermal_parameters)
         if recovered != motion_gcode:
             raise ValueError("thermal wrapper changed the checked motion program")
-        readback = readback_own_ac(
-            recovered, toolpath, trajectory, machine, nozzle, controller,
-            checkpoint=lambda: _checkpoint(cancelled),
-            service_plan=service_plan,
-        )
+        checked_motion_gcode = recovered
+    _report(89, STAGE_4, "正在执行 G-code 回读一致性校验...")
+    readback = readback_own_ac(
+        checked_motion_gcode, toolpath, trajectory, machine, nozzle, controller,
+        checkpoint=lambda: _checkpoint(cancelled),
+        service_plan=service_plan,
+        progress=lambda frac, detail: _report(89 + int(frac * 6), STAGE_4, detail),
+    )
     if not readback.passed:
         manifest = replace(
             manifest,
@@ -386,27 +415,21 @@ def generate_freeform_product(
             ready_for_export=False,
             issues=(*manifest.issues, "freeform.gcode_readback_failed"),
         )
+    _report(96, STAGE_5, f"正在构建 GPU 刀路预览缓冲（{len(toolpath.points):,} 点）...")
     return FreeformProductResult(
-        plan,
-        toolpath,
-        trajectory,
-        validation,
-        manifest,
-        gcode,
-        readback,
-        thermal_parameters,
+        plan, toolpath, trajectory, validation, manifest, gcode, readback, thermal_parameters,
     )
 
 
 def _validate(
-    plan, toolpath, trajectory, operation, controller, *,
-    service_plan=None, service_error=None, transition_error=None,
-    travel_error=None, transition_tip_contacts=0, travel_tip_contacts=0,
+    plan, toolpath, trajectory, operation, controller, *, service_plan=None, service_error=None,
+    transition_error=None, travel_error=None, transition_tip_contacts=0, travel_tip_contacts=0,
+    deposition_ipw_issues=(),
 ):
     metrics = _validation_metrics(plan, trajectory, operation)
     c_values = [item.joint_positions.get("C", 0.0) for item in trajectory.samples]
     cumulative_c = sum(abs(right - left) for left, right in zip(c_values, c_values[1:]))
-    issues = [*trajectory.issues, *_metric_issues(metrics)]
+    issues = [*trajectory.issues, *_metric_issues(metrics), *deposition_ipw_issues]
     if service_error is not None:
         if isinstance(service_error, ToolChangeCollisionError):
             issues.append(ValidationIssue(
@@ -649,7 +672,11 @@ def state_from_freeform_result(operation, result):
 
 
 def export_freeform_product(
-    result: FreeformProductResult, destination: str | Path, *, cancelled: CancelCheck | None = None
+    result: FreeformProductResult,
+    destination: str | Path,
+    *,
+    cancelled: CancelCheck | None = None,
+    progress_callback: Callable[[int, str, str], None] | None = None,
 ) -> Path:
     if not result.offline_exportable:
         raise ValueError("validation Error or failed readback blocks offline export")
@@ -662,8 +689,10 @@ def export_freeform_product(
     backup = target.with_name(f".{target.name}.previous")
     try:
         _checkpoint(cancelled)
-        _write_artifacts(stage, result)
+        _write_artifacts(stage, result, cancelled=cancelled, progress_callback=progress_callback)
         _checkpoint(cancelled)
+        if progress_callback is not None:
+            progress_callback(96, "⚙ [5/5] 正在原子提交导出目录...", f"正在发布导出包到 {target.name}...")
         validate_export_target(target)
         if backup.exists():
             raise ValueError(f"previous export backup requires review: {backup}")
@@ -685,59 +714,78 @@ def export_freeform_product(
             shutil.rmtree(stage)
 
 
-def _write_artifacts(directory, result):
-    (directory / "main.gcode").write_text(result.gcode, encoding="utf-8", newline="\n")
-    _write_json(directory / "toolpath.json", result.toolpath.to_json())
+def _write_artifacts(
+    directory,
+    result,
+    *,
+    cancelled: CancelCheck | None = None,
+    progress_callback: Callable[[int, str, str], None] | None = None,
+):
+    from .artifact_io import (
+        write_csv_streaming,
+        write_gcode_streaming,
+        write_preview_json_streaming,
+        write_toolpath_json_streaming,
+    )
+
+    write_gcode_streaming(
+        directory / "main.gcode",
+        result.gcode,
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        stage_title="⚙ [1/5] 正在写入主 G-code (main.gcode)...",
+        base_pct=10,
+        span_pct=12,
+    )
+    write_toolpath_json_streaming(
+        directory / "toolpath.json",
+        result.toolpath,
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        base_pct=22,
+        span_pct=28,
+    )
     _write_json(directory / "warnings.json", result.validation.to_json())
-    _write_json(
+    write_preview_json_streaming(
         directory / "preview.json",
-        {
-            "coordinate_frame": result.toolpath.coordinate_frame,
-            "segments": [
-                segment.to_json()
-                if hasattr(segment, "to_json")
-                else {
-                    "start": list(segment.start),
-                    "end": list(segment.end),
-                    "move_type": segment.move_type,
-                    "extrusion_role": segment.extrusion_role,
-                    "feedrate": segment.feedrate,
-                    "delta_e": segment.delta_e,
-                    "width": segment.width,
-                    "height": segment.height,
-                    "comment": segment.comment,
-                }
-                for segment in result.toolpath.to_preview_segments()
-            ],
-        },
+        result.toolpath,
+        schema="full",
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        base_pct=50,
+        span_pct=24,
     )
     _write_json(directory / "manifest.json", result.to_json())
-    with (directory / "machine_axes.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(
-            (
-                "point_id",
-                "time_s",
-                "X_mm",
-                "Y_mm",
-                "Z_mm",
-                "A_rad",
-                "C_rad",
-                "material_id",
-                "channel_id",
-            )
+    rows = (
+        (
+            point.point_id,
+            sample.time_s,
+            *(sample.joint_positions.get(name, 0.0) for name in ("X", "Y", "Z", "A", "C")),
+            point.material_id or "",
+            point.channel_id or "",
         )
-        for point, sample in zip(result.toolpath.points, result.trajectory.samples, strict=True):
-            axes = sample.joint_positions
-            writer.writerow(
-                (
-                    point.point_id,
-                    sample.time_s,
-                    *(axes.get(name, 0.0) for name in ("X", "Y", "Z", "A", "C")),
-                    point.material_id or "",
-                    point.channel_id or "",
-                )
-            )
+        for point, sample in zip(result.toolpath.points, result.trajectory.samples, strict=True)
+    )
+    write_csv_streaming(
+        directory / "machine_axes.csv",
+        (
+            "point_id",
+            "time_s",
+            "X_mm",
+            "Y_mm",
+            "Z_mm",
+            "A_rad",
+            "C_rad",
+            "material_id",
+            "channel_id",
+        ),
+        rows,
+        len(result.toolpath.points),
+        cancelled=cancelled,
+        progress_callback=progress_callback,
+        base_pct=75,
+        span_pct=20,
+    )
 
 
 def _source_fingerprint(model, source_path):
@@ -757,6 +805,35 @@ def _write_json(path, value):
         json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
         newline="\n",
+    )
+
+
+def _deposition_ipw_issues(toolpath, nozzle, transition_error, travel_error, cancelled):
+    """Check nozzle-body IPW collisions during deposition segments (Freeform).
+    检查自由曲面沉积阶段喷嘴本体与已沉积材料（IPW）之间的干涉。
+    """
+    if (
+        transition_error is not None
+        or travel_error is not None
+        or not getattr(nozzle, "outer_profile_rz_mm", None)
+    ):
+        return ()
+    from ..validation.indexed_tube import _collision_issues
+
+    issues, _checked = _collision_issues(
+        toolpath,
+        nozzle,
+        (),
+        0.25,
+        check_ipw=True,
+        checkpoint=lambda: _checkpoint(cancelled),
+        stop_on_collision=True,
+    )
+    return tuple(
+        replace(issue, code=issue.code.replace("tube.", "freeform.", 1))
+        if issue.code.startswith("tube.")
+        else issue
+        for issue in issues
     )
 
 

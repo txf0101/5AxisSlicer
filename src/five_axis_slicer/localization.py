@@ -3,7 +3,7 @@ from __future__ import annotations
 
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "zh": {
-        "app_title": "5AxisSclicer V2.7 五轴切片工作台",
+        "app_title": "5AxisSclicer V3.0 五轴切片工作台",
         "workbench_home": "工作台",
         "manufacturing_setup_entry": "公共制造设置",
         "home_title": "五轴塑料/树脂增材工作台",
@@ -101,7 +101,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "check_warning_policy": "策略：Warning 可继续预览并写入项目记录；Error 才阻止最终代码输出。",
     },
     "en": {
-        "app_title": "5AxisSclicer V2.7 5-Axis Slicing Workbench",
+        "app_title": "5AxisSclicer V3.0 5-Axis Slicing Workbench",
         "workbench_home": "Workbench",
         "manufacturing_setup_entry": "Manufacturing Setup",
         "home_title": "5-axis polymer/resin additive workbenches",
@@ -213,7 +213,8 @@ _RESULT_PREVIEW_TRANSLATIONS: dict[str, dict[str, str]] = {
         "action_load_impeller_demo": "打开叶轮项目",
         "action_open_step": "打开 STEP…",
         "action_open_gcode": "打开现有 G-code…",
-        "action_save_project": "保存项目…",
+        "action_save_project": "保存项目",
+        "action_save_project_as": "另存为…",
         "action_exit": "退出",
         "action_show_model": "显示模型",
         "action_hide_model": "隐藏模型",
@@ -428,7 +429,8 @@ _RESULT_PREVIEW_TRANSLATIONS: dict[str, dict[str, str]] = {
         "action_load_impeller_demo": "Open Impeller Project",
         "action_open_step": "Open STEP…",
         "action_open_gcode": "Open Existing G-code…",
-        "action_save_project": "Save Project…",
+        "action_save_project": "Save Project",
+        "action_save_project_as": "Save Project As…",
         "action_exit": "Exit",
         "action_show_model": "Show Model",
         "action_hide_model": "Hide Model",
@@ -639,5 +641,19 @@ for _language, _catalog in _RESULT_PREVIEW_TRANSLATIONS.items():
 
 
 def tr(language: str, key: str, **kwargs: object) -> str:
-    text = TRANSLATIONS.get(language, TRANSLATIONS["zh"]).get(key, key)
-    return text.format(**kwargs)
+    if language == "zh":
+        text = TRANSLATIONS["zh"].get(key, key)
+        return text.format(**kwargs)
+    en_text = TRANSLATIONS["en"].get(key, key)
+    if language == "en":
+        return en_text.format(**kwargs)
+    from .i18n_catalog import translate_en_text
+
+    translated_tpl = translate_en_text(en_text, language)
+    if translated_tpl != en_text:
+        try:
+            return translated_tpl.format(**kwargs)
+        except Exception:
+            pass
+    formatted = en_text.format(**kwargs)
+    return translate_en_text(formatted, language)

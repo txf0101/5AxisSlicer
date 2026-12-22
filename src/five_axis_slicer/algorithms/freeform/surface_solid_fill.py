@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 from OCP.BRep import BRep_Tool
@@ -26,6 +26,10 @@ from ...models import CadModel, Vector3
 from ...step_topology import sample_edge_points
 
 _EPSILON = 1.0e-9
+# ``layer_synchronous`` emits growth/depth layer k of every body before k+1, so
+# no body is built far ahead of its neighbours. ``body_sequential`` keeps the
+# historical body-by-body order and is explicit opt-in.
+GROWTH_ORDERS = ("layer_synchronous", "body_sequential")
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +45,7 @@ class SurfaceSolidFillParameters:
     metric_across_samples: int = 129
     metric_along_samples: int = 129
     surface_growth_strategy: str = "surface_thickness"
+    growth_order: str = "layer_synchronous"
 
     def __post_init__(self) -> None:
         for name in (
@@ -72,6 +77,8 @@ class SurfaceSolidFillParameters:
             raise ValueError("surface metric sampling is too sparse")
         if self.surface_growth_strategy not in {"surface_thickness", "root_edge_outward"}:
             raise ValueError("unknown surface solid growth strategy")
+        if self.growth_order not in GROWTH_ORDERS:
+            raise ValueError(f"growth_order must be one of {GROWTH_ORDERS}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +125,7 @@ def generate_surface_solid_fill(
             model, selections, operation_prefix, parameters, cancelled=cancelled
         )
     depth_height = parameters.solid_thickness_mm / depth_count
-    results = []
+    results: list[tuple[int, int, GeneratedToolpath]] = []
     paths_per_layer = []
     maximum_spacing = maximum_segment = 0.0
     thickness_values = []
@@ -166,13 +173,13 @@ def generate_surface_solid_fill(
                         boundary_strip=target_index in {0, len(frame.target_distances_mm) - 1},
                     )
             path = builder.toolpath()
-            results.append(path)
+            results.append((depth_index, len(results), path))
             paths_per_layer.append(strip_index)
             maximum_spacing = max(maximum_spacing, frame.maximum_spacing_mm)
             maximum_segment = max(maximum_segment, builder.maximum_segment_length_mm)
             material_volume += math.fsum(point.material_volume_mm3 for point in path.points)
     cad_volume = math.fsum(model.body_map[item.body_id].volume or 0 for item in selections)
-    return tuple(results), SurfaceSolidFillAudit(
+    return _order_depth_paths(results, parameters.growth_order), SurfaceSolidFillAudit(
         len(selections),
         depth_count,
         tuple(paths_per_layer),
@@ -292,11 +299,11 @@ def _generate_root_edge_outward(model, selections, operation_prefix, parameters,
             paths_per_layer.append(strip_index)
             maximum_spacing = max(maximum_spacing, depth_width)
         path = builder.toolpath()
-        results.append(path)
+        results.append((path, growth_height))
         maximum_segment = max(maximum_segment, builder.maximum_segment_length_mm)
         material_volume += math.fsum(point.material_volume_mm3 for point in path.points)
     cad_volume = math.fsum(model.body_map[item.body_id].volume or 0 for item in selections)
-    return tuple(results), SurfaceSolidFillAudit(
+    return _finalize_growth_paths(operation_prefix, results, parameters.growth_order), SurfaceSolidFillAudit(
         len(selections),
         depth_count,
         tuple(paths_per_layer),
@@ -311,6 +318,107 @@ def _generate_root_edge_outward(model, selections, operation_prefix, parameters,
         growth_layer_count,
         "root_edge_outward",
     )
+
+
+def _order_depth_paths(results, growth_order):
+    ordered = sorted(results, key=lambda item: (item[0], item[1])) if growth_order == "layer_synchronous" else results
+    return tuple(item[2] for item in ordered)
+
+
+def _finalize_growth_paths(operation_prefix, results, growth_order):
+    if growth_order == "layer_synchronous" and len(results) > 1:
+        return (_interleave_growth_layers(f"{operation_prefix}-growth", results),)
+    return tuple(path for path, _ in results)
+
+
+def _interleave_growth_layers(operation_id, body_paths):
+    """Merge per-body growth paths so layer k of every body precedes layer k+1."""
+
+    chunks = sorted(_collect_growth_chunks(body_paths), key=lambda item: (item[0], item[1]))
+    points: list[ToolpathPoint] = []
+    events: list[ToolpathEvent] = []
+    for _distance, body_index, path, start, end, chunk_events in chunks:
+        _append_growth_chunk(operation_id, points, events, body_index, path, start, end, chunk_events)
+    return GeneratedToolpath(
+        operation_id + "-surface-solid-v2", operation_id, points=tuple(points), events=tuple(events)
+    )
+
+
+def _collect_growth_chunks(body_paths):
+    chunks = []
+    for body_index, (path, growth_height) in enumerate(body_paths):
+        boundaries = _layer_boundaries(path.points)
+        for start, end in zip(boundaries, boundaries[1:]):
+            growth_index = int(path.points[start].layer_id.rsplit("-", 1)[1])
+            chunk_events = _slice_chunk_events(path.events, start, end, len(path.points))
+            chunks.append(
+                ((growth_index - 0.5) * growth_height, body_index, path, start, end, chunk_events)
+            )
+    return chunks
+
+
+def _layer_boundaries(points) -> list[int]:
+    splits = [i for i in range(1, len(points)) if points[i].layer_id != points[i - 1].layer_id]
+    return [0, *splits, len(points)]
+
+
+def _slice_chunk_events(events, start: int, end: int, total_points: int):
+    last_included = end == total_points
+    return [
+        event
+        for event in events
+        if start <= int(event.context["sequence_index"]) < end
+        or (last_included and int(event.context["sequence_index"]) == end)
+    ]
+
+
+def _append_growth_chunk(operation_id, points, events, body_index, path, start, end, chunk_events):
+    offset = len(points) - start
+    first = path.points[start]
+    promote_approach = bool(points) and first.point_type == "approach"
+    if promote_approach:
+        events.append(
+            ToolpathEvent(
+                f"event-{len(events) + 1:08d}",
+                "retract",
+                operation_id,
+                first.stage_id,
+                first.layer_id,
+                first.region_id,
+                context={
+                    "sequence_index": len(points),
+                    "extrusion_length_mm": -_retract_length(path),
+                },
+            )
+        )
+    for index in range(start, end):
+        point = path.points[index]
+        updates = {"point_type": "travel"} if index == start and promote_approach else {}
+        points.append(
+            replace(
+                point,
+                point_id=f"b{body_index + 1:02d}-{point.point_id}",
+                operation_id=operation_id,
+                **updates,
+            )
+        )
+    for event in chunk_events:
+        seq = int(event.context["sequence_index"]) + offset
+        events.append(
+            replace(
+                event,
+                event_id=f"event-{len(events) + 1:08d}",
+                operation_id=operation_id,
+                context=dict(event.context) | {"sequence_index": seq},
+            )
+        )
+
+
+def _retract_length(path):
+    for event in path.events:
+        if event.event_type == "prime":
+            return abs(float(event.context.get("extrusion_length_mm", 0.0)))
+    return 0.0
 
 
 @dataclass(frozen=True, slots=True)

@@ -48,6 +48,7 @@ from .ui_controls import (
     ScrollSafeSpinBox as _ScrollSafeSpinBox,
 )
 from .viewer import ModelViewer
+from .ux.rotary_picker import RotaryGeometryPickerWidget
 from .workbench_issue_ui import refresh_rotary_issues, rotary_status_text
 
 
@@ -274,6 +275,12 @@ class RotaryPage(QWidget):
         nav.addWidget(self.back_button)
         nav.addWidget(self.open_button)
         layout.addLayout(nav)
+        self.rotary_picker = RotaryGeometryPickerWidget(
+            editor,
+            on_geometry_changed=self._apply_picker_geometry,
+            on_highlight=self._highlight_picker_entities,
+        )
+        layout.addWidget(self.rotary_picker)
         pick_row = QHBoxLayout()
         self.pick_kind_label = QLabel()
         self.pick_kind_combo = QComboBox()
@@ -550,6 +557,8 @@ class RotaryPage(QWidget):
             button.setText(self._t(key))
         self.preview_only_check.setText("")
         self.help_label.setText(self._t("help"))
+        if hasattr(self, "rotary_picker"):
+            self.rotary_picker.set_language(self.language)
         self.refresh(reload_controls=False)
 
     def state_json(self) -> dict[str, Any]:
@@ -739,18 +748,39 @@ class RotaryPage(QWidget):
         return tuple(regions)
 
     def _generate(self) -> None:
+        from .ux.background_runner import run_in_background_thread
+
         operation = self._selected_operation()
         if operation is None or not self.generate_button.isEnabled():
             return
         self._generation_in_progress = True
         self.refresh()
+        win = self.window()
+        hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+        op_id = operation.operation_id
+        precomputed_preview: tuple[tuple[str, int], GCodePreview] | None = None
         try:
-            response = self.commands.execute_command(
-                "generate_operation", operation.operation_id, origin="gui"
+            def _run_gen_and_preview():
+                resp = self.commands.execute_command("generate_operation", op_id, origin="gui")
+                res = self.controller.product_result(op_id)
+                pre = None
+                if res is not None and resp.payload.get("status") != "cancelled":
+                    pre = (
+                        (op_id, id(res.preview_toolpath)),
+                        _preview_from_toolpath(res.preview_toolpath),
+                    )
+                return resp, pre
+
+            response, precomputed_preview = run_in_background_thread(
+                _run_gen_and_preview,
+                parent=self,
+                controller=self.controller,
+                hud=hud,
             )
             self._last_error = (
                 self._t("cancelled") if response.payload.get("status") == "cancelled" else None
             )
+            self._precomputed_preview = precomputed_preview
             self._viewer_operation_id = None
         except (CommandError, TypeError, ValueError) as exc:
             self._last_error = str(exc)
@@ -769,19 +799,44 @@ class RotaryPage(QWidget):
             self._last_error = str(exc)
 
     def _export(self) -> None:
+        from pathlib import Path
+        from .postprocessing.indexed_tube import GenerationCancelled
+        from .ux.background_runner import run_export_with_hud
+
         operation = self._selected_operation()
         if operation is None or not self.export_button.isEnabled():
             return
         destination = QFileDialog.getExistingDirectory(self, self._t("export"))
-        if destination:
-            try:
-                self.commands.execute_command(
-                    "export_operation", operation.operation_id, destination, origin="gui"
-                )
-                self._last_error = None
-            except (CommandError, TypeError, ValueError) as exc:
-                self._last_error = str(exc)
-            self.refresh()
+        if not destination:
+            return
+        win = self.window() if hasattr(self, "window") else None
+        hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+        op_id = operation.operation_id
+
+        def _do_export(cancelled, progress_cb):
+            if hasattr(self.controller, "export_operation_product"):
+                try:
+                    return self.controller.export_operation_product(
+                        op_id, destination, cancelled=cancelled, progress_callback=progress_cb
+                    )
+                except TypeError:
+                    return self.controller.export_operation_product(op_id, destination)
+            return self.commands.execute_command("export_operation", op_id, destination, origin="gui")
+
+        try:
+            run_export_with_hud(
+                _do_export,
+                parent=self,
+                target_name=Path(destination).name or destination,
+                hud=hud,
+                language=self.language,
+            )
+            self._last_error = None
+        except GenerationCancelled:
+            self._last_error = None
+        except (CommandError, TypeError, ValueError, OSError) as exc:
+            self._last_error = str(exc)
+        self.refresh()
 
     def _undo(self) -> None:
         if self.commands.kernel.can_undo:
@@ -981,11 +1036,22 @@ class RotaryPage(QWidget):
     def _show_result(self, operation: Any, result: Any) -> None:
         if operation is None or result is None:
             return
-        if self._viewer_operation_id == operation.operation_id:
+        preview_key = (operation.operation_id, id(result.preview_toolpath))
+        if (
+            self._viewer_operation_id == operation.operation_id
+            and getattr(self, "_loaded_preview_key", None) == preview_key
+        ):
             return
         if hasattr(self.viewer, "load_gcode_preview"):
-            self.viewer.load_gcode_preview(_preview_from_toolpath(result.preview_toolpath))
-            self._set_path_display(self.path_display_combo.currentIndex())
+            cached = getattr(self, "_precomputed_preview", None)
+            if cached is not None and cached[0] == preview_key:
+                preview_obj = cached[1]
+            else:
+                preview_obj = _preview_from_toolpath(result.preview_toolpath)
+            if hasattr(self.viewer, "set_quality_mode"):
+                self.viewer.set_quality_mode(str(self.path_display_combo.currentData()))
+            self.viewer.load_gcode_preview(preview_obj)
+            self._loaded_preview_key = preview_key
         self._viewer_operation_id = operation.operation_id
 
     def _selected_operation(self) -> Any | None:
@@ -1000,6 +1066,100 @@ class RotaryPage(QWidget):
         operation = self._selected_operation()
         return None if operation is None else self.controller.product_result(operation.operation_id)
 
+    def _highlight_picker_entities(
+        self,
+        body_ids: list[str],
+        face_ids: list[str],
+        edge_ids: list[str],
+    ) -> None:
+        if hasattr(self.viewer, "set_selection"):
+            self.viewer.set_selection(
+                body_ids=body_ids,
+                face_ids=face_ids,
+                edge_ids=edge_ids,
+                vertex_ids=[],
+            )
+
+    def _stage_picker_detection_to_controls(self, detected: dict[str, Any]) -> None:
+        self.axis_edge_edit.setText(str(detected.get("axis_edge_id") or ""))
+        self.contour_edges_edit.setText(
+            ",".join(str(item) for item in (detected.get("contour_edge_ids") or ()))
+        )
+        self.surface_faces_edit.setText(
+            ",".join(str(item) for item in (detected.get("surface_face_ids") or ()))
+        )
+        origin = detected.get("axis_origin_mm")
+        if origin and len(origin) == 3:
+            self.axis_origin_edit.setText(
+                self._format_vector((float(origin[0]), float(origin[1]), float(origin[2])))
+            )
+        direction = detected.get("axis_direction")
+        if direction and len(direction) == 3:
+            self.axis_direction_edit.setText(
+                self._format_vector(
+                    (float(direction[0]), float(direction[1]), float(direction[2]))
+                )
+            )
+        zero = detected.get("zero_direction")
+        if zero and len(zero) == 3:
+            self.zero_direction_edit.setText(
+                self._format_vector((float(zero[0]), float(zero[1]), float(zero[2])))
+            )
+        for widget, key in (
+            (self.axial_start_spin, "axial_start_mm"),
+            (self.axial_end_spin, "axial_end_mm"),
+            (self.radius_start_spin, "radius_start_mm"),
+            (self.radius_end_spin, "radius_end_mm"),
+        ):
+            if key in detected and detected[key] is not None:
+                widget.setValue(float(detected[key]))
+
+    def _apply_picker_geometry(self, detected: dict[str, Any]) -> None:
+        if not self.controller.operations and self.controller.can_create_operation:
+            self._create()
+        self._stage_picker_detection_to_controls(detected)
+        operation = self._selected_operation()
+        if (
+            operation is not None
+            and operation.operation_type == "rotary_around_part"
+            and not self.region_intervals_edit.text().strip()
+        ):
+            self.region_intervals_edit.setText("0:180")
+        if self.controller.cad_model is not None and self.apply_button.isEnabled():
+            self._apply()
+
+    def auto_prepare_for_slice(self) -> bool:
+        """Create and apply a valid rotary operation in one click before slicing."""
+        if self.controller.cad_model is None:
+            return False
+        detected = self.rotary_picker.latest_detection
+        if detected is None:
+            detected = self.rotary_picker.auto_detect_and_apply(
+                highlight=False, apply_to_page=False
+            )
+        created = False
+        if not self.controller.operations and self.controller.can_create_operation:
+            self._create()
+            created = True
+        operation = self._selected_operation()
+        if operation is None:
+            return False
+        if created or not operation.geometry.is_complete or self._apply_failed:
+            if detected is not None:
+                self._stage_picker_detection_to_controls(detected)
+        axial_span = abs(self.axial_end_spin.value() - self.axial_start_spin.value())
+        if axial_span > 0.05 and self.pitch_spin.value() >= axial_span:
+            self.pitch_spin.setValue(max(0.1, round(axial_span * 0.25, 3)))
+        if (
+            operation.operation_type == "rotary_around_part"
+            and not operation.geometry.angular_regions
+            and not self.region_intervals_edit.text().strip()
+        ):
+            self.region_intervals_edit.setText("0:180")
+        if self.apply_button.isEnabled():
+            self._apply()
+        return bool(self.generate_button.isEnabled())
+
     def _load_model_into_viewer(self) -> None:
         model = self.controller.cad_model
         if model is None:
@@ -1007,6 +1167,8 @@ class RotaryPage(QWidget):
                 self.viewer.clear_model()
         elif hasattr(self.viewer, "load_model"):
             self.viewer.load_model(model)
+        if hasattr(self, "rotary_picker"):
+            self.rotary_picker.set_model(model, auto_populate=False)
 
     def _install_generation_event_pump(self) -> None:
         self.controller.set_generation_event_pump(throttled_event_pump(QApplication.processEvents))
@@ -1070,28 +1232,9 @@ def _normalise_language(value: Any) -> str:
 
 def _preview_from_toolpath(toolpath: GeneratedToolpath) -> GCodePreview:
     """Adapt generated geometry without presenting it as imported NC."""
+    from .gcode_preview import preview_from_generated_toolpath
 
-    segments = toolpath.to_preview_segments()
-    layers = [segment.layer for segment in segments]
-    points = [point for segment in segments for point in (segment.start, segment.end)]
-    bounds = None
-    if points:
-        bounds = (
-            cast(Vector3, tuple(min(point[axis] for point in points) for axis in range(3))),
-            cast(Vector3, tuple(max(point[axis] for point in points) for axis in range(3))),
-        )
-    return GCodePreview(
-        source_path=Path(f"<generated:{toolpath.operation_id}>"),
-        segments=segments,
-        total_segment_count=len(segments),
-        layer_min=min(layers, default=0),
-        layer_max=max(layers, default=-1),
-        bounds=bounds,
-        move_counts=dict(Counter(segment.move_type for segment in segments)),
-        role_counts=dict(Counter(segment.extrusion_role for segment in segments)),
-        rotary_axes=[],
-        coordinate_transform=toolpath.coordinate_frame,
-    )
+    return preview_from_generated_toolpath(toolpath)
 
 
 __all__ = ["RotaryPage"]

@@ -40,6 +40,11 @@ from .gcode_preview import GCodePreview
 from .generation_event_pump import throttled_event_pump
 from .manufacturing.toolpath import GeneratedToolpath
 from .ui_controls import ScrollSafeDoubleSpinBox, ScrollSafeSpinBox
+from .ux import CollapsibleSection
+from .ux.planar_picker import (
+    PLANAR_STRATEGY_INFO,
+    PlanarGeometryPickerWidget,
+)
 from .viewer import ModelViewer
 
 
@@ -208,6 +213,7 @@ class _PlanarPageView(QWidget):
         self._selected_operation_id: str | None = None
         self._viewer_operation_id: str | None = None
         self._generation_in_progress = False
+        self._picker_model_id: int | None = None
         self.controller = controller or PlanarController()
         self.viewer = (viewer_factory or ModelViewer)(self)
         self.commands = PlanarCommandService(self.controller)
@@ -215,6 +221,7 @@ class _PlanarPageView(QWidget):
         self._build_ui()
         if self.controller.cad_model is not None and hasattr(self.viewer, "load_model"):
             self.viewer.load_model(self.controller.cad_model)
+        self._sync_picker_model(self.controller.cad_model)
         self.set_language("zh")
         self.refresh()
 
@@ -232,6 +239,13 @@ class _PlanarPageView(QWidget):
         editor_layout = QVBoxLayout(editor)
         editor_layout.setContentsMargins(8, 8, 8, 8)
         editor_layout.addLayout(self._build_editor_header())
+        self.planar_picker = PlanarGeometryPickerWidget(
+            editor,
+            on_selection_changed=self._on_picker_selection_changed,
+            on_auto_detect_apply=self._on_picker_auto_detect_apply,
+            on_highlight_geometry=self._highlight_picker_geometry,
+        )
+        editor_layout.addWidget(self.planar_picker)
         editor_layout.addLayout(self._build_parameter_form())
         self.help_label = QLabel()
         self.help_label.setObjectName("planarHelpText")
@@ -244,12 +258,21 @@ class _PlanarPageView(QWidget):
         self.create_button = QPushButton()
         self.apply_button = QPushButton()
         self.generate_button = QPushButton()
+        self.generate_button.setObjectName("primaryButton")
         self.export_button = QPushButton()
         self.cancel_button = QPushButton()
         self.undo_button = QPushButton()
         self.redo_button = QPushButton()
         self._add_action_buttons(actions)
         editor_layout.addLayout(actions)
+        self.history_section = CollapsibleSection(
+            "历史撤销 / 重做", "History (Undo / Redo)", editor, expanded=False
+        )
+        history_row = QHBoxLayout()
+        history_row.addWidget(self.undo_button)
+        history_row.addWidget(self.redo_button)
+        self.history_section.add_layout(history_row)
+        editor_layout.addWidget(self.history_section)
         self.status_label = QLabel()
         self.issues_label = QLabel()
         for label in (self.status_label, self.issues_label):
@@ -400,8 +423,6 @@ class _PlanarPageView(QWidget):
         ):
             actions.addWidget(button, index // 2, index % 2)
         actions.addWidget(self.cancel_button, 2, 0, 1, 2)
-        actions.addWidget(self.undo_button, 3, 0)
-        actions.addWidget(self.redo_button, 3, 1)
 
     @staticmethod
     def _spin(value: float, minimum: float) -> QDoubleSpinBox:
@@ -429,7 +450,66 @@ class _PlanarPageView(QWidget):
         self._last_generation_error = None
         if controller.cad_model is not None and hasattr(self.viewer, "load_model"):
             self.viewer.load_model(controller.cad_model)
+        self._sync_picker_model(controller.cad_model)
         self.refresh()
+
+    def set_model(self, model: Any | None) -> None:
+        """Attach/display *model* and auto-populate the NX Planar geometry picker."""
+        if model is not None:
+            if self.controller.cad_model is not model:
+                self.controller.attach_cad_model(model, mark_modified=False)
+            if hasattr(self.viewer, "load_model"):
+                self.viewer.load_model(model)
+        elif hasattr(self.viewer, "clear_model"):
+            self.viewer.clear_model()
+        self._sync_picker_model(model)
+        self.refresh()
+
+    def load_model(self, model: Any | None) -> None:
+        """Alias for :meth:`set_model` for uniform workbench model-loading calls."""
+        self.set_model(model)
+
+    def _sync_picker_model(self, model: Any | None) -> None:
+        self._picker_model_id = None if model is None else id(model)
+        if hasattr(self, "planar_picker"):
+            self.planar_picker.set_model(model, auto_populate=False)
+
+    def _highlight_picker_geometry(self, body_ids: list[str], face_ids: list[str]) -> None:
+        viewer = getattr(self, "viewer", None)
+        if viewer is not None and hasattr(viewer, "set_selection"):
+            viewer.set_selection(body_ids=body_ids, face_ids=face_ids, edge_ids=[], vertex_ids=[])
+
+    def _on_picker_selection_changed(self, payload: dict[str, Any]) -> None:
+        bid = str(payload.get("body_id") or "")
+        if bid and self.body_combo.findText(bid) >= 0:
+            self.body_combo.setCurrentText(bid)
+        if (
+            self._selected_operation() is not None
+            and self.apply_button.isEnabled()
+            and not self._generation_in_progress
+        ):
+            self._apply()
+
+    def _on_picker_auto_detect_apply(self, payload: dict[str, Any]) -> None:
+        bid = str(payload.get("body_id") or "")
+        if bid:
+            self._refresh_bodies()
+            if self.body_combo.findText(bid) >= 0:
+                self.body_combo.setCurrentText(bid)
+        rec_op = str(payload.get("recommended_operation_type") or "planar_zigzag")
+        if not self.controller.operations:
+            if self.operation_type_combo.currentData() == "planar_region":
+                idx = self.operation_type_combo.findData(rec_op)
+                if idx >= 0:
+                    self.operation_type_combo.setCurrentIndex(idx)
+            self._create()
+        first_z = payload.get("first_layer_z_mm")
+        last_z = payload.get("last_layer_z_mm")
+        if first_z is not None and last_z is not None:
+            self.first_layer_spin.setValue(float(first_z))
+            self.last_layer_spin.setValue(float(last_z))
+        if self.apply_button.isEnabled() and not self._generation_in_progress:
+            self._apply()
 
     def set_language(self, language: str) -> None:
         self.language = "en" if str(language).lower().startswith("en") else "zh"
@@ -448,6 +528,11 @@ class _PlanarPageView(QWidget):
         self.undo_button.setText(t("undo"))
         self.redo_button.setText(t("redo"))
         self.help_label.setText(t("help"))
+        for index in range(self.operation_type_combo.count()):
+            op_key = str(self.operation_type_combo.itemData(index) or "")
+            info = PLANAR_STRATEGY_INFO.get(op_key)
+            if info is not None:
+                self.operation_type_combo.setItemText(index, info[0 if self.language == "zh" else 1])
         for key, label in self._labels.items():
             label.setText(t(key))
         self.support_pattern_combo.setItemText(
@@ -456,6 +541,10 @@ class _PlanarPageView(QWidget):
         self.support_pattern_combo.setItemText(
             self.support_pattern_combo.findData("grid"), t("support_pattern_grid")
         )
+        if hasattr(self, "planar_picker"):
+            self.planar_picker.set_language(self.language)
+        if hasattr(self, "history_section"):
+            self.history_section.set_language(self.language)
         self.refresh()
 
     def state_json(self) -> dict[str, Any]:
@@ -483,6 +572,10 @@ class _PlanarPageView(QWidget):
             self.viewer.set_quality_mode(str(self.path_display_combo.currentData()))
 
     def refresh(self, *_ignored: Any, reload_controls: bool = True) -> None:
+        current_model = self.controller.cad_model
+        current_model_id = None if current_model is None else id(current_model)
+        if current_model_id != self._picker_model_id:
+            self._sync_picker_model(current_model)
         refresh_source_platform(self)
         self._refresh_operations()
         current_type = str(self.operation_type_combo.currentData() or "planar_region")
@@ -677,6 +770,46 @@ class _PlanarPageView(QWidget):
 class PlanarPage(_PlanarPageView):
     """Command actions and result interaction for the Planar editor."""
 
+    def auto_prepare_for_slice(self) -> bool:
+        """Ensure a planar operation exists and apply the picker's detected solid cleanly."""
+        model = self.controller.cad_model
+        if model is None:
+            return False
+        payload = self.planar_picker.latest_payload
+        if payload is None:
+            payload = self.planar_picker.auto_detect_and_apply(
+                highlight=False, apply_to_page=False
+            )
+        if payload is None:
+            return False
+
+        bid = str(payload.get("body_id") or "")
+        self._refresh_bodies()
+        if bid and self.body_combo.findText(bid) >= 0:
+            self.body_combo.setCurrentText(bid)
+
+        if not self.controller.operations:
+            rec_op = str(payload.get("recommended_operation_type") or "planar_zigzag")
+            if self.operation_type_combo.currentData() == "planar_region":
+                idx = self.operation_type_combo.findData(rec_op)
+                if idx >= 0:
+                    self.operation_type_combo.setCurrentIndex(idx)
+            self._create()
+
+        # 若层区间仍为默认单层 0.2~0.2，则自动对齐检测到的实体 Z 范围
+        if (
+            abs(self.first_layer_spin.value() - 0.2) < 1e-6
+            and abs(self.last_layer_spin.value() - 0.2) < 1e-6
+            and payload.get("first_layer_z_mm") is not None
+            and payload.get("last_layer_z_mm") is not None
+        ):
+            self.first_layer_spin.setValue(float(payload["first_layer_z_mm"]))
+            self.last_layer_spin.setValue(float(payload["last_layer_z_mm"]))
+
+        if self._selected_operation() is not None and self.apply_button.isEnabled():
+            self._apply()
+        return self._selected_operation() is not None
+
     def _create(self) -> None:
         self._last_generation_error = None
         result = self.commands.execute_command(
@@ -719,14 +852,44 @@ class PlanarPage(_PlanarPageView):
         self.refresh()
 
     def _generate(self) -> None:
+        from .ux.background_runner import run_in_background_thread
+
         operation = self._selected_operation()
         if operation is None or not self.generate_button.isEnabled():
             return
         self._generation_in_progress = True
         self.refresh()
+        win = self.window()
+        hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+        if hud is not None and hasattr(hud, "set_stage"):
+            op_info = PLANAR_STRATEGY_INFO.get(
+                operation.operation_type, PLANAR_STRATEGY_INFO["planar_zigzag"]
+            )
+            op_label = op_info[0 if self.language == "zh" else 1]
+            hud.set_stage(
+                18,
+                f"⚙ [2/5] 正在后台计算【{op_label}】平面分层刀路...",
+                f"实体: {self.body_combo.currentText()} | 窗口保持响应，可随时取消...",
+            )
+        op_id = operation.operation_id
+        precomputed_preview: tuple[tuple[str, int], GCodePreview] | None = None
         try:
-            command_result = self.commands.execute_command(
-                "generate_operation", operation.operation_id, origin="gui"
+            def _run_gen_and_preview():
+                cmd_res = self.commands.execute_command("generate_operation", op_id, origin="gui")
+                res = self.controller.product_result(op_id)
+                pre = None
+                if res is not None and cmd_res.payload.get("status") != "cancelled":
+                    pre = (
+                        (op_id, id(res.preview_toolpath)),
+                        _preview_from_generated_toolpath(res.preview_toolpath),
+                    )
+                return cmd_res, res, pre
+
+            command_result, result, precomputed_preview = run_in_background_thread(
+                _run_gen_and_preview,
+                parent=self,
+                controller=self.controller,
+                hud=hud,
             )
             if command_result.payload.get("status") == "cancelled":
                 self._last_generation_error = None
@@ -738,23 +901,46 @@ class PlanarPage(_PlanarPageView):
             self._generation_in_progress = False
             self.refresh()
         self._last_generation_error = None
-        result = self.controller.product_result(operation.operation_id)
+        self._precomputed_preview = precomputed_preview
         self._viewer_operation_id = None
         self._show_selected_result(operation, result, emit=True)
         self.refresh()
 
     def _export(self) -> None:
+        from pathlib import Path
+        from .postprocessing.indexed_tube import GenerationCancelled
+        from .ux.background_runner import run_export_with_hud
+
         operation = self._selected_operation()
         if operation is None or not self.export_button.isEnabled():
             return
         destination = QFileDialog.getExistingDirectory(self, self._t("export"))
-        if destination:
-            self.commands.execute_command(
-                "export_operation",
-                operation.operation_id,
-                destination,
-                origin="gui",
+        if not destination:
+            return
+        win = self.window() if hasattr(self, "window") else None
+        hud = getattr(win, "slice_progress_hud", None) if win is not None else None
+        op_id = operation.operation_id
+
+        def _do_export(cancelled, progress_cb):
+            if hasattr(self.controller, "export_operation_product"):
+                try:
+                    return self.controller.export_operation_product(
+                        op_id, destination, cancelled=cancelled, progress_callback=progress_cb
+                    )
+                except TypeError:
+                    return self.controller.export_operation_product(op_id, destination)
+            return self.commands.execute_command("export_operation", op_id, destination, origin="gui")
+
+        try:
+            run_export_with_hud(
+                _do_export,
+                parent=self,
+                target_name=Path(destination).name or destination,
+                hud=hud,
+                language=self.language,
             )
+        except GenerationCancelled:
+            return
 
     def _cancel(self) -> None:
         self.commands.execute_command("cancel_generation", origin="gui")
@@ -782,13 +968,23 @@ class PlanarPage(_PlanarPageView):
     def _show_selected_result(self, operation: Any, result: Any, *, emit: bool = False) -> None:
         if operation is None or result is None:
             return
-        if self._viewer_operation_id == operation.operation_id and not emit:
+        preview_key = (operation.operation_id, id(result.preview_toolpath))
+        if (
+            self._viewer_operation_id == operation.operation_id
+            and getattr(self, "_loaded_preview_key", None) == preview_key
+            and not emit
+        ):
             return
         if hasattr(self.viewer, "load_gcode_preview"):
-            self.viewer.load_gcode_preview(
-                _preview_from_generated_toolpath(result.preview_toolpath)
-            )
-            self._set_path_display(self.path_display_combo.currentIndex())
+            cached = getattr(self, "_precomputed_preview", None)
+            if cached is not None and cached[0] == preview_key:
+                preview_obj = cached[1]
+            else:
+                preview_obj = _preview_from_generated_toolpath(result.preview_toolpath)
+            if hasattr(self.viewer, "set_quality_mode"):
+                self.viewer.set_quality_mode(str(self.path_display_combo.currentData()))
+            self.viewer.load_gcode_preview(preview_obj)
+            self._loaded_preview_key = preview_key
         self._viewer_operation_id = operation.operation_id
         if emit:
             self.preview_ready.emit(result.preview_toolpath)
@@ -855,36 +1051,9 @@ class PlanarPage(_PlanarPageView):
 
 def _preview_from_generated_toolpath(toolpath: GeneratedToolpath) -> GCodePreview:
     """Build a viewer payload without presenting a generated path as imported NC."""
+    from .gcode_preview import preview_from_generated_toolpath
 
-    segments = toolpath.to_preview_segments()
-    layers = [segment.layer for segment in segments]
-    points = [point for segment in segments for point in (segment.start, segment.end)]
-    bounds = None
-    if points:
-        bounds = (
-            (
-                min(point[0] for point in points),
-                min(point[1] for point in points),
-                min(point[2] for point in points),
-            ),
-            (
-                max(point[0] for point in points),
-                max(point[1] for point in points),
-                max(point[2] for point in points),
-            ),
-        )
-    return GCodePreview(
-        source_path=Path(f"<generated:{toolpath.operation_id}>"),
-        segments=segments,
-        total_segment_count=len(segments),
-        layer_min=min(layers, default=0),
-        layer_max=max(layers, default=-1),
-        bounds=bounds,
-        move_counts=dict(Counter(segment.move_type for segment in segments)),
-        role_counts=dict(Counter(segment.extrusion_role for segment in segments)),
-        rotary_axes=[],
-        coordinate_transform=toolpath.coordinate_frame,
-    )
+    return preview_from_generated_toolpath(toolpath)
 
 
 __all__ = ["PlanarPage"]

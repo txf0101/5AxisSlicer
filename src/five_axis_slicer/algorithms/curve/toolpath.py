@@ -38,7 +38,9 @@ def curve_paths(
     if operation.operation_type == "curve_multi_pass":
         paths = []
         for layer in range(parameters.layer_count):
-            samples = _height_offset(plan.samples, layer * parameters.layer_height_mm)
+            samples = _height_offset(
+            plan.samples, layer * parameters.layer_height_mm, parameters.bead_width_mm
+        )
             if layer % 2:
                 samples = _reverse_samples(samples)
             paths.append(
@@ -228,8 +230,10 @@ def _append_deposition_points(
         previous = current
 
 
-def _height_offset(samples: tuple[CurveSample, ...], distance: float) -> tuple[CurveSample, ...]:
-    return tuple(
+def _height_offset(
+    samples: tuple[CurveSample, ...], distance: float, bead_width_mm: float = 0.0
+) -> tuple[CurveSample, ...]:
+    result = tuple(
         CurveSample(
             _add(item.position, _scale(item.surface_normal, distance)),
             item.tangent,
@@ -240,16 +244,44 @@ def _height_offset(samples: tuple[CurveSample, ...], distance: float) -> tuple[C
         )
         for item in samples
     )
+    if abs(distance) > 1.0e-12:
+        _check_height_offset_regularity(samples, result, distance, bead_width_mm)
+    return result
+
+
+def _check_height_offset_regularity(
+    base: tuple[CurveSample, ...],
+    offset: tuple[CurveSample, ...],
+    distance: float,
+    bead_width_mm: float,
+) -> None:
+    for (base_a, base_b), (off_a, off_b) in zip(
+        zip(base, base[1:]), zip(offset, offset[1:])
+    ):
+        base_seg = _subtract(base_b.position, base_a.position)
+        off_seg = _subtract(off_b.position, off_a.position)
+        if _dot(base_seg, off_seg) <= 1.0e-12:
+            raise CurveGeometryError(
+                "curve.height_offset_cusp",
+                off_b.source_edge_id,
+                f"normal offset {distance:.9g} mm exceeds concave curvature radius",
+            )
+    tolerance = max(bead_width_mm * 0.05, 1.0e-6)
+    if _polyline_self_intersects(offset, tolerance):
+        raise CurveGeometryError(
+            "curve.height_offset_self_intersection",
+            detail=f"normal offset {distance:.9g} mm creates a self-intersection",
+        )
 
 
 def height_offset_curve_samples(
-    samples: tuple[CurveSample, ...], distance_mm: float
+    samples: tuple[CurveSample, ...], distance_mm: float, bead_width_mm: float = 0.0
 ) -> tuple[CurveSample, ...]:
     """Return a checked normal offset for the restricted Freeform workflow."""
 
     if not math.isfinite(distance_mm) or distance_mm < 0.0:
         raise ValueError("distance_mm must be finite and non-negative")
-    return _height_offset(samples, distance_mm)
+    return _height_offset(samples, distance_mm, bead_width_mm)
 
 
 def _lateral_offset(
