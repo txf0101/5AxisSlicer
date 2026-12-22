@@ -209,12 +209,12 @@ complexity = 15
 "i18n_catalog.py:detect_system_language" = { complexity = 31 }
 "i18n_catalog.py:translate_en_text" = { complexity = 21 }
 "kinematics/rotary.py:solve_prescribed_rotary_trajectory" = { function_lines = 136, complexity = 30 }
-"kinematics/xyzac.py" = { module_lines = 1151 }
+"kinematics/xyzac.py" = { module_lines = 1180 }
 "kinematics/xyzac.py:_build_fast_workpiece_ac_evaluator" = { function_lines = 75, complexity = 19 }
 "kinematics/xyzac.py:_motion_limit_issues" = { complexity = 20 }
 "kinematics/xyzac.py:_motion_limit_issues_arrays" = { complexity = 18 }
 "kinematics/xyzac.py:_try_solve_xyzac_vectorized" = { function_lines = 295, complexity = 59 }
-"kinematics/xyzac.py:solve_xyzac_trajectory" = { function_lines = 75 }
+"kinematics/xyzac.py:solve_xyzac_trajectory" = { function_lines = 83 }
 "manufacturing/coordinates.py" = { module_lines = 1076 }
 "manufacturing/coordinates.py:DirectionReference.__post_init__" = { complexity = 17 }
 "manufacturing/freeform_parameters.py:FreeformOperationDefinition.__post_init__" = { complexity = 19 }

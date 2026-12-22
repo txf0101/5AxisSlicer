@@ -176,6 +176,7 @@ def solve_xyzac_trajectory(
     T_workpiece_from_build: RigidTransform | None = None,
     checkpoint: Callable[[], None] | None = None,
     preferred_joint_positions: tuple[Mapping[str, float], ...] | None = None,
+    singularity_mitigation: Any | None = None,
 ) -> MachineAxisTrajectory:
     """Solve XYZAC samples and report motion-limit violations."""
 
@@ -198,7 +199,10 @@ def solve_xyzac_trajectory(
             preferred_joint_positions=preferred_joint_positions,
         )
         if fast_result is not None:
-            return fast_result
+            return _maybe_mitigate(
+                toolpath, fast_result, profile, singularity_mitigation,
+                tool_length_mm, fixed_axis, T_workpiece_from_build,
+            )
     samples: list[MachineAxisSample] = []
     issues: list[ValidationIssue] = []
     previous: Mapping[str, float] | None = None
@@ -234,13 +238,38 @@ def solve_xyzac_trajectory(
         previous = positions
     issues.extend(_singularity_issues(samples))
     issues.extend(_motion_limit_issues(samples, profile))
-    return MachineAxisTrajectory(
+    result = MachineAxisTrajectory(
         f"{toolpath.toolpath_id}-xyzac-v1",
         profile.profile_id,
         toolpath.toolpath_id,
         tuple(samples),
         tuple(issues),
         float(tool_length_mm),
+    )
+    return _maybe_mitigate(
+        toolpath, result, profile, singularity_mitigation,
+        tool_length_mm, fixed_axis, T_workpiece_from_build,
+    )
+
+
+def _maybe_mitigate(
+    toolpath: GeneratedToolpath,
+    trajectory: MachineAxisTrajectory,
+    profile: MachineProfile,
+    config: Any | None,
+    tool_length_mm: float,
+    fixed_axis: Vector3,
+    T_workpiece_from_build: RigidTransform | None,
+) -> MachineAxisTrajectory:
+    if config is None or not config.enabled:
+        return trajectory
+    from .singularity import apply_singularity_mitigation
+
+    return apply_singularity_mitigation(
+        toolpath, trajectory, profile, config,
+        tool_length_mm=tool_length_mm,
+        fixed_machine_nozzle_axis=fixed_axis,
+        T_workpiece_from_build=T_workpiece_from_build,
     )
 
 
