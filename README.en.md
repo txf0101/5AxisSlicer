@@ -16,12 +16,6 @@
 
 ---
 
-## 📰 News
-
-- **V3.0 (Current Release)**: All five 5-axis workbenches (Planar, Curve, Freeform, Rotary, Tube) unified under a clean 5-step guided workflow; background-threaded slicing & O(1)-RAM streaming G-code export eliminate UI freezes across all operations; **10-language** live UI switching with automatic OS locale detection (defaults to English if unmatched); Bambu-style persistent craft presets; and 5 built-in parametric `.step` benchmark models.
-
----
-
 ## 👋 Overview
 
 **5AxisSlicer** is a desktop 5-axis slicing workbench built for polymer/resin 5-axis additive manufacturing (especially XYZAC trunnion-table FDM printers). Unlike mesh-only slicers that approximate surfaces with triangles, 5AxisSlicer operates directly on native **CAD B-Rep solids (`.STEP` / `.STP`)** to preserve exact surface normals and topology—enabling support-free printing of curved tubes, blisks, twisted fan blades, freeform shells, and rotary mandrels.
