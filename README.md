@@ -1,9 +1,9 @@
 <h1 align="center">5AxisSlicer V3.0</h1>
 
-<p align="center"><strong>面向桌面级五轴 FDM / 树脂增材制造的原生 STEP 五轴切片与运动仿真工作台</strong></p>
+<p align="center"><strong>Native-STEP 5-Axis Additive Manufacturing Slicer &amp; Motion Simulation Workbench</strong></p>
 
 <p align="center">
-  <strong>简体中文</strong> &nbsp;·&nbsp; <a href="README.en.md">English</a>
+  <strong>English</strong> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
@@ -16,36 +16,36 @@
 
 ---
 
-## 👋 简介
+## 👋 Overview
 
-**5AxisSlicer** 是一款专为五轴增材制造（尤其是 XYZAC 双转台五轴 FDM 打印机）打造的桌面切片软件。它直接读取原生 **CAD 实体模型（`.STEP` / `.STP`）**，保留精确的曲面法向与边界拓扑，不再受限于传统三角网格（STL）的台阶近似，帮助你免支撑打印弯管、叶轮、风扇叶片、曲面壳体与回转件。
+**5AxisSlicer** is a desktop 5-axis slicing workbench built for polymer/resin 5-axis additive manufacturing (especially XYZAC trunnion-table FDM printers). Unlike mesh-only slicers that approximate surfaces with triangles, 5AxisSlicer operates directly on native **CAD B-Rep solids (`.STEP` / `.STP`)** to preserve exact surface normals and topology—enabling support-free printing of curved tubes, blisks, twisted fan blades, freeform shells, and rotary mandrels.
 
-- **5 步线性上手** &nbsp;顶部五步向导（导入模型 → 硬件与耗材 → 坐标系装夹 → 切片与参数 → 仿真与导出），自动识别零件特征，点一下即可开切，无需手写配置文件。
-- **百万段刀路丝滑预览** &nbsp;采用 OpenGL VBO/IBO 与交互式 LOD 渲染，旋转缩放 60 FPS 不卡顿；G-code 导出采用 O(1) 内存流式写入，导出超大路径不占内存、窗口不白屏。
-- **仿拓竹工艺预设** &nbsp;左侧常驻【① 几何选区 | ② 打印工艺】双栏，修改参数自动持久化记忆，支持保存/切换/删除自定义预设，一键重置默认。
-- **全路径运动学与防碰撞** &nbsp;内置 XYZAC 逆解平滑、极点奇异（`A ≈ 0°`）保护、喷嘴包络与已沉积材料（IPW）精确碰撞检查，并支持导出前逐层 3D 预览与运动仿真。
+- **5-Step Linear Workflow** &nbsp;Guided top bar (Import Model → Hardware → Coordinates → Slicing → Simulation & Export) with one-click geometry auto-detection—no manual JSON editing required.
+- **60 FPS Viewport & Zero-Freeze Export** &nbsp;OpenGL VBO/IBO rendering with interactive LOD keeps million-segment toolpaths smooth during orbit/zoom; all slicing and streaming G-code exports run off the UI thread with live progress and instant cancellation.
+- **Persistent Process Presets** &nbsp;Docked `① Geometry | ② Print Process` sidebar remembers your last edits across restarts, supports saving/switching/deleting named user presets, and offers one-click reset to defaults.
+- **5-Axis Kinematics & Collision Checking** &nbsp;Built-in XYZAC inverse kinematics smoothing, `A ≈ 0°` pole-singularity cone smoothing & rotary-step subdivision, nozzle envelope & in-process workpiece (IPW) collision validation, and interactive motion replay.
 
 ---
 
-## 🧩 五大五轴切片工作台
+## 🧩 Five-Axis Workbenches
 
 <p align="center">
-  <img src="example/benchmarks/benchmarks_preview.png" width="100%" alt="5AxisSlicer V3.0 五大工作台基准测试模型预览">
+  <img src="example/benchmarks/benchmarks_preview.png" width="100%" alt="5AxisSlicer V3.0 Benchmark Models Preview">
 </p>
 
-| 工作台 | 适用零件 | 自动识别与核心能力 | 对应测试模型 |
+| Workbench | Best For | Auto-Detection & Capabilities | Benchmark Model |
 | :--- | :--- | :--- | :--- |
-| **管状工作台 (Tube)** | 空间弯管、进排气歧管、带法兰管件 | 自动识别管体、底座与起止参考圆端面；支持加厚实体、分度薄壁与连续螺旋 | `(a) 01_sbend_spatial_tube.step` |
-| **自由曲面工作台 (Freeform)** | 整体叶盘、多叶片叶轮、风扇、曲面壳体 | 一键识别中心轮毂 + 外围叶片；支持轮毂与叶片一体径向生长、曲面贴合与实体填充 | `(b) 02_twisted_blisk_impeller.step` |
-| **曲线工作台 (Curve)** | 空间导引加强筋、导电轨迹、曲面特征线 | 自动识别导引边链与相邻支撑面，沿空间曲线驱动五轴法向沉积 | `(c) 03_singularity_saddle_dome.step` |
-| **回转工作台 (Rotary)** | 螺旋芯轴、圆柱/圆锥变径件、蜗杆类零件 | 自动识别回转基体、回转轴与特征面；支持回转螺旋、回转薄壁与局部环绕 | `(d) 04_helical_rotary_mandrel.step` |
-| **平面工作台 (Planar)** | 通用结构件、多角度分度台阶、悬垂支架 | 自动识别打印实体与建造参考面；支持往复填充、偏置轮廓、薄壁、螺旋与支撑 | `(e) 05_indexed_overhang_bracket.step` |
+| **Tube** | Curved pipes, manifolds, flanged ducts | Auto-detects tube solid, base flange, and circular entry/exit ports; supports Buildup, Indexed Thin-Wall, and Continuous Spiral | `(a) 01_sbend_spatial_tube.step` |
+| **Freeform** | Blisks, impellers, fans, freeform shells | One-click Hub + Blades detection; monolithic hub-and-blade radial growth, surface conformal, and solid fill | `(b) 02_twisted_blisk_impeller.step` |
+| **Curve** | Spatial ribs, conductive traces, guiding curves | Auto-detects connected guide edge chains and adjacent support faces for 5-axis normal-driven deposition | `(c) 03_singularity_saddle_dome.step` |
+| **Rotary** | Helical mandrels, cones, auger-like parts | Auto-detects mandrel body, rotary axis, and features; supports helical, thin-wall, and local wrap-around | `(d) 04_helical_rotary_mandrel.step` |
+| **Planar** | Structural parts, indexed steps, brackets | Auto-detects target solids and build reference planes; supports Zigzag, Offset, Thin Wall, Spiral, and Support | `(e) 05_indexed_overhang_bracket.step` |
 
 ---
 
-## 🚀 快速开始
+## 🚀 Quick Start
 
-### 1. 安装依赖（Python 3.10 – 3.12，推荐 Windows）
+### 1. Install (Python 3.10 – 3.12, Windows recommended)
 
 ```bash
 git clone https://github.com/txf0101/5AxisSlicer.git
@@ -55,50 +55,50 @@ python -m venv .venv
 python -m pip install -e .
 ```
 
-### 2. 启动工作台
+### 2. Launch
 
 ```bash
 python run_app.py
 ```
 
-Windows 用户也可以在安装完环境后直接双击根目录下的 `start_slicer.bat` 启动。
+On Windows, you can also double-click `start_slicer.bat` in the project root.
 
-### 3. 五步完成一次五轴切片
+### 3. Slice in 5 Steps
 
-1. **导入模型**：点击【导入 STEP 实体模型】打开自己的 `.step` / `.stp` 文件，或直接点击【快速测试示例】体验内置算例（也支持 `.stl` / `.obj` / `.3mf` 一键快速切片）。
-2. **硬件与耗材**：选择五轴机床（默认 `Own AC FDM`）、喷嘴口径与伸出总长、打印耗材。
-3. **坐标系装夹**：保持 CAD 原始原点（推荐）或一键底面居中，可微调转台装夹偏置。
-4. **切片与参数**：确认顶部推荐的工作台，在左侧【① 几何选区】点一次【⚡ 自动识别】，按需在【② 打印工艺】微调层高/线宽/速度/风扇，然后点击右上角 **▶ 开始切片**。
-5. **仿真与导出**：在 3D 视口旋转检查刀路，切片完成后点击右上角亮起的 **↓ 导出 G-code...** 另存为 `.gcode`，或进入第 5 步进行碰撞仿真与校验包导出。
+1. **Import Model**: Click **Import STEP Solid Model** (`.step` / `.stp`) or try a Quick Sample (also supports quick-slicing `.stl` / `.obj` / `.3mf` meshes).
+2. **Hardware**: Confirm your 5-axis machine (`Own AC FDM`), nozzle orifice & stick-out length, and filament.
+3. **Coordinates**: Keep the CAD origin (recommended) or center on the bounding-box bottom; adjust table placement if needed.
+4. **Slicing**: Pick the recommended workbench, click **⚡ Auto-Detect** under `① Geometry`, tune layer height/speed/cooling under `② Print Process`, and click **▶ Slice Now**.
+5. **Simulation & Export**: Inspect the 3D toolpath smoothly, click **↓ Export G-code...** to save directly as `.gcode`, or enter Step 5 for collision simulation and verification bundles.
 
 ---
 
-## 🌍 多语言支持（10 种语言）
+## 🌍 Multi-Language Support (10 Locales)
 
-软件首次启动会自动匹配操作系统的默认语言（未匹配时默认使用 **English**），也可随时通过顶部工具栏的**语言下拉菜单**或 `工具 → 语言` 实时切换，无需重启：
+On first launch, 5AxisSlicer automatically matches your OS system locale and falls back to **English** if unmatched. Switch live anytime via the top toolbar **Language dropdown** or `Tools → Language`:
 
 `English` · `简体中文` · `繁體中文` · `Français` · `Deutsch` · `日本語` · `한국어` · `Русский` · `Español` · `Português`
 
 ---
 
-## 📂 内置参数化基准测试模型
+## 📂 Built-in Parametric Benchmark Models
 
-仓库在 [`example/benchmarks/`](example/benchmarks/) 目录自带 5 个轻量级原生 `.step` 测试件（全部由 [`scripts/generate_benchmark_models.py`](scripts/generate_benchmark_models.py) 参数化生成，可直接导入软件测试全部 5 个工作台及 `A ≈ 0°` 极点奇异行为）：
+Five lightweight native `.step` test parts are included in [`example/benchmarks/`](example/benchmarks/) (generated parametrically by [`scripts/generate_benchmark_models.py`](scripts/generate_benchmark_models.py)) to test all 5 workbenches and `A ≈ 0°` pole-singularity behavior out of the box:
 
-- `01_sbend_spatial_tube.step` — 法兰底座 + S 型双弯空心管（管状工作台）
-- `02_twisted_blisk_impeller.step` — 锥形轮毂 + 6 片三维扭曲叶片（自由曲面工作台）
-- `03_singularity_saddle_dome.step` — 法向掠过 `+Z` 极点的双曲马鞍球冠（曲线 / 奇异点压测）
-- `04_helical_rotary_mandrel.step` — 阶梯圆锥芯轴 + 螺旋肋筋（回转工作台）
-- `05_indexed_overhang_bracket.step` — 多台阶带孔悬垂支架（平面工作台）
+- `01_sbend_spatial_tube.step` — Flange base + S-bend hollow tube (Tube Workbench)
+- `02_twisted_blisk_impeller.step` — Tapered hub + 6 twisted 3D blades (Freeform Workbench)
+- `03_singularity_saddle_dome.step` — Hyperbolic saddle dome sweeping across the `+Z` pole (Curve / Singularity)
+- `04_helical_rotary_mandrel.step` — Stepped conical mandrel + helical flight (Rotary Workbench)
+- `05_indexed_overhang_bracket.step` — Multi-stepped bracket with overhangs (Planar Workbench)
 
-更多操作手册与格式规范请查阅 [`docs/guides/`](docs/guides/) 与 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
+For detailed guides and file format specifications, see [`docs/guides/`](docs/guides/) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
-## 📄 授权与版权声明
+## 📄 License
 
-本项目采用 **5AxisSclicer Non-Commercial Source-Available License (v1.0)**，完整条款见 [`LICENSE`](LICENSE)：
+This project is distributed under the **5AxisSclicer Non-Commercial Source-Available License (v1.0)** — see [`LICENSE`](LICENSE) for full terms:
 
-- 仅允许用于**个人学习、学术研究与非商业用途**。
-- **严禁**任何未经作者书面许可的商业使用、商用分发、SaaS 托管或集成到商业软硬件产品中；违者将依法追究法律责任。
-- **严禁**使用任何人工智能系统、大语言模型（LLM）或智能体（Agent）对本项目进行复刻、反向工程、重写、覆写或用于模型训练。
+- Permitted **strictly for personal learning, academic research, and non-commercial use**.
+- **Commercial use** without prior written authorization from the copyright holder is strictly prohibited and subject to legal action.
+- **Cloning, reverse-engineering, rewriting, or training** via any AI system, LLM, or autonomous agent is strictly prohibited.
