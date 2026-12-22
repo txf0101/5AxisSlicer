@@ -284,6 +284,9 @@ QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
     background-color: @DISABLED_BACKGROUND@;
     color: @DISABLED_TEXT@;
 }
+QComboBox {
+    combobox-popup: 0;
+}
 QComboBox::drop-down {
     border: 0;
     width: 22px;
@@ -589,6 +592,9 @@ QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleS
     border-top: 2px solid #1C7383;
     border-left: 2px solid #1C7383;
     background-color: #F7FBFB;
+}
+QComboBox {
+    combobox-popup: 0;
 }
 QAbstractSpinBox::up-button, QAbstractSpinBox::down-button, QComboBox::drop-down {
     background-color: #F0F1F3;
