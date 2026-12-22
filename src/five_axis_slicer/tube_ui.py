@@ -856,9 +856,7 @@ class TubeSetupPage(QWidget):
 
         win = self.window() if hasattr(self, "window") else None
         cur_settings = (
-            getattr(win, "process_gcode_settings", None)
-            if win is not None
-            else None
+            getattr(win, "process_gcode_settings", None) if win is not None else None
         ) or ProcessGCodeSettings()
         self.craft_panel = PrintCraftPanel(
             tabs,
@@ -897,7 +895,9 @@ class TubeSetupPage(QWidget):
             self.craft_panel.set_language(self.language)
         if hasattr(self, "step4_tuning_box"):
             self.step4_tuning_box.setTitle(
-                "Reference Ports & Section Tuning (Optional)" if is_en else "参考端口与截面微调 (可选)"
+                "Reference Ports & Section Tuning (Optional)"
+                if is_en
+                else "参考端口与截面微调 (可选)"
             )
         if hasattr(self, "step4_pick_entry_btn"):
             self.step4_pick_entry_btn.setText("3D Pick Entry Port" if is_en else "3D 重选起始端口")
@@ -906,9 +906,13 @@ class TubeSetupPage(QWidget):
         if hasattr(self, "step4_wedge_label"):
             self.step4_wedge_label.setText("Max Wedge Angle:" if is_en else "最大楔形倾角:")
         if hasattr(self, "step4_action_box"):
-            self.step4_action_box.setTitle("5-Axis Tube Slicing & Results" if is_en else "五轴弯管切片与结果")
+            self.step4_action_box.setTitle(
+                "5-Axis Tube Slicing & Results" if is_en else "五轴弯管切片与结果"
+            )
         if hasattr(self, "step4_generate_button"):
-            self.step4_generate_button.setText("▶ Generate Tube Toolpath" if is_en else "▶ 生成五轴弯管刀路")
+            self.step4_generate_button.setText(
+                "▶ Generate Tube Toolpath" if is_en else "▶ 生成五轴弯管刀路"
+            )
         if hasattr(self, "step4_cancel_button"):
             self.step4_cancel_button.setText("Cancel" if is_en else "取消生成")
         if hasattr(self, "step4_preview_button"):
@@ -916,7 +920,9 @@ class TubeSetupPage(QWidget):
         if hasattr(self, "step4_export_button"):
             self.step4_export_button.setText("Export Bundle" if is_en else "导出结果包")
         if hasattr(self, "step4_simulation_button"):
-            self.step4_simulation_button.setText("Motion Simulation & Collision" if is_en else "运动仿真与碰撞检查")
+            self.step4_simulation_button.setText(
+                "Motion Simulation & Collision" if is_en else "运动仿真与碰撞检查"
+            )
 
     def _highlight_tube_entities(
         self,
@@ -1056,7 +1062,11 @@ class TubeSetupPage(QWidget):
                 self.operation_type_combo.setCurrentIndex(idx)
             self._execute_command("create_operation", operation_type=target_type)
             existing = next(
-                (op for op in reversed(self.controller.operations) if op.operation_type == target_type),
+                (
+                    op
+                    for op in reversed(self.controller.operations)
+                    if op.operation_type == target_type
+                ),
                 None,
             )
         if existing is None and self.controller.operations:
@@ -1291,7 +1301,9 @@ class TubeSetupPage(QWidget):
                 operations.addChild(item)
                 self._tree_items[operation_node] = item
             self._tree_items[OPERATION_NODE] = operations
-        project.setExpanded(True); setup.setExpanded(True); operations.setExpanded(True)
+        project.setExpanded(True)
+        setup.setExpanded(True)
+        operations.setExpanded(True)
         self._apply_advanced_cs_tree_filter()
         selected = (
             selected

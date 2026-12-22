@@ -187,7 +187,7 @@ def detect_curve_geometry(model: Any) -> dict[str, Any] | None:
     return {
         "edge_ids": [best_edge.edge_id],
         "reversed_flags": [False],
-        "support_face_id": best_face.face_id if has_face else None,
+        "support_face_id": best_face.face_id if best_face is not None else None,
         "body_id": getattr(best_edge, "body_id", None),
         "normal_source": "surface_normal" if has_face else "fixed_z",
         "normal_mode": "adjacent_face" if has_face else "specified",

@@ -487,6 +487,7 @@ def _get_fast_pose_helpers(machine):
     cached = _FAST_POSE_CACHE.get(key)
     if cached is not None:
         return cached
+    result: tuple[object, object, object]
     try:
         from ..kinematics.xyzac import _build_fast_workpiece_ac_evaluator, _fast_tool_mount_coeffs
         wp_eval = _build_fast_workpiece_ac_evaluator(machine)

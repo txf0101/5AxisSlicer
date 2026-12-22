@@ -49,8 +49,8 @@ from .automation_routes import AutomationRouter
 from .background_load import ResultLoadCoordinator
 from .gcode_preview import ROLE_COLORS, rgb_to_hex, role_label
 from .i18n_catalog import (
-    SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGE_CODES,
+    SUPPORTED_LANGUAGES,
     apply_i18n_to_window,
     base_ui_language,
     detect_system_language,
@@ -88,6 +88,7 @@ from .tube_script_service import ProjectOpenCancelled, TubeScriptService
 from .tube_ui import TubeSetupPage
 from .ui_controls import action_button, scrollable_panel
 from .ui_menu_titles import set_menu_titles
+from .ux import attach_workflow_stepper, open_resource_setup_dialog
 from .viewer import ModelViewer
 from .workbench_issue_ui import command_error_text
 from .workbench_setup_panel import WorkbenchSetupPanel, confirm_setup_change, draft_setup_prompt
@@ -99,7 +100,6 @@ from .workbench_setup_scope import (
     resolve_bindings,
 )
 from .workbenches import WORKBENCHES, WorkbenchInfo
-from .ux import attach_workflow_stepper, open_resource_setup_dialog
 
 ROOT = Path(__file__).resolve().parents[2]
 DEMO_STEP = ROOT / "example" / "叶轮" / "叶轮.stp"
@@ -749,7 +749,10 @@ class MainWindow(QMainWindow):
 
         if not self._commit_local_setup_editor():
             raise RuntimeError("model import cancelled while local Setup has unapplied drafts")
-        started_from_home = self.stack.currentWidget() in {self.home_page, getattr(self, "import_landing_page", None)}
+        started_from_home = self.stack.currentWidget() in {
+            self.home_page,
+            getattr(self, "import_landing_page", None),
+        }
         with model_commit.publication_transaction(self):
             previous_controller = self.tube_page.controller
             previous_planar = self.planar_page.controller
@@ -1947,7 +1950,9 @@ class MainWindow(QMainWindow):
         self.home_page = self._build_home_page()
         self.session_page = self._build_session_page()
         self.tube_page = TubeSetupPage(self, viewer_factory=self._model_viewer_factory)
-        self.tube_page.back_requested.connect(lambda: workbench_navigation.return_from_tube_page(self))
+        self.tube_page.back_requested.connect(
+            lambda: workbench_navigation.return_from_tube_page(self)
+        )
         self.tube_page.open_step_requested.connect(self.open_model_dialog)
         self.tube_page.update_source_requested.connect(self._update_model_from_source_ui)
         self.tube_page.save_requested.connect(self.save_project_dialog)
@@ -1967,7 +1972,9 @@ class MainWindow(QMainWindow):
         self.result_page = ResultPreviewPage(
             viewer_factory=self._result_viewer_factory, parent=self
         )
-        self.result_page.back_requested.connect(lambda: workbench_navigation.return_to_previous_page(self))
+        self.result_page.back_requested.connect(
+            lambda: workbench_navigation.return_to_previous_page(self)
+        )
         self.result_page.load_demo_requested.connect(self._load_results_demo_from_ui)
         self.result_page.open_gcode_requested.connect(self.open_result_gcode_dialog)
         self.result_page.open_step_requested.connect(self.open_result_model_dialog)
@@ -2084,9 +2091,7 @@ class MainWindow(QMainWindow):
         for code, native_name in SUPPORTED_LANGUAGES:
             action = QAction(native_name, self)
             action.setCheckable(True)
-            action.triggered.connect(
-                lambda _checked=False, value=code: self.set_language(value)
-            )
+            action.triggered.connect(lambda _checked=False, value=code: self.set_language(value))
             self.language_action_group.addAction(action)
             self.language_actions[code] = action
 

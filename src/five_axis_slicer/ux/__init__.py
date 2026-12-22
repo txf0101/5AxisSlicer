@@ -36,8 +36,10 @@ from .stepper_widget import StepSnapshot, WorkflowStepperBar, attach_workflow_st
 from .tube_picker import TubeGeometryPickerWidget, detect_tube_geometry
 
 __all__ = [
+    "BUILTIN_CRAFT_PRESETS",
     "CollapsibleSection",
     "CurveGeometryPickerWidget",
+    "DEFAULT_CRAFT_PARAMS",
     "HubBladesPickerWidget",
     "IssueGuidance",
     "ModelImportLandingPage",
@@ -54,15 +56,20 @@ __all__ = [
     "WorkflowStepperBar",
     "attach_workflow_stepper",
     "check_workbench_mismatch",
+    "delete_user_craft_preset",
     "detect_curve_geometry",
     "detect_hub_and_blades_payload",
     "detect_planar_geometry",
     "detect_rotary_geometry",
     "detect_tube_geometry",
     "install_glossary_tooltips",
+    "load_craft_state",
+    "load_last_process_settings",
     "lookup_glossary_tooltip",
     "open_resource_setup_dialog",
     "recommend_workbench_for_mesh",
     "recommend_workbench_for_step",
+    "save_last_craft_state",
+    "save_user_craft_preset",
     "translate_issue_to_guidance",
 ]

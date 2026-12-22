@@ -6,7 +6,6 @@ from collections.abc import Callable
 from typing import Any
 
 from PyQt5.QtWidgets import (
-    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -20,7 +19,6 @@ from PyQt5.QtWidgets import (
 )
 
 from .ui_controls import OptionalDoubleSpinBox
-from .generation_event_pump import throttled_event_pump
 from .models import PickHit, PickRequest
 from .tube_ui_text import TUBE_ISSUE_LABELS
 

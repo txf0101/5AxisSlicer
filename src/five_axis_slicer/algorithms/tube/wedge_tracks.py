@@ -10,7 +10,7 @@ import numpy as np
 from ...models import Vector3
 from .bounded_wedge_paths import build_bounded_candidates
 from .wall_tracks import WallTrackPoint
-from .wedge_layers import LayerBand, _project
+from .wedge_layers import LayerBand
 from .wedge_path_candidates import ResidualTask
 
 
@@ -130,7 +130,7 @@ def build_wedge_tracks(
     seg_ab = proj_arr[1:] - seg_a
     seg_len2 = np.einsum("ki,ki->k", seg_ab, seg_ab)
     seg_valid = seg_len2 > 1e-24
-    paths = []
+    paths: list[tuple[WedgeTrackPoint, ...]] = []
     for path in bounded.paths:
         if not path:
             paths.append(())

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import math
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -39,7 +38,6 @@ from .manufacturing.rotary_parameters import (
     RotaryProfile,
 )
 from .manufacturing.toolpath import GeneratedToolpath
-from .models import Vector3
 from .rotary_commands import RotaryCommandService
 from .rotary_controller import RotaryController
 from .rotary_operation_service import bind_rotary_geometry_references
@@ -799,7 +797,6 @@ class RotaryPage(QWidget):
             self._last_error = str(exc)
 
     def _export(self) -> None:
-        from pathlib import Path
         from .postprocessing.indexed_tube import GenerationCancelled
         from .ux.background_runner import run_export_with_hud
 

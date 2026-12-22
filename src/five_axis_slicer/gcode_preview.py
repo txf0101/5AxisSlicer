@@ -752,7 +752,7 @@ def preview_from_generated_toolpath(
             pos[i, 2] = p[2]
         if source_from_build is not None:
             mat = np.asarray(source_from_build.matrix, dtype=np.float64)
-            pos = (pos.astype(np.float64) @ mat[:3, :3].T + mat[:3, 3]).astype(np.float32)
+            pos[:, :] = (pos.astype(np.float64) @ mat[:3, :3].T + mat[:3, 3]).astype(np.float32)
         starts = pos[:-1]
         ends = pos[1:]
         d = ends - starts
@@ -814,11 +814,16 @@ def preview_from_generated_toolpath(
             total_segment_count=n_seg,
             layer_min=int(layers.min()) if n_seg else 0,
             layer_max=int(layers.max()) if n_seg else -1,
-            bounds=((float(pmin[0]), float(pmin[1]), float(pmin[2])), (float(pmax[0]), float(pmax[1]), float(pmax[2]))),
+            bounds=(
+                (float(pmin[0]), float(pmin[1]), float(pmin[2])),
+                (float(pmax[0]), float(pmax[1]), float(pmax[2])),
+            ),
             move_counts=dict(move_counts),
             role_counts=dict(role_counts),
             rotary_axes=[],
-            coordinate_transform="source" if source_from_build is not None else toolpath.coordinate_frame,
+            coordinate_transform="source"
+            if source_from_build is not None
+            else toolpath.coordinate_frame,
             timeline_arrays=arrays,
         )
 
@@ -835,13 +840,13 @@ def preview_from_generated_toolpath(
         for axis in range(3):
             low[axis] = min(low[axis], point[axis])
             high[axis] = max(high[axis], point[axis])
-    layers = [segment.layer for segment in segments]
+    seg_layers = [segment.layer for segment in segments]
     return GCodePreview(
         source_path=Path(f"<generated:{toolpath.operation_id}>"),
         segments=segments,
         total_segment_count=len(segments),
-        layer_min=min(layers, default=0),
-        layer_max=max(layers, default=-1),
+        layer_min=min(seg_layers, default=0),
+        layer_max=max(seg_layers, default=-1),
         bounds=(None if not segments else ((low[0], low[1], low[2]), (high[0], high[1], high[2]))),
         move_counts=dict(Counter(segment.move_type for segment in segments)),
         role_counts=dict(Counter(segment.extrusion_role for segment in segments)),

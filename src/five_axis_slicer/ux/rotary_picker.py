@@ -333,8 +333,11 @@ def detect_rotary_geometry(
     # Validate topology binding with bind_rotary_geometry_references when possible.
     reference_bound = False
     zero_dir = _zero_direction_for(axis_dir)
+    axis_origin_v3: tuple[float, float, float] = (
+        float(axis_origin[0]), float(axis_origin[1]), float(axis_origin[2])
+    )
     axial_start, axial_end, radius_start, radius_end = _estimate_numeric_profile(
-        mandrel, axis_origin, axis_dir
+        mandrel, axis_origin_v3, axis_dir
     )
 
     if axis_edge_id and surface_ids:
@@ -347,9 +350,12 @@ def detect_rotary_geometry(
                     surface_face_ids=trial_ids,
                 )
                 surface_ids = list(trial_ids)
-                axis_origin = tuple(float(v) for v in bound.frame.axis_origin_mm)
-                axis_dir = tuple(float(v) for v in bound.frame.axis_direction)
-                zero_dir = tuple(float(v) for v in bound.frame.zero_direction)
+                ao = bound.frame.axis_origin_mm
+                ad = bound.frame.axis_direction
+                zd = bound.frame.zero_direction
+                axis_origin = (float(ao[0]), float(ao[1]), float(ao[2]))
+                axis_dir = (float(ad[0]), float(ad[1]), float(ad[2]))
+                zero_dir = (float(zd[0]), float(zd[1]), float(zd[2]))
                 preset = _preset_from_direction(axis_dir)
                 axial_start = float(bound.profile.axial_start_mm)
                 axial_end = float(bound.profile.axial_end_mm)

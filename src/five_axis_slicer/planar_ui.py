@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
@@ -907,7 +906,6 @@ class PlanarPage(_PlanarPageView):
         self.refresh()
 
     def _export(self) -> None:
-        from pathlib import Path
         from .postprocessing.indexed_tube import GenerationCancelled
         from .ux.background_runner import run_export_with_hud
 

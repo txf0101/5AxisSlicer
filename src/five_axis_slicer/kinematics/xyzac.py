@@ -331,7 +331,12 @@ def _build_fast_workpiece_ac_evaluator(
         R = np.broadcast_to(np.eye(3, dtype=np.float64), (n, 3, 3)).copy()
         t = np.zeros((n, 3), dtype=np.float64)
         for joint in chain:
-            zero_m = np.asarray(joint.T_parent_from_child_zero.matrix, dtype=np.float64)
+            zero_tf = joint.T_parent_from_child_zero
+            zero_m = (
+                np.eye(4, dtype=np.float64)
+                if zero_tf is None
+                else np.asarray(zero_tf.matrix, dtype=np.float64)
+            )
             if joint.joint_id == "A":
                 Rj, tj = _rodrigues_batch(joint.axis_direction, joint.rotation_center_mm, a_vals + joint.zero_offset)
                 R, t = _compose_rt_batch(R, t, Rj, tj)
@@ -432,8 +437,8 @@ def _try_solve_xyzac_vectorized(
         if float(np.max(np.abs(m - np.eye(4)))) > 1.0e-12:
             R_wb = m[:3, :3]
             t_wb = m[:3, 3]
-            pos = pos @ R_wb.T + t_wb
-            nax = nax @ R_wb.T
+            pos[:, :] = pos @ R_wb.T + t_wb
+            nax[:, :] = nax @ R_wb.T
 
     # Normalize nozzle axes
     nax_norm = np.linalg.norm(nax, axis=1)
@@ -523,6 +528,7 @@ def _try_solve_xyzac_vectorized(
             k_max = math.ceil((c_eq_hi - base_c) / two_pi) + 1
             # Nearest integer turn to seed_c
             k_near = round((seed_c - base_c) / two_pi)
+            k_candidates: tuple[int, ...]
             if k_min <= k_near <= k_max:
                 k_candidates = (k_near, k_near - 1, k_near + 1)
             else:

@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import replace
 from collections.abc import Callable, Mapping
 import math
+from typing import Any
 
 from ..kinematics.xyzac import (
     MachineAxisSample,
@@ -153,17 +154,7 @@ def plan_machine_operation_transitions(
         elif time_shift == 0.0:
             new_samples.append(old_sample)
         else:
-            new_samples.append(
-                MachineAxisSample(
-                    old_sample.source_point_id,
-                    old_sample.time_s + time_shift,
-                    old_sample.joint_positions,
-                    old_sample.tool_tip_machine_mm,
-                    old_sample.singular,
-                    old_sample.fk_position_error_mm,
-                    old_sample.fk_orientation_error_rad,
-                )
-            )
+            new_samples.append(replace(old_sample, time_s=old_sample.time_s + time_shift))
         old_index += 1
     index_map[len(points)] = len(new_points)
     new_events = []
@@ -216,7 +207,7 @@ def plan_machine_non_deposition_travels(
     T_workpiece_from_build: RigidTransform | None = None,
     sample_step_mm: float = 0.5,
     checkpoint: Callable[[], None] | None = None,
-    _stats: dict[str, int] | None = None,
+    _stats: dict[str, Any] | None = None,
     progress: Callable[[float, str], None] | None = None,
 ) -> tuple[GeneratedToolpath, MachineAxisTrajectory]:
     """Replace colliding same-operation air moves with checked machine hops.

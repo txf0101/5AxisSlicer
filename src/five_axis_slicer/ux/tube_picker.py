@@ -13,7 +13,6 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -225,6 +224,7 @@ def detect_tube_geometry(
     resolved_substrate_id = substrate_body.body_id if substrate_body is not None else None
 
     # 2. Identify inlet/outlet planar reference faces and circular port edges on tube_body.
+    assert tube_body_id is not None
     planar_circ = _annular_planar_faces_for_body(model, tube_body_id)
     annular_faces = [(f, edges) for f, edges in planar_circ if _is_annular_face(edges)]
 

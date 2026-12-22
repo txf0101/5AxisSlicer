@@ -1813,7 +1813,9 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         model_buffer = self._buffers.get("model")
         if self._model_visible and model_buffer is not None and model_buffer.count:
             points.append(_transform_points(model_buffer.vertices, self._model_transform))
-        has_preview_bounds = self.gcode_preview is not None and self.gcode_preview.bounds is not None
+        has_preview_bounds = (
+            self.gcode_preview is not None and self.gcode_preview.bounds is not None
+        )
         path_keys = () if has_preview_bounds else ("path_line", "path_solid", "path_paper")
         for key in (
             *path_keys,

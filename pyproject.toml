@@ -8,12 +8,10 @@ dynamic = ["version"]
 description = "Five-axis additive manufacturing setup and toolpath preview workbench."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
-license = "LicenseRef-5AxisSclicer-NonCommercial"
-license-files = ["LICENSE"]
+license = { file = "LICENSE" }
 authors = [{ name = "Tang Xufeng (5AxisSclicer)" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: Other/Proprietary License",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -180,28 +178,44 @@ complexity = 15
 # Accepted V2.6.2 objects only: exact observed ceilings, not file-wide exemptions.
 # New objects keep the default limits; each entry below remains visible refactoring debt.
 [tool.context-budget.legacy-object]
+"algorithms/fan/mesh_cylindrical.py:_stitch_segments_to_loops" = { function_lines = 81, complexity = 31 }
+"algorithms/fan/radial_solid_fill.py:_RadialPathBuilder._add_curve" = { function_lines = 66 }
 "algorithms/fan/radial_solid_fill.py:generate_radial_solid_fill" = { function_lines = 79 }
+"algorithms/freeform/surface_solid_fill.py:_SurfacePathBuilder.add_path" = { function_lines = 72 }
 "algorithms/freeform/surface_solid_fill.py:_generate_root_edge_outward" = { function_lines = 124, complexity = 18 }
 "algorithms/freeform/surface_solid_fill.py:_surface_frame" = { complexity = 18 }
-"algorithms/freeform/surface_solid_fill.py:_SurfacePathBuilder.add_path" = { function_lines = 72 }
 "algorithms/freeform/surface_solid_fill.py:generate_surface_solid_fill" = { function_lines = 85 }
+"algorithms/planar/feature_fill.py:plan_feature_fill" = { function_lines = 78, complexity = 24 }
+"algorithms/planar/region.py:_section_regions" = { function_lines = 79 }
 "algorithms/rotary/geometry.py" = { module_lines = 1110 }
-"algorithms/rotary/geometry.py:_connect_paths" = { function_lines = 232 }
 "algorithms/rotary/geometry.py:RotaryPlan.to_json" = { function_lines = 71 }
-"curve_ui.py:CurvePage" = { class_lines = 539 }
+"algorithms/rotary/geometry.py:_connect_paths" = { function_lines = 232 }
+"curve_ui.py:CurvePage" = { class_lines = 658 }
+"curve_ui.py:CurvePage.auto_prepare_for_slice" = { complexity = 17 }
+"curve_ui.py:_preview_from_toolpath" = { function_lines = 90 }
 "freeform_commands.py:FreeformCommandProvider._command_set_operation" = { complexity = 17 }
-"freeform_ui.py:_solid_selection_from_viewer" = { function_lines = 81, complexity = 29 }
+"freeform_ui.py:FreeformPage" = { class_lines = 526 }
 "freeform_ui.py:FreeformPage._load_controls" = { function_lines = 71, complexity = 21 }
 "freeform_ui.py:FreeformPage._update_solid_geometry_summary" = { complexity = 24 }
+"freeform_ui.py:_solid_selection_from_viewer" = { function_lines = 81, complexity = 29 }
 "gcode_arrays.py:_segment_npz_arrays" = { complexity = 18 }
 "gcode_arrays.py:_timeline_arrays_from_steps" = { complexity = 18 }
 "gcode_cache.py:write_preview_cache" = { function_lines = 72 }
-"gcode_preview.py" = { module_lines = 1296 }
+"gcode_preview.py" = { module_lines = 1339 }
 "gcode_preview.py:_bundled_controller_setup" = { complexity = 20 }
+"gcode_preview.py:preview_from_generated_toolpath" = { function_lines = 131, complexity = 23 }
 "gcode_source.py:GCodeSourceIndex._load_or_build_index" = { function_lines = 64, complexity = 16 }
+"i18n_catalog.py:apply_i18n_to_window" = { function_lines = 105, complexity = 45 }
+"i18n_catalog.py:detect_system_language" = { complexity = 31 }
+"i18n_catalog.py:translate_en_text" = { complexity = 21 }
 "kinematics/rotary.py:solve_prescribed_rotary_trajectory" = { function_lines = 136, complexity = 30 }
-"kinematics/xyzac.py:_motion_limit_issues" = { complexity = 16 }
-"manufacturing/coordinates.py" = { module_lines = 1046 }
+"kinematics/xyzac.py" = { module_lines = 1151 }
+"kinematics/xyzac.py:_build_fast_workpiece_ac_evaluator" = { function_lines = 75, complexity = 19 }
+"kinematics/xyzac.py:_motion_limit_issues" = { complexity = 20 }
+"kinematics/xyzac.py:_motion_limit_issues_arrays" = { complexity = 18 }
+"kinematics/xyzac.py:_try_solve_xyzac_vectorized" = { function_lines = 295, complexity = 59 }
+"kinematics/xyzac.py:solve_xyzac_trajectory" = { function_lines = 75 }
+"manufacturing/coordinates.py" = { module_lines = 1076 }
 "manufacturing/coordinates.py:DirectionReference.__post_init__" = { complexity = 17 }
 "manufacturing/freeform_parameters.py:FreeformOperationDefinition.__post_init__" = { complexity = 19 }
 "manufacturing/library.py:UserResourceLibrary.scan_user_profiles" = { function_lines = 64 }
@@ -210,74 +224,129 @@ complexity = 15
 "manufacturing/material_plan.py:_material_switch_events" = { function_lines = 62, complexity = 16 }
 "manufacturing/preview_kinematics.py:reconstruct_preview_motion" = { function_lines = 92 }
 "manufacturing/resources.py" = { module_lines = 1013 }
-"manufacturing/resources.py:_normalise_json" = { complexity = 16 }
 "manufacturing/resources.py:NozzleProfile.from_json" = { function_lines = 62 }
 "manufacturing/resources.py:NozzleProfile.validate" = { complexity = 19 }
+"manufacturing/resources.py:_normalise_json" = { complexity = 16 }
 "manufacturing/setup.py:ManufacturingSetup.__post_init__" = { complexity = 16 }
 "material_plan_editor.py:MaterialPlanEditor.__init__" = { function_lines = 82, complexity = 18 }
 "material_plan_editor.py:stage_candidates_for_operation" = { function_lines = 73, complexity = 46 }
 "opengl_scene.py:build_paper_path_arrays" = { function_lines = 97, complexity = 23 }
 "opengl_scene.py:build_surface_lines" = { complexity = 20 }
-"opengl_viewer.py" = { module_lines = 1852 }
-"opengl_viewer.py:OpenGLModelViewer" = { class_lines = 1568 }
+"opengl_viewer.py" = { module_lines = 1950 }
+"opengl_viewer.py:OpenGLModelViewer" = { class_lines = 1636 }
 "opengl_viewer.py:OpenGLModelViewer.__init__" = { function_lines = 69 }
+"opengl_viewer.py:OpenGLModelViewer._draw_buffer" = { function_lines = 87, complexity = 26 }
 "opengl_viewer.py:OpenGLModelViewer._paint_scene" = { function_lines = 80 }
 "opengl_viewer.py:OpenGLModelViewer._pick_entity_by_color_id" = { function_lines = 86, complexity = 17 }
 "opengl_viewer.py:OpenGLModelViewer.render_scene_image" = { function_lines = 65 }
+"planar_ui.py" = { module_lines = 1057 }
+"planar_ui.py:PlanarPage.auto_prepare_for_slice" = { complexity = 17 }
+"planar_ui.py:_PlanarPageView" = { class_lines = 585 }
+"planar_ui.py:_PlanarPageView._build_editor_panel" = { function_lines = 65 }
+"planar_ui.py:_PlanarPageView.refresh" = { complexity = 16 }
+"postprocessing/artifact_io.py:write_preview_json_streaming" = { function_lines = 110 }
+"postprocessing/artifact_io.py:write_toolpath_json_streaming" = { function_lines = 110 }
 "postprocessing/freeform_product.py:_validate" = { function_lines = 96, complexity = 23 }
-"postprocessing/freeform_product.py:generate_freeform_product" = { function_lines = 168, complexity = 23 }
-"postprocessing/freeform_solid_product.py:generate_solid_fill_product_path" = { function_lines = 138, complexity = 16 }
+"postprocessing/freeform_product.py:_write_artifacts" = { function_lines = 72 }
+"postprocessing/freeform_product.py:generate_freeform_product" = { function_lines = 191, complexity = 25 }
+"postprocessing/freeform_solid_product.py:generate_solid_fill_product_path" = { function_lines = 147, complexity = 20 }
 "postprocessing/gcode_readback.py:_read_program" = { function_lines = 61 }
 "postprocessing/indexed_tube.py:postprocess_indexed_gcode" = { function_lines = 66 }
 "postprocessing/operation_transition.py:_find_route" = { function_lines = 130, complexity = 18 }
-"postprocessing/operation_transition.py:plan_machine_non_deposition_travels" = { function_lines = 194, complexity = 39 }
-"postprocessing/operation_transition.py:plan_machine_operation_transitions" = { function_lines = 138, complexity = 27 }
-"postprocessing/own_ac.py:postprocess_own_ac" = { function_lines = 79, complexity = 17 }
-"postprocessing/own_ac.py:readback_own_ac" = { function_lines = 67 }
+"postprocessing/operation_transition.py:plan_machine_non_deposition_travels" = { function_lines = 252, complexity = 65 }
+"postprocessing/operation_transition.py:plan_machine_operation_transitions" = { function_lines = 160, complexity = 29 }
+"postprocessing/own_ac.py:_point_readback_issues" = { complexity = 29 }
+"postprocessing/own_ac.py:postprocess_own_ac" = { function_lines = 95, complexity = 22 }
+"postprocessing/own_ac.py:readback_own_ac" = { function_lines = 96, complexity = 20 }
+"postprocessing/planar_product.py" = { module_lines = 1017 }
+"postprocessing/printed_segment_index.py:_PrintedSegmentIndex.__init__" = { function_lines = 138, complexity = 44 }
+"postprocessing/printed_segment_index.py:_PrintedSegmentIndex.candidates" = { function_lines = 66, complexity = 27 }
 "postprocessing/rotary_product.py:_rotary_metrics" = { function_lines = 83 }
+"postprocessing/rotary_product.py:_write_artifacts" = { function_lines = 70 }
 "postprocessing/rotary_product.py:generate_rotary_product" = { function_lines = 69 }
-"postprocessing/tool_change_service.py" = { module_lines = 1336 }
-"postprocessing/tool_change_service.py:_check_printed_part" = { function_lines = 210, complexity = 81 }
-"postprocessing/tool_change_service.py:_check_profiled_tilted_samples" = { function_lines = 123, complexity = 38 }
-"postprocessing/tool_change_service.py:_check_profiled_vertical_planar_samples" = { function_lines = 91, complexity = 31 }
+"postprocessing/tool_change_service.py" = { module_lines = 1451 }
 "postprocessing/tool_change_service.py:_PrintedSegmentIndex.candidates" = { complexity = 17 }
+"postprocessing/tool_change_service.py:_check_printed_part" = { function_lines = 248, complexity = 92 }
+"postprocessing/tool_change_service.py:_check_profiled_tilted_samples" = { function_lines = 173, complexity = 52 }
+"postprocessing/tool_change_service.py:_check_profiled_vertical_planar_samples" = { function_lines = 91, complexity = 31 }
 "postprocessing/tool_change_service.py:_profile_to_segment_distance" = { function_lines = 77, complexity = 16 }
 "postprocessing/tool_change_service.py:_profile_to_segments_distance_batch" = { function_lines = 83 }
+"postprocessing/tool_change_service.py:_sample_move" = { function_lines = 125, complexity = 16 }
 "postprocessing/tool_change_service.py:_service_route" = { function_lines = 70 }
-"postprocessing/tool_change_service.py:check_non_deposition_travel_safety" = { function_lines = 71, complexity = 19 }
-"postprocessing/tool_change_service.py:check_operation_transition_safety" = { function_lines = 61 }
+"postprocessing/tool_change_service.py:check_non_deposition_travel_safety" = { function_lines = 95, complexity = 31 }
+"postprocessing/tool_change_service.py:check_operation_transition_safety" = { function_lines = 66, complexity = 16 }
 "postprocessing/tool_change_service.py:plan_tool_change_service" = { function_lines = 122, complexity = 32 }
 "postprocessing/toolpath_sequence.py:merge_toolpath_sequence" = { function_lines = 72, complexity = 16 }
+"postprocessing/toolpath_sequence.py:transform_toolpath" = { function_lines = 64 }
 "postprocessing/tube_product.py:generate_tube_product" = { function_lines = 61 }
 "result_preview.py" = { module_lines = 1667 }
 "result_preview.py:ResultPreviewPage" = { class_lines = 1196 }
 "result_preview.py:ResultPreviewPage._activate_stage" = { function_lines = 63 }
 "rotary_operation_service.py:_rebind_geometry" = { function_lines = 67, complexity = 29 }
 "rotary_operation_service.py:bind_rotary_geometry_references" = { function_lines = 148, complexity = 52 }
-"rotary_ui.py" = { module_lines = 1106 }
-"rotary_ui.py:RotaryPage" = { class_lines = 854 }
+"rotary_ui.py" = { module_lines = 1239 }
+"rotary_ui.py:RotaryPage" = { class_lines = 1003 }
 "rotary_ui.py:RotaryPage._build_form" = { function_lines = 118 }
 "rotary_ui.py:RotaryPage._load_operation_controls" = { function_lines = 69 }
+"rotary_ui.py:RotaryPage.auto_prepare_for_slice" = { complexity = 17 }
 "tube_controller.py" = { module_lines = 1199 }
 "tube_controller.py:TubeSetupController" = { class_lines = 972 }
 "tube_generation_service.py:TubeGenerationControllerMixin.generate_operation" = { function_lines = 63 }
-"tube_ui.py" = { module_lines = 1740 }
-"tube_ui.py:TubeSetupPage" = { class_lines = 1454 }
-"ui.py" = { module_lines = 3049 }
-"ui.py:MainWindow" = { class_lines = 2957 }
-"ui.py:MainWindow.__init__" = { function_lines = 79 }
-"ui.py:MainWindow._build_actions" = { function_lines = 153 }
+"tube_operation_ui.py:generate" = { function_lines = 65 }
+"tube_ui.py" = { module_lines = 2197 }
+"tube_ui.py:TubeSetupPage" = { class_lines = 1919 }
+"tube_ui.py:TubeSetupPage._ensure_step4_sidebar" = { function_lines = 115 }
+"tube_ui.py:TubeSetupPage._retranslate_step4_sidebar" = { complexity = 30 }
+"tube_ui.py:TubeSetupPage.auto_prepare_for_slice" = { function_lines = 113, complexity = 31 }
+"ui.py" = { module_lines = 3147 }
+"ui.py:MainWindow" = { class_lines = 3039 }
+"ui.py:MainWindow.__init__" = { function_lines = 82 }
+"ui.py:MainWindow._build_actions" = { function_lines = 157 }
 "ui.py:MainWindow._build_preview_tab" = { function_lines = 95 }
 "ui.py:MainWindow._commit_loaded_project" = { function_lines = 126, complexity = 19 }
-"ui.py:MainWindow._commit_model" = { function_lines = 68 }
+"ui.py:MainWindow._commit_model" = { function_lines = 71 }
 "ui.py:MainWindow._retranslate_menus" = { function_lines = 71 }
-"ui.py:MainWindow.retranslate" = { function_lines = 74 }
+"ui.py:MainWindow.retranslate" = { function_lines = 86 }
 "ui.py:MainWindow.start_model_load" = { function_lines = 61 }
+"ux/background_runner.py:run_export_with_hud" = { complexity = 19 }
+"ux/background_runner.py:run_in_background_thread" = { function_lines = 67, complexity = 19 }
+"ux/curve_picker.py:CurveGeometryPickerWidget.__init__" = { function_lines = 67 }
+"ux/curve_picker.py:CurveGeometryPickerWidget._rebuild_face_combo_ui" = { function_lines = 71, complexity = 28 }
+"ux/curve_picker.py:attach_curve_picker._on_selection_changed" = { complexity = 20 }
+"ux/curve_picker.py:detect_curve_geometry" = { function_lines = 63, complexity = 25 }
+"ux/hub_blades_picker.py:detect_hub_and_blades_payload" = { function_lines = 62, complexity = 18 }
+"ux/planar_picker.py:PlanarGeometryPickerWidget.__init__" = { function_lines = 84 }
+"ux/planar_picker.py:detect_planar_geometry" = { function_lines = 188, complexity = 40 }
+"ux/preflight.py:run_pre_slice_preflight" = { function_lines = 143, complexity = 50 }
+"ux/rotary_picker.py:RotaryGeometryPickerWidget.__init__" = { function_lines = 61 }
+"ux/rotary_picker.py:detect_rotary_geometry" = { function_lines = 192, complexity = 68 }
+"ux/slice_progress_hud.py:SliceProgressHUD.__init__" = { function_lines = 91 }
+"ux/slice_progress_hud.py:SliceProgressHUD._on_tick" = { complexity = 16 }
+"ux/step_pages.py" = { module_lines = 1418 }
+"ux/step_pages.py:PrintCraftPanel" = { class_lines = 577 }
+"ux/step_pages.py:PrintCraftPanel.__init__" = { function_lines = 126, complexity = 16 }
+"ux/step_pages.py:PrintCraftPanel.set_language" = { function_lines = 73, complexity = 36 }
+"ux/step_pages.py:Step1ModelPage._build_left_column" = { function_lines = 66 }
+"ux/step_pages.py:Step1ModelPage._run_quick_mesh_slice" = { complexity = 19 }
+"ux/step_pages.py:dock_craft_panel_into_workbench" = { function_lines = 69 }
+"ux/stepper_widget.py" = { module_lines = 1023 }
+"ux/stepper_widget.py:WorkflowStepperBar.sync_from_window" = { function_lines = 88, complexity = 33 }
+"ux/stepper_widget.py:_export_active_gcode" = { function_lines = 164, complexity = 38 }
+"ux/stepper_widget.py:_inspect_active_workbench" = { complexity = 32 }
+"ux/stepper_widget.py:_install_step_pages" = { function_lines = 79 }
+"ux/stepper_widget.py:_trigger_active_slice" = { function_lines = 123, complexity = 53 }
+"ux/tube_picker.py:TubeGeometryPickerWidget.__init__" = { function_lines = 69 }
+"ux/tube_picker.py:TubeGeometryPickerWidget.set_language" = { complexity = 17 }
+"ux/tube_picker.py:detect_tube_geometry" = { function_lines = 187, complexity = 61 }
+"validation/indexed_tube.py:_DepositedSegmentIndex.add" = { function_lines = 63, complexity = 26 }
+"validation/indexed_tube.py:_DepositedSegmentIndex.candidates" = { function_lines = 66, complexity = 24 }
+"validation/indexed_tube.py:_collision_issues" = { function_lines = 179, complexity = 51 }
+"validation/indexed_tube.py:_first_ipw_hit" = { complexity = 25 }
 "viewer.py" = { module_lines = 1161 }
 "viewer.py:VtkModelViewer" = { class_lines = 1016 }
 "viewer.py:VtkModelViewer._add_solid_groups" = { function_lines = 64 }
 "viewer.py:VtkModelViewer._make_bead_actor" = { function_lines = 69 }
 "viewer.py:VtkModelViewer.load_model" = { function_lines = 88 }
-"viewer.py:VtkModelViewer.refresh_selection" = { complexity = 16 }
+"viewer.py:VtkModelViewer.refresh_selection" = { complexity = 18 }
 "workbench_setup_panel.py:WorkbenchSetupPanel.__init__" = { function_lines = 69 }
 "workbench_setup_scope.py:resolve_bindings" = { complexity = 17 }

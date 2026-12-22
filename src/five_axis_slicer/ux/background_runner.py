@@ -59,7 +59,7 @@ def run_in_background_thread(
     if hud is not None and has_progress_setter:
         bridge = _ProgressBridge(parent)
         target_slot = getattr(hud, "set_real_progress", None) or getattr(hud, "set_stage", None)
-        if callable(target_slot):
+        if callable(target_slot) and controller is not None:
             bridge.progress.connect(target_slot, Qt.QueuedConnection)
             controller.set_generation_progress_callback(bridge.progress.emit)
 
@@ -75,7 +75,8 @@ def run_in_background_thread(
                 entered_checkpoint.set()
                 first_tick_barrier.wait(0.05)
 
-        controller.set_generation_event_pump(_worker_safe_pump)
+        if controller is not None:
+            controller.set_generation_event_pump(_worker_safe_pump)
 
     worker = _WorkerThread(fn, parent)
     loop = QEventLoop(parent)
@@ -93,9 +94,9 @@ def run_in_background_thread(
     finally:
         entered_checkpoint.set()
         first_tick_barrier.set()
-        if has_pump_setter:
+        if has_pump_setter and controller is not None:
             controller.set_generation_event_pump(prev_pump)
-        if has_progress_setter:
+        if has_progress_setter and controller is not None:
             controller.set_generation_progress_callback(None)
 
     if worker.error is not None:

@@ -9,7 +9,6 @@ and are verified by the shared G-code readback path.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-import csv
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib

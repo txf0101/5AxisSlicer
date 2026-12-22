@@ -193,8 +193,8 @@ def _midwall(
         raise ValueError("zero-length vector")
     norms = delta / dists[:, None]
     max_err = float(np.max(np.abs(dists - wall_thickness) * 0.5)) if dists.size else 0.0
-    points = [tuple(float(v) for v in row) for row in mids]
-    normals = [tuple(float(v) for v in row) for row in norms]
+    points: list[Vector3] = [(float(row[0]), float(row[1]), float(row[2])) for row in mids]
+    normals: list[Vector3] = [(float(row[0]), float(row[1]), float(row[2])) for row in norms]
     points.append(points[0])
     normals.append(normals[0])
     return tuple(points), tuple(normals), max_err

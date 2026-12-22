@@ -199,7 +199,8 @@ def apply_i18n_to_window(window: Any, language: str) -> None:
         QWidget,
     )
 
-    tr_fn = lambda s: translate_en_text(s, language)
+    def tr_fn(s: str) -> str:
+        return translate_en_text(s, language)
     if hasattr(window, "setWindowTitle") and hasattr(window, "windowTitle"):
         window.setWindowTitle(tr_fn(window.windowTitle()))
 

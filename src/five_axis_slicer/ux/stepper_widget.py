@@ -504,7 +504,6 @@ def _hide_redundant_subpage_controls(window: Any) -> None:
 
 def _install_step_pages(window: Any, stepper: WorkflowStepperBar, switch_wb: Callable[[str], None]) -> None:
     """Create and register Step 1 / Step 2 / Step 3 pages on *window.stack*."""
-    from ..postprocessing.process_gcode import ProcessGCodeSettings
     from ..viewer import ModelViewer
     from .craft_presets import load_last_process_settings
     from .step_pages import (
@@ -745,7 +744,7 @@ def _resolve_active_export_target(window: Any) -> tuple[Any, Any, str, Any] | No
             candidates.append(op_id)
     for op_id in candidates:
         res = ctrl.product_result(op_id) if hasattr(ctrl, "product_result") else None
-        if res is not None and getattr(res, "gcode", ""):
+        if res is not None and bool(getattr(res, "gcode", None)):
             return page, ctrl, op_id, res
     return None
 

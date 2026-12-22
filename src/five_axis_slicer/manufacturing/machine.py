@@ -18,6 +18,8 @@ from .machine_helpers import (
 )
 from .machine_helpers import (
     chain_errors as _chain_errors,
+)
+from .machine_helpers import (
     compiled_forward_kinematics as _compiled_forward_kinematics,
 )
 from .machine_helpers import (

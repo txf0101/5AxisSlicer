@@ -11,7 +11,6 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass
 from collections.abc import Callable
-from itertools import product
 import math
 import numpy as np
 from typing import Any
@@ -507,7 +506,7 @@ def _collision_checkpoint(checkpoint: Callable[[], None] | None, segment_index: 
 def _first_ipw_hit(
     center: Vector3,
     radius: float,
-    deposited: list[tuple[Vector3, Vector3, float, str]],
+    deposited: list[tuple[Vector3, Vector3, float, str, Vector3, Vector3]],
     index: _DepositedSegmentIndex,
     *,
     tip: Vector3 | None = None,
@@ -529,19 +528,19 @@ def _first_ipw_hit(
         from ..postprocessing.tool_change_service import _profile_to_segment_distance
 
         profile_dist_fn = _profile_to_segment_distance
-    if profile_dist_fn is not None:
+    if profile_dist_fn is not None and tip is not None and up_axis is not None:
         ux, uy, uz = up_axis
         tip_proj = tip[0] * ux + tip[1] * uy + tip[2] * uz + 1.0e-6
     for candidate in candidates:
         start, end, bead_radius, source_id, shifted_start, shifted_end = deposited[candidate]
-        if profile_dist_fn is not None:
+        if profile_dist_fn is not None and tip is not None and up_axis is not None:
             if (
                 shifted_start[0] * ux + shifted_start[1] * uy + shifted_start[2] * uz <= tip_proj
                 and shifted_end[0] * ux + shifted_end[1] * uy + shifted_end[2] * uz <= tip_proj
             ):
                 continue
         if _point_segment_distance(center, start, end) <= radius + bead_radius:
-            if profile_dist_fn is not None:
+            if profile_dist_fn is not None and tip is not None and up_axis is not None:
                 # Verify against the true revolved frustum profile with the bead
                 # placed inside its exposed surface (tangent at the path, matching
                 # tool_change_service.py), so freshly extruded same-layer beads do
@@ -660,11 +659,12 @@ class _DepositedSegmentIndex:
         z1 = math.floor((cz + pad) * inv)
         cells = self.cells
         cbounds = self.cell_bounds
-        use_halfspace = tip is not None and up_axis is not None
-        if use_halfspace:
+        if tip is not None and up_axis is not None:
+            use_halfspace = True
             ux, uy, uz = up_axis
             tip_proj = tip[0] * ux + tip[1] * uy + tip[2] * uz + 1.0e-6
         else:
+            use_halfspace = False
             ux = uy = uz = tip_proj = 0.0
         seen: set[int] | None = None
         first_bucket: list[int] | None = None

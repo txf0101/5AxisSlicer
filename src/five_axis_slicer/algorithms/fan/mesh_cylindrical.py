@@ -217,7 +217,9 @@ def _stitch_segments_to_loops(
         if used[start_idx] or keys0[start_idx] == keys1[start_idx]:
             continue
         used[start_idx] = True
-        chain: list[Vector3] = [pts0[start_idx], pts1[start_idx]]
+        pt0 = pts0[start_idx]
+        pt1 = pts1[start_idx]
+        chain: list[Vector3] = [(pt0[0], pt0[1], pt0[2]), (pt1[0], pt1[1], pt1[2])]
         start_key = keys0[start_idx]
         cur_key = keys1[start_idx]
 
@@ -250,7 +252,7 @@ def _stitch_segments_to_loops(
             used[seg_idx] = True
             next_pt = pts1[seg_idx] if end_side == 1 else pts0[seg_idx]
             cur_key = keys1[seg_idx] if end_side == 1 else keys0[seg_idx]
-            chain.append(next_pt)
+            chain.append((next_pt[0], next_pt[1], next_pt[2]))
 
         if len(chain) < 4:
             continue
