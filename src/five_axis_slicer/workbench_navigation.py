@@ -8,7 +8,6 @@ from . import curve_shell, freeform_shell, planar_shell, rotary_shell
 from .localization import tr
 from .workbenches import WORKBENCHES
 
-
 _SHELLS = {
     "planar": planar_shell,
     "curve": curve_shell,
@@ -19,6 +18,29 @@ _SHELLS = {
 
 def _page(host: Any, key: str) -> Any | None:
     return getattr(host, f"{key}_page", None)
+
+
+def _sync_tube_port_preview(host: Any) -> None:
+    picker = getattr(host.tube_page, "tube_picker", None)
+    model = getattr(host.tube_page, "model", None)
+    if picker is None or model is None:
+        return
+    if getattr(picker, "_model", None) is not model:
+        picker.set_model(model, auto_populate=True)
+    elif picker.latest_detection is None:
+        picker.auto_detect_and_apply(highlight=True)
+    else:
+        from .ux.tube_port_preview import apply_tube_port_3d_preview
+
+        apply_tube_port_3d_preview(host.tube_page.viewer, model, picker.latest_detection)
+
+
+def _enter_tube_mode(tube_page: Any) -> str:
+    tube_page.set_common_setup_mode(False)
+    if hasattr(tube_page, "set_step4_slicing_mode"):
+        tube_page.set_step4_slicing_mode(True)
+    ops = tube_page.controller.operations
+    return ops[0].operation_type if ops else "tube_setup"
 
 
 def enter_workbench(host: Any, key: str) -> None:
@@ -44,12 +66,7 @@ def enter_workbench(host: Any, key: str) -> None:
         refresh_panels()
     host.current_workbench_key = key
     if key == "tube":
-        host.tube_page.set_common_setup_mode(False)
-        host.current_operation = (
-            host.tube_page.controller.operations[0].operation_type
-            if host.tube_page.controller.operations
-            else "tube_setup"
-        )
+        host.current_operation = _enter_tube_mode(host.tube_page)
     elif shell is not None:
         host.current_operation = shell.current_operation(page.controller)
     else:
@@ -58,6 +75,7 @@ def enter_workbench(host: Any, key: str) -> None:
     host._show_session()
     if key == "tube":
         host.tube_page.activate_coordinate_entry()
+        _sync_tube_port_preview(host)
     host._update_workbench_texts()
     host._update_checks()
 
@@ -115,6 +133,10 @@ def show_after_model_import(host: Any, started_from_home: bool) -> None:
         from .ux.setup_initializer import auto_initialize_model_setup
 
         auto_initialize_model_setup(host, getattr(host, "model", None))
+        sim_page = getattr(host, "step5_sim_page", None)
+        if sim_page is not None:
+            sim_page._handoff_sig = None
+            sim_page.load_simulation_input(preview=None, model=getattr(host, "model", None))
         landing = getattr(host, "import_landing_page", None)
         if landing is not None:
             host.stack.setCurrentWidget(landing)
@@ -127,7 +149,10 @@ def show_after_model_import(host: Any, started_from_home: bool) -> None:
 
 
 def open_gcode_from_shell(host: Any) -> None:
-    if host.stack.currentWidget() is host.session_page:
+    sim_page = getattr(host, "step5_sim_page", None)
+    if sim_page is not None and host.stack.currentWidget() is sim_page:
+        sim_page.open_gcode_dialog()
+    elif host.stack.currentWidget() is host.session_page:
         host.open_gcode_dialog()
     else:
         host.open_result_gcode_dialog()
@@ -182,6 +207,7 @@ def operation_label(host: Any, language: str) -> str:
 
 def active_viewer(host: Any) -> Any:
     pages = (
+        getattr(host, "step5_sim_page", None),
         host.result_page,
         host.tube_page,
         host.planar_page,
@@ -191,7 +217,7 @@ def active_viewer(host: Any) -> Any:
     )
     current = host.stack.currentWidget()
     for page in pages:
-        if current is page:
+        if page is not None and current is page:
             return page.viewer
     return host.viewer
 

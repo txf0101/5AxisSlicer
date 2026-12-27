@@ -30,7 +30,12 @@ DEFAULT_CRAFT_PARAMS: dict[str, Any] = {
     "seam_position": "aligned",
     "wipe_distance_mm": 1.0,
     "wall_loops": 2,
+    "top_shell_layers": 4,
+    "bottom_shell_layers": 3,
     "infill_density_percent": 20,
+    "infill_pattern": "grid",
+    "infill_angle_deg": 45.0,
+    "infill_wall_overlap_percent": 15,
     "link_zigzag": True,
     "print_speed_mm_s": 40.0,
     "travel_speed_mm_s": 100.0,
@@ -278,6 +283,21 @@ def preset_params_for_key(
     return dict(BUILTIN_CRAFT_PRESETS.get(key, DEFAULT_CRAFT_PARAMS))
 
 
+def load_last_infill_params(path: Path | None = None) -> dict[str, Any]:
+    """Return normalized last-used shell & sparse-infill parameters for all workbenches."""
+    _, last_used, _ = load_craft_state(path)
+    return {
+        "wall_loops": int(last_used["wall_loops"]),
+        "top_shell_layers": int(last_used["top_shell_layers"]),
+        "bottom_shell_layers": int(last_used["bottom_shell_layers"]),
+        "infill_density_percent": int(last_used["infill_density_percent"]),
+        "infill_pattern": str(last_used["infill_pattern"]),
+        "infill_angle_deg": float(last_used["infill_angle_deg"]),
+        "infill_wall_overlap_percent": int(last_used["infill_wall_overlap_percent"]),
+        "link_zigzag": bool(last_used["link_zigzag"]),
+    }
+
+
 __all__ = [
     "BUILTIN_CRAFT_PRESETS",
     "BUILTIN_PRESET_LABELS",
@@ -287,6 +307,7 @@ __all__ = [
     "craft_params_to_process_settings",
     "delete_user_craft_preset",
     "load_craft_state",
+    "load_last_infill_params",
     "load_last_process_settings",
     "normalize_craft_params",
     "params_equal",

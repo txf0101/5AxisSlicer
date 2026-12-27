@@ -63,6 +63,13 @@ class RadialSolidFillParameters:
     retract_length_mm: float = 1.0
     sample_segments: int = 128
     face_metric_samples: int = 65
+    wall_count: int = 2
+    infill_fraction: float = 1.0
+    top_solid_layers: int = 4
+    bottom_solid_layers: int = 4
+    infill_pattern: str = "rectilinear"
+    infill_angle_deg: float = 45.0
+    infill_overlap_fraction: float = 0.0
     blade_order: str = "layer_synchronous"
     travel_hop_mm: float | None = None
     transfer_clearance_mm: float = 1.0
@@ -187,10 +194,13 @@ def _prepare_blade(
         layers,
         FeatureFillParameters(
             bead_width_mm=parameters.bead_width_mm,
-            wall_count=2,
-            infill_fraction=1.0,
-            top_solid_layers=4,
-            bottom_solid_layers=4,
+            wall_count=parameters.wall_count,
+            infill_fraction=parameters.infill_fraction,
+            top_solid_layers=parameters.top_solid_layers,
+            bottom_solid_layers=parameters.bottom_solid_layers,
+            infill_pattern=parameters.infill_pattern,
+            infill_angle_deg=parameters.infill_angle_deg,
+            infill_overlap_fraction=parameters.infill_overlap_fraction,
         ),
     )
     return selection, layers, plans, bridge_count, supported_radius, root_radius, outer_radius
@@ -494,8 +504,14 @@ class _RadialPathBuilder:
         self.max_layer_radius = max(self.max_layer_radius, layer_radius)
         curves: list[tuple[str, tuple[Vector3, ...]]] = []
         for region in plan.regions:
-            curves.extend(("skin", curve) for curve in region.wall_contours)
-            infill_role = "skin" if plan.is_bottom_skin or plan.is_top_skin else "infill"
+            for w_idx, curve in enumerate(region.wall_contours):
+                curves.append(("external_perimeter" if w_idx == 0 else "perimeter", curve))
+            if plan.is_bottom_skin:
+                infill_role = "solid_infill"
+            elif plan.is_top_skin:
+                infill_role = "skin"
+            else:
+                infill_role = "infill"
             curves.extend((infill_role, curve) for curve in region.infill_segments)
         for role, curve in curves:
             samples: list[Vector3] = []

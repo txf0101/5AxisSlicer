@@ -28,7 +28,9 @@ def run_pre_slice_preflight(window: Any, wb_key: str) -> PreflightResult:
     """Run universal fast sanity checks before starting heavy slicing.
     在启动耗时切片前执行通用自检，发现问题立刻给出原因与修复建议。
     """
-    is_en = str(getattr(window, "language", "zh")).lower().startswith("en")
+    from ..i18n_catalog import is_zh_locale
+
+    is_en = not is_zh_locale(getattr(window, "language", "en"))
     model = getattr(window, "model", None)
     if model is None or not getattr(model, "bodies", ()):
         return PreflightResult(
@@ -138,35 +140,68 @@ def run_pre_slice_preflight(window: Any, wb_key: str) -> PreflightResult:
                 else "请先缩放模型或核对 CAD 单位后再切片。",
             )
 
-    # 工作台专属几何就绪检查
-    if wb_key == "curve" and page is not None:
-        edges_txt = page.edge_ids_edit.text().strip() if hasattr(page, "edge_ids_edit") else ""
-        if not edges_txt:
-            return PreflightResult(
-                False,
-                "No guiding edges selected in Curve Workbench" if is_en else "曲线工作台尚未选定打印边线",
-                "Select model edges in [① Geometry] or run Auto-Detect before slicing."
-                if is_en
-                else "请在左侧【① 几何选区】点选 3D 模型的边线并填入“有向边链”后再切片。",
-            )
-    if wb_key == "freeform" and page is not None:
-        op_type = str(page.operation_type_combo.currentData() or "") if hasattr(page, "operation_type_combo") else ""
-        if op_type == "radial_solid_fill":
-            picker = getattr(page, "hub_blades_picker", None)
-            has_json = bool(
-                (hasattr(page, "solid_geometry_edit") and page.solid_geometry_edit.text().strip())
-                or (picker is not None and str(getattr(picker, "latest_json", "")))
-            )
-            if not has_json:
-                return PreflightResult(
-                    False,
-                    "Hub and blades not selected" if is_en else "尚未选定中心轮毂与周围叶片",
-                    "Click [⚡ Auto-Detect Hub & Blades] or select hub and blade bodies manually."
-                    if is_en
-                    else "请先点击左侧【⚡ 自动识别轮毂与叶片】或手动指定轮毂体与叶片体。",
-                )
-
+    geom_err = _check_workbench_geometry(wb_key, model, page, is_en)
+    if geom_err is not None:
+        return geom_err
     return PreflightResult(True, "Preflight passed" if is_en else "自检通过")
+
+
+def _check_workbench_geometry(
+    wb_key: str,
+    model: Any,
+    page: Any,
+    is_en: bool,
+) -> PreflightResult | None:
+    if page is None:
+        return None
+    if wb_key == "curve":
+        return _check_curve_geometry(page, is_en)
+    if wb_key == "freeform":
+        return _check_freeform_geometry(model, page, is_en)
+    return None
+
+
+def _check_curve_geometry(page: Any, is_en: bool) -> PreflightResult | None:
+    edges_txt = page.edge_ids_edit.text().strip() if hasattr(page, "edge_ids_edit") else ""
+    if edges_txt:
+        return None
+    return PreflightResult(
+        False,
+        "No guiding edges selected in Curve Workbench" if is_en else "曲线工作台尚未选定打印边线",
+        "Select model edges in [① Geometry] or run Auto-Detect before slicing."
+        if is_en
+        else "请在左侧【① 几何选区】点选 3D 模型的边线并填入“有向边链”后再切片。",
+    )
+
+
+def _check_freeform_geometry(model: Any, page: Any, is_en: bool) -> PreflightResult | None:
+    op_type = str(page.operation_type_combo.currentData() or "") if hasattr(page, "operation_type_combo") else ""
+    if op_type != "radial_solid_fill":
+        return None
+    if len(getattr(model, "bodies", ())) < 2:
+        return PreflightResult(
+            False,
+            "Hub + Blades requires a multi-body model (>= 2 bodies)"
+            if is_en
+            else "轮毂+叶片模式需要多实体模型（至少 2 个实体）",
+            "Load a multi-body hub+blades model or switch to another Freeform strategy / workbench."
+            if is_en
+            else "请导入含轮毂与叶片的多实体模型，或切换至其他自由曲面策略/工作台。",
+        )
+    picker = getattr(page, "hub_blades_picker", None)
+    has_json = bool(
+        (hasattr(page, "solid_geometry_edit") and page.solid_geometry_edit.text().strip())
+        or (picker is not None and str(getattr(picker, "latest_json", "")))
+    )
+    if has_json:
+        return None
+    return PreflightResult(
+        False,
+        "Hub and blades not selected" if is_en else "尚未选定中心轮毂与周围叶片",
+        "Click [⚡ Auto-Detect Hub & Blades] or select hub and blade bodies manually."
+        if is_en
+        else "请先点击左侧【⚡ 自动识别轮毂与叶片】或手动指定轮毂体与叶片体。",
+    )
 
 
 __all__ = ["PreflightResult", "run_pre_slice_preflight"]

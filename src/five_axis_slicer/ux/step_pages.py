@@ -42,11 +42,11 @@ from .glossary import install_glossary_tooltips
 from .recommender import WORKBENCH_DISPLAY, WorkbenchRecommendation
 from .setup_initializer import (
     apply_coordinate_values,
-    apply_hardware_choices,
     model_bottom_center,
     real_setup_flags,
     sync_setup_to_all_workbenches,
 )
+from .step2_hardware_page import Step2HardwarePage
 
 _SAMPLES: tuple[tuple[str, str, str], ...] = (
     ("扇叶", "Fan Blade", "example/扇叶/风扇扇叶(1).STEP"),
@@ -168,7 +168,9 @@ class Step1ModelPage(QWidget):
         return panel
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         is_en = self._language == "en"
         self.title_label.setText("1. Import 3D Model" if is_en else "1. 导入 3D 模型")
         self.imp_box.setTitle("Model Source" if is_en else "模型文件")
@@ -182,11 +184,13 @@ class Step1ModelPage(QWidget):
         for btn, zh, en in self._sample_buttons:
             btn.setText(en if is_en else zh)
         self.info_box.setTitle("Part Inspection" if is_en else "模型体检与打印实体")
-        self.next_btn.setText("Next: 2. Hardware & Material →" if is_en else "下一步：2. 硬件与耗材 →")
+        self.next_btn.setText("Next: 2. Hardware && Material →" if is_en else "下一步：2. 硬件与耗材 →")
         self.sync_model(self._last_model, self._last_rec, self._language)
 
     def sync_model(self, model: Any | None, rec: WorkbenchRecommendation | None, language: str = "zh") -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         is_en = self._language == "en"
         self._last_model = model
         self._last_rec = rec
@@ -230,6 +234,53 @@ class Step1ModelPage(QWidget):
         if bid:
             self.viewer.set_selection(body_ids=[str(bid)], face_ids=[], edge_ids=[], vertex_ids=[])
 
+    def _build_quick_slice_options(self, win: Any | None) -> QuickSliceOptions:
+        proc = getattr(win, "process_gcode_settings", None) if win is not None else None
+        tube = getattr(win, "tube_page", None) if win is not None else None
+        ctrl = getattr(tube, "controller", None) if tube is not None else None
+        noz = getattr(getattr(ctrl, "setup", None), "nozzle", None) if ctrl is not None else None
+        payload = getattr(noz, "payload", {}) if noz is not None else {}
+        dia = float(payload.get("orifice_diameter_mm", 0.4) or 0.4)
+        tool_len = float(payload.get("length_mm", 18.0) or 18.0)
+        return QuickSliceOptions(
+            adhesion_type="skirt",
+            nozzle_diameter_mm=dia,
+            bead_width_mm=max(0.1, round(dia * 1.05, 3)),
+            tool_length_mm=max(4.0, tool_len),
+            process=proc if proc is not None else QuickSliceOptions().process,
+        )
+
+    def _handoff_quick_slice_to_step5(
+        self, win: Any, res: Any, out_path: str, is_en: bool
+    ) -> None:
+        from ..gcode_preview import parse_gcode_lines
+        from .step5_handoff import _resolve_active_hardware, format_gcode_for_active_hardware, get_hardware_output_config
+
+        final_gcode = format_gcode_for_active_hardware(win, res.gcode)
+        Path(out_path).write_text(final_gcode, encoding="utf-8")
+        sim_page = getattr(win, "step5_sim_page", None)
+        if sim_page is None:
+            return
+        mach, noz = _resolve_active_hardware(win)
+        cfg = get_hardware_output_config(win)
+        preview = parse_gcode_lines(final_gcode.splitlines(), source_path=Path(out_path))
+        sim_page.load_simulation_input(
+            preview=preview,
+            model=None,
+            source_label="Quick STL" if is_en else "一键网格切片",
+            gcode_path=Path(out_path),
+            machine_profile=mach,
+            nozzle_profile=noz,
+            auto_run=True,
+            hardware_config=cfg,
+        )
+        sim_page._handoff_sig = ("imported", str(out_path))
+        if hasattr(win, "stack"):
+            win.stack.setCurrentWidget(sim_page)
+        stepper = getattr(win, "workflow_stepper", None)
+        if stepper is not None:
+            stepper.sync_from_window(win)
+
     def _run_quick_mesh_slice(self) -> None:
         from .background_runner import run_in_background_thread
 
@@ -254,14 +305,15 @@ class Step1ModelPage(QWidget):
             if hasattr(hud, "set_language"):
                 hud.set_language("en" if is_en else "zh")
             hud.start_slicing("Quick Mesh Slicer" if is_en else "一键网格切片")
+        opts = self._build_quick_slice_options(win)
         try:
             res = run_in_background_thread(
-                lambda: quick_slice_mesh(
-                    mesh_path, output_path=out_path, options=QuickSliceOptions(adhesion_type="skirt")
-                ),
+                lambda: quick_slice_mesh(mesh_path, output_path=out_path, options=opts),
                 parent=self,
                 hud=hud,
             )
+            if win is not None:
+                self._handoff_quick_slice_to_step5(win, res, out_path, is_en)
             if hud is not None:
                 hud.finish_export_success(
                     f"G-code exported: {Path(out_path).name}"
@@ -269,128 +321,13 @@ class Step1ModelPage(QWidget):
                     else f"G-code 导出完成：{Path(out_path).name}",
                     str(out_path),
                 )
-            QMessageBox.information(
-                self,
-                "Slicing Complete" if is_en else "切片完成",
-                (f"Exported: {out_path}\n{res.estimate.format_summary()}")
-                if is_en
-                else (f"已导出：{out_path}\n{res.estimate.format_summary()}"),
-            )
         except Exception as exc:
             if hud is not None:
                 hud.finish_error(str(exc))
             QMessageBox.warning(self, "Slicing Failed" if is_en else "切片失败", str(exc))
 
 
-class Step2HardwarePage(QWidget):
-    """Step 2: Clean single-page Machine + Nozzle + Material configurator.
-    第 2 步：机床、喷嘴（含长度/包络）与耗材一页配齐，告别零散弹窗和树形套娃。
-    """
 
-    def __init__(self, parent: QWidget, *, host: Any, on_next_step: Callable[[], None]) -> None:
-        super().__init__(parent)
-        self._host = host
-        self._language = "zh"
-        self._on_next_step = on_next_step
-        self._machines: list[Any] = []
-        self._nozzles: list[Any] = []
-        self._materials: list[Any] = []
-
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(18, 14, 18, 14)
-        outer.setSpacing(18)
-
-        self.card = QGroupBox("2. 硬件与耗材参数", self)
-        self.card.setMaximumWidth(540)
-        form = QFormLayout(self.card)
-        form.setSpacing(10)
-
-        self.machine_combo = QComboBox(self.card)
-        self.nozzle_combo = QComboBox(self.card)
-        self.nozzle_len_spin = _dspin(4.0, 80.0, 0.5, 12.5)
-        self.nozzle_len_spin.setSuffix(" mm")
-        self.material_combo = QComboBox(self.card)
-        self.status_label = QLabel("", self.card)
-        self.status_label.setWordWrap(True)
-
-        self._lbl_machine = QLabel("五轴机床:", self.card)
-        self._lbl_nozzle = QLabel("喷嘴口径:", self.card)
-        self._lbl_nozzle_len = QLabel("喷嘴伸出总长:", self.card)
-        self._lbl_material = QLabel("打印耗材:", self.card)
-        self._lbl_status = QLabel("硬件校验状态:", self.card)
-
-        form.addRow(self._lbl_machine, self.machine_combo)
-        form.addRow(self._lbl_nozzle, self.nozzle_combo)
-        form.addRow(self._lbl_nozzle_len, self.nozzle_len_spin)
-        form.addRow(self._lbl_material, self.material_combo)
-        form.addRow(self._lbl_status, self.status_label)
-
-        btn_row = QHBoxLayout()
-        self.apply_next_btn = QPushButton("应用硬件并下一步：3. 坐标系装夹 →", self.card)
-        self.apply_next_btn.setObjectName("primaryButton")
-        self.apply_next_btn.setMinimumHeight(36)
-        self.apply_next_btn.clicked.connect(self._apply_and_next)
-        btn_row.addWidget(self.apply_next_btn)
-        form.addRow(btn_row)
-
-        outer.addWidget(self.card, 1)
-        outer.addStretch(1)
-
-    def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
-        is_en = self._language == "en"
-        self.card.setTitle("2. Printer, Nozzle && Material" if is_en else "2. 硬件与耗材参数")
-        self._lbl_machine.setText("5-Axis Machine:" if is_en else "五轴机床:")
-        self._lbl_nozzle.setText("Nozzle Orifice:" if is_en else "喷嘴口径:")
-        self._lbl_nozzle_len.setText("Nozzle Length:" if is_en else "喷嘴伸出总长:")
-        self._lbl_material.setText("Filament:" if is_en else "打印耗材:")
-        self._lbl_status.setText("Validation Status:" if is_en else "硬件校验状态:")
-        self.apply_next_btn.setText(
-            "Apply Hardware && Next: 3. Coordinates →" if is_en else "应用硬件并下一步：3. 坐标系装夹 →"
-        )
-        self.refresh_from_host()
-
-    def refresh_from_host(self) -> None:
-        is_en = self._language == "en"
-        ctrl = self._host.tube_page.controller
-        self._machines = list(ctrl.available_resource_profiles("machine"))
-        self._nozzles = list(ctrl.available_resource_profiles("nozzle"))
-        self._materials = list(ctrl.available_resource_profiles("material"))
-        _fill_combo(self.machine_combo, self._machines, ctrl.setup.machine, self._language)
-        _fill_combo(self.nozzle_combo, self._nozzles, ctrl.setup.nozzle, self._language)
-        _fill_combo(self.material_combo, self._materials, ctrl.setup.material, self._language)
-        if ctrl.setup.nozzle is not None:
-            length = ctrl.setup.nozzle.payload.get("length_mm")
-            if isinstance(length, int | float) and length > 0:
-                self.nozzle_len_spin.setValue(float(length))
-        _, hw_ok, _ = real_setup_flags(self._host)
-        self.status_label.setText(
-            (
-                "✓ Machine, nozzle (with collision envelope), and material are ready"
-                if hw_ok
-                else "✕ Unconfirmed hardware settings; click below to apply"
-            )
-            if is_en
-            else (
-                "✓ 机床、喷嘴（含防碰撞包络）与耗材均已有效就绪"
-                if hw_ok
-                else "✕ 仍有未确认的硬件项，点击下方按钮即可自动补齐"
-            )
-        )
-
-    def _apply_and_next(self) -> None:
-        m_idx = max(0, self.machine_combo.currentIndex())
-        n_idx = max(0, self.nozzle_combo.currentIndex())
-        f_idx = max(0, self.material_combo.currentIndex())
-        apply_hardware_choices(
-            self._host,
-            machine_profile=self._machines[m_idx] if self._machines else None,
-            nozzle_profile=self._nozzles[n_idx] if self._nozzles else None,
-            nozzle_length_mm=self.nozzle_len_spin.value(),
-            material_profile=self._materials[f_idx] if self._materials else None,
-        )
-        self.refresh_from_host()
-        self._on_next_step()
 
 
 class Step3CoordinatesPage(QWidget):
@@ -459,7 +396,9 @@ class Step3CoordinatesPage(QWidget):
         outer.addStretch(1)
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         is_en = self._language == "en"
         self.card.setTitle("3. Coordinate System && Placement" if is_en else "3. 坐标系与转台装夹")
         self.b_world.setText(
@@ -638,7 +577,9 @@ class SlicingModeBar(QFrame):
         *,
         can_export: bool = False,
     ) -> None:
-        is_en = language == "en"
+        from ..i18n_catalog import is_zh_locale
+
+        is_en = not is_zh_locale(language)
         self._mode_label.setText("Strategy:" if is_en else "切片策略:")
         for wb in WORKBENCHES:
             btn = self._buttons.get(wb.key)
@@ -806,7 +747,9 @@ class PrintCraftPanel(QWidget):
         self.set_language(self._language)
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         is_en = self._language == "en"
         self._preset_label.setText("Process Preset:" if is_en else "工艺预设:")
         self.modified_badge.setText("* Modified" if is_en else "* 已修改")
@@ -835,19 +778,15 @@ class PrintCraftPanel(QWidget):
         seam_labels = (
             ("Aligned", "Sharpest Corner", "Random")
             if is_en
-            else ("对齐 / Aligned", "最尖角隐藏 / Sharpest", "随机分散 / Random")
+            else ("对齐", "最锐角", "随机")
         )
         for i, txt in enumerate(seam_labels):
             if i < self.seam_combo.count():
                 self.seam_combo.setItemText(i, txt)
 
-        self._lbl_wall_loops.setText("Wall Loops:" if is_en else "外墙圈数:")
-        self._lbl_density.setText("Infill Density:" if is_en else "内部填充密度:")
-        self.link_zigzag_chk.setText(
-            "Continuous zigzag infill (reduce stringing)"
-            if is_en
-            else "稀疏填充连续蛇形折返（减少拉丝）"
-        )
+        from .craft_strength_tab import retranslate_strength_tab
+
+        retranslate_strength_tab(self, is_en)
 
         self._lbl_print_speed.setText("Print Speed (mm/s):" if is_en else "打印速度 (mm/s):")
         self._lbl_travel_speed.setText("Travel Speed (mm/s):" if is_en else "空移速度 (mm/s):")
@@ -855,9 +794,9 @@ class PrintCraftPanel(QWidget):
         self._lbl_zhop.setText("Travel Z-hop (mm):" if is_en else "空移抬刀 Z-hop (mm):")
 
         adhesion_labels = (
-            ("Skirt (prime nozzle)", "Brim (prevent warping)", "None")
+            ("Skirt", "Brim", "None")
             if is_en
-            else ("Skirt 裙边（排料稳压）", "Brim 边缘（防翘边）", "None 无")
+            else ("裙边 (Skirt)", "附着边 (Brim)", "无")
         )
         for i, txt in enumerate(adhesion_labels):
             if i < self.adhesion_combo.count():
@@ -877,7 +816,7 @@ class PrintCraftPanel(QWidget):
 
         cur_key = str(self.preset_combo.currentData() or "standard")
         self._rebuild_preset_combo(cur_key)
-        install_glossary_tooltips(self, self._language)
+        install_glossary_tooltips(self, getattr(self, "_locale", self._language))
 
     def _select_craft_tab(self, index: int) -> None:
         self.tabs.setCurrentIndex(index)
@@ -897,7 +836,7 @@ class PrintCraftPanel(QWidget):
         self.first_h_spin = _dspin(0.08, 0.80, 0.04, 0.20)
         self.bead_w_spin = _dspin(0.20, 1.20, 0.02, 0.42)
         self.seam_combo = QComboBox(tab)
-        for val, lbl in (("aligned", "对齐 / Aligned"), ("sharpest_corner", "最尖角隐藏 / Sharpest"), ("random", "随机分散 / Random")):
+        for val, lbl in (("aligned", "对齐"), ("sharpest_corner", "最锐角"), ("random", "随机")):
             self.seam_combo.addItem(lbl, val)
         self.wipe_spin = _dspin(0.0, 5.0, 0.2, 1.0)
         self._lbl_layer_h = QLabel("层高 (mm):", tab)
@@ -913,23 +852,9 @@ class PrintCraftPanel(QWidget):
         return tab
 
     def _build_strength_tab(self) -> QWidget:
-        tab = QWidget(self)
-        form = QFormLayout(tab)
-        self.wall_loops_spin = QSpinBox(tab)
-        self.wall_loops_spin.setRange(1, 10)
-        self.wall_loops_spin.setValue(2)
-        self.density_spin = QSpinBox(tab)
-        self.density_spin.setRange(0, 100)
-        self.density_spin.setValue(20)
-        self.density_spin.setSuffix(" %")
-        self.link_zigzag_chk = QCheckBox("稀疏填充连续蛇形折返（减少拉丝）", tab)
-        self.link_zigzag_chk.setChecked(True)
-        self._lbl_wall_loops = QLabel("外墙圈数:", tab)
-        self._lbl_density = QLabel("内部填充密度:", tab)
-        form.addRow(self._lbl_wall_loops, self.wall_loops_spin)
-        form.addRow(self._lbl_density, self.density_spin)
-        form.addRow("", self.link_zigzag_chk)
-        return tab
+        from .craft_strength_tab import build_strength_tab
+
+        return build_strength_tab(self)
 
     def _build_speed_tab(self, current: ProcessGCodeSettings) -> QWidget:
         tab = QWidget(self)
@@ -952,7 +877,7 @@ class PrintCraftPanel(QWidget):
         tab = QWidget(self)
         form = QFormLayout(tab)
         self.adhesion_combo = QComboBox(tab)
-        for val, lbl in (("skirt", "Skirt 裙边（排料稳压）"), ("brim", "Brim 边缘（防翘边）"), ("none", "None 无")):
+        for val, lbl in (("skirt", "裙边 (Skirt)"), ("brim", "附着边 (Brim)"), ("none", "无")):
             self.adhesion_combo.addItem(lbl, val)
         self.adhesion_lines_spin = QSpinBox(tab)
         self.adhesion_lines_spin.setRange(0, 20)
@@ -984,13 +909,13 @@ class PrintCraftPanel(QWidget):
         return tab
 
     def _connect_live_sync(self) -> None:
+        from .craft_strength_tab import connect_strength_signals
+
         for sp in (
             self.layer_h_spin,
             self.first_h_spin,
             self.bead_w_spin,
             self.wipe_spin,
-            self.wall_loops_spin,
-            self.density_spin,
             self.print_speed_spin,
             self.travel_speed_spin,
             self.first_speed_spin,
@@ -1002,21 +927,21 @@ class PrintCraftPanel(QWidget):
             self.flow_spin,
         ):
             sp.valueChanged.connect(self._emit_changed)
-        self.link_zigzag_chk.toggled.connect(self._emit_changed)
+        connect_strength_signals(self, self._emit_changed)
         self.fan_first_off.toggled.connect(self._emit_changed)
         self.seam_combo.currentIndexChanged.connect(self._emit_changed)
         self.adhesion_combo.currentIndexChanged.connect(self._emit_changed)
 
     def current_params_dict(self) -> dict[str, Any]:
+        from .craft_strength_tab import read_strength_params
+
         return {
             "layer_height_mm": self.layer_h_spin.value(),
             "first_layer_height_mm": self.first_h_spin.value(),
             "bead_width_mm": self.bead_w_spin.value(),
             "seam_position": str(self.seam_combo.currentData() or "aligned"),
             "wipe_distance_mm": self.wipe_spin.value(),
-            "wall_loops": self.wall_loops_spin.value(),
-            "infill_density_percent": self.density_spin.value(),
-            "link_zigzag": self.link_zigzag_chk.isChecked(),
+            **read_strength_params(self),
             "print_speed_mm_s": self.print_speed_spin.value(),
             "travel_speed_mm_s": self.travel_speed_spin.value(),
             "first_layer_speed_factor": self.first_speed_spin.value(),
@@ -1032,6 +957,7 @@ class PrintCraftPanel(QWidget):
 
     def _apply_params_to_widgets(self, params: dict[str, Any]) -> None:
         from .craft_presets import normalize_craft_params
+        from .craft_strength_tab import apply_strength_params
 
         norm = normalize_craft_params(params)
         self.layer_h_spin.setValue(float(norm["layer_height_mm"]))
@@ -1041,9 +967,7 @@ class PrintCraftPanel(QWidget):
         if idx >= 0:
             self.seam_combo.setCurrentIndex(idx)
         self.wipe_spin.setValue(float(norm["wipe_distance_mm"]))
-        self.wall_loops_spin.setValue(int(norm["wall_loops"]))
-        self.density_spin.setValue(int(norm["infill_density_percent"]))
-        self.link_zigzag_chk.setChecked(bool(norm["link_zigzag"]))
+        apply_strength_params(self, norm)
         self.print_speed_spin.setValue(float(norm["print_speed_mm_s"]))
         self.travel_speed_spin.setValue(float(norm["travel_speed_mm_s"]))
         self.first_speed_spin.setValue(float(norm["first_layer_speed_factor"]))
@@ -1113,6 +1037,8 @@ class PrintCraftPanel(QWidget):
 
     def _notify_workbench_callback(self) -> None:
         if self._on_changed is not None:
+            from .craft_strength_tab import read_strength_params
+
             self._on_changed(
                 self.result_settings,
                 {
@@ -1120,6 +1046,7 @@ class PrintCraftPanel(QWidget):
                     "bead_width_mm": self.bead_w_spin.value(),
                     "feedrate_mm_min": self.print_speed_spin.value() * 60.0,
                     "travel_feedrate_mm_min": self.travel_speed_spin.value() * 60.0,
+                    **read_strength_params(self),
                 },
             )
 
@@ -1309,23 +1236,11 @@ def dock_craft_panel_into_workbench(page: Any, window: Any, *, default_craft_tab
         )
         inner.layout().insertWidget(0, hint)
 
-    def _sync_to_page(settings: ProcessGCodeSettings, vals: dict[str, float]) -> None:
+    def _sync_to_page(settings: ProcessGCodeSettings, vals: dict[str, Any]) -> None:
+        from .craft_strength_tab import sync_craft_to_workbench
+
         window.process_gcode_settings = settings
-        spins_map = getattr(page, "_spins", None) or getattr(page, "spins", None)
-        if isinstance(spins_map, dict):
-            for key, val in vals.items():
-                sp = spins_map.get(key)
-                if sp is not None and hasattr(sp, "setValue"):
-                    sp.setValue(val)
-        for attr, key in (
-            ("layer_height_spin", "layer_height_mm"),
-            ("bead_width_spin", "bead_width_mm"),
-            ("feedrate_spin", "feedrate_mm_min"),
-            ("travel_feedrate_spin", "travel_feedrate_mm_min"),
-        ):
-            spin = getattr(page, attr, None)
-            if spin is not None and hasattr(spin, "setValue"):
-                spin.setValue(vals[key])
+        sync_craft_to_workbench(page, window, vals)
 
     tabs = QTabWidget(page)
     tabs.setMinimumWidth(420)
@@ -1353,7 +1268,10 @@ def dock_craft_panel_into_workbench(page: Any, window: Any, *, default_craft_tab
 
 def retranslate_docked_sidebar(page: Any, language: str) -> None:
     """Update docked ① Geometry / ② Print Process tabs, hint label, and craft panel language."""
-    is_en = str(language).lower().startswith("en")
+    from ..i18n_catalog import base_ui_language, normalize_language_code
+
+    loc = normalize_language_code(language)
+    is_en = base_ui_language(loc) == "en"
     tabs = getattr(page, "left_sidebar_tabs", None)
     if tabs is not None and tabs.count() >= 2:
         tabs.setTabText(0, "① Geometry" if is_en else "① 几何选区")
@@ -1361,15 +1279,14 @@ def retranslate_docked_sidebar(page: Any, language: str) -> None:
     hint = getattr(page, "_geometry_hint_label", None)
     if hint is not None:
         hint.setText(
-            "Select the 5-axis geometry (hub/blades/edges/faces) on this tab; "
-            "switch to [② Print Process] above for layer height, line width, speed, adhesion, and cooling."
+            "Select target geometry here; set layer, infill, speed, and cooling in [② Print Process]."
             if is_en
-            else "本页用于选定五轴打印的几何对象（如轮毂/叶片/边/面）；"
-            "常规层高、线宽、速度、支撑与风扇请直接点上方【② 打印工艺】选项卡。"
+            else "在此选定打印几何；层高、填充、速度与冷却见【② 打印工艺】。"
         )
     craft = getattr(page, "craft_panel", None)
     if craft is not None and hasattr(craft, "set_language"):
-        craft.set_language(language)
+        craft._locale = loc
+        craft.set_language(loc)
 
 
 def _fill_combo(

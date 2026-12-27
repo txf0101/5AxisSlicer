@@ -409,7 +409,9 @@ class PlanarGeometryPickerWidget(QGroupBox):
         self.set_language("zh")
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         zh = self._language == "zh"
         self.setTitle(
             "平面增材实体与参考面 (NX Planar Additive)"

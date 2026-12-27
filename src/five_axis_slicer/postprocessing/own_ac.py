@@ -14,6 +14,11 @@ from ..manufacturing.coordinates import RigidTransform
 from ..manufacturing.machine import MachineProfile
 from ..manufacturing.resources import NozzleProfile
 from ..manufacturing.toolpath import GeneratedToolpath, ToolpathEvent
+from ._own_ac_fast import (
+    check_point_words,
+    compile_axis_specs,
+    format_g1_move,
+)
 from .tool_change_service import ToolChangeServicePlan, plan_tool_change_service
 from .gcode_contract import filament_area_mm2, marker_identifier
 
@@ -98,7 +103,7 @@ def postprocess_own_ac(
         "G92 E0 ; explicit extrusion origin",
     ]
     axis_encoder = _validated_axis_encoder(machine)
-    ordered_specs = _ordered_axis_specs(machine)
+    compiled_specs = compile_axis_specs(machine)
     inv_area = 1.0 / area
     append_line = lines.append
     total_pts = len(toolpath.points)
@@ -114,23 +119,12 @@ def postprocess_own_ac(
                 lines, ev_list, controller, marker_tag, point.feedrate_mm_min or 1.0,
                 axis_encoder, service_plan,
             )
-        jp = sample.joint_positions
-        axis_words = " ".join(
-            f"{word}{axis_map.encode(joint.effective_position(jp[jid]), jtype):.6f}"
-            for word, jid, joint, axis_map, jtype in ordered_specs
-            if jid in jp
-        )
-        e_word = (
-            f" E{point.material_volume_mm3 * inv_area:.12f}"
-            if point.point_type == "deposition"
-            else ""
-        )
         material = "-" if point.material_id is None else point.material_id
         channel = "-" if point.channel_id is None else point.channel_id
         append_line(
             f"; {marker_tag} POINT {index + 1} {point.point_id} {point.point_type} {material} {channel}"
         )
-        append_line(f"G1 {axis_words}{e_word} F{(point.feedrate_mm_min or 1.0):.6f}")
+        append_line(format_g1_move(point, sample.joint_positions, compiled_specs, inv_area))
     _emit_events(
         lines, events.get(len(toolpath.points), ()), controller, marker_tag, 1.0,
         axis_encoder, service_plan,
@@ -270,17 +264,13 @@ def readback_own_ac(
         if code:
             cmd_append(code)
 
-    issues = _command_stream_issues(
-        command_lines,
-        toolpath,
-        trajectory,
-        machine,
-        nozzle,
-        controller,
-        marker_tag,
-        checkpoint,
-        service_plan,
+    compiled_specs = compile_axis_specs(machine)
+    expected_commands, expected_point_lines = _expected_command_lines(
+        toolpath, trajectory, machine, nozzle, controller,
+        marker_tag=marker_tag, checkpoint=checkpoint,
+        service_plan=service_plan, compiled_specs=compiled_specs,
     )
+    issues = _command_stream_issues(command_lines, expected_commands, controller)
     if progress is not None:
         progress(0.55, f"正在逐点回读核对坐标与挤出量（共 {len(toolpath.points):,} 点）...")
     expected_events = _expected_events(toolpath)
@@ -294,10 +284,11 @@ def readback_own_ac(
             point_markers,
             toolpath,
             trajectory,
-            _ordered_axis_specs(machine),
+            compiled_specs,
             nozzle,
             tolerance,
             checkpoint,
+            expected_point_lines=expected_point_lines,
         )
     )
     return OwnACReadbackReport(
@@ -310,40 +301,32 @@ def readback_own_ac(
     )
 
 
-def _command_stream_issues(
-    command_lines, toolpath, trajectory, machine, nozzle, controller, marker_tag, checkpoint,
-    service_plan,
-):
+def _command_stream_issues(command_lines, expected_commands, controller):
     issues = []
-    required_prefix = ["G21", "G90", "M83", "G94", "G92 E0"]
-    if command_lines[:5] != required_prefix:
+    if command_lines[:5] != ["G21", "G90", "M83", "G94", "G92 E0"]:
         issues.append("mode_header_mismatch")
     if command_lines[-5:] != ["G90", "M83", "G94", "M400", "M2"]:
         issues.append("mode_footer_mismatch")
     if controller.extrusion_mode == "relative" and any(line == "M82" for line in command_lines):
         issues.append("unexpected_absolute_extrusion")
-    # Build expected command lines directly (without comments, join, split, or partition)
-    # for 100% exact parity with postprocess_own_ac at ~3x higher speed and lower RAM.
-    expected_commands = _expected_command_lines(
-        toolpath, trajectory, machine, nozzle, controller,
-        marker_tag=marker_tag, checkpoint=checkpoint,
-        service_plan=service_plan,
-    )
     if command_lines != expected_commands:
         issues.append("command_stream_mismatch")
     return issues
 
 
 def _expected_command_lines(
-    toolpath, trajectory, machine, nozzle, controller, *, marker_tag, checkpoint, service_plan
-) -> list[str]:
+    toolpath, trajectory, machine, nozzle, controller, *, marker_tag, checkpoint, service_plan,
+    compiled_specs=None,
+) -> tuple[list[str], list[str]]:
     area = filament_area_mm2(nozzle)
     inv_area = 1.0 / area
     events = _own_events_by_sequence(toolpath)
-    ordered_specs = _ordered_axis_specs(machine)
+    specs = compile_axis_specs(machine) if compiled_specs is None else compiled_specs
     axis_encoder = _validated_axis_encoder(machine) if events else None
     cmds: list[str] = ["G21", "G90", "M83", "G94", "G92 E0"]
+    point_cmds: list[str] = []
     append = cmds.append
+    p_append = point_cmds.append
 
     def _emit_ev_cmds(ev_list, feed):
         ev_lines: list[str] = []
@@ -360,23 +343,14 @@ def _expected_command_lines(
         ev_list = events.get(index)
         if ev_list:
             _emit_ev_cmds(ev_list, point.feedrate_mm_min or 1.0)
-        jp = sample.joint_positions
-        axis_words = " ".join(
-            f"{word}{axis_map.encode(joint.effective_position(jp[jid]), jtype):.6f}"
-            for word, jid, joint, axis_map, jtype in ordered_specs
-            if jid in jp
-        )
-        e_word = (
-            f" E{point.material_volume_mm3 * inv_area:.12f}"
-            if point.point_type == "deposition"
-            else ""
-        )
-        append(f"G1 {axis_words}{e_word} F{(point.feedrate_mm_min or 1.0):.6f}")
+        g1_line = format_g1_move(point, sample.joint_positions, specs, inv_area)
+        append(g1_line)
+        p_append(g1_line)
     tail_ev = events.get(len(toolpath.points))
     if tail_ev:
         _emit_ev_cmds(tail_ev, 1.0)
     cmds.extend(("G90", "M83", "G94", "M400", "M2"))
-    return cmds
+    return cmds, point_cmds
 
 
 def _markers(lines, marker_tag, checkpoint=None):
@@ -403,11 +377,13 @@ def _expected_events(toolpath):
 
 
 def _point_readback_issues(
-    lines, point_markers, toolpath, trajectory, ordered_specs, nozzle, tolerance, checkpoint=None
+    lines, point_markers, toolpath, trajectory, compiled_specs, nozzle, tolerance, checkpoint=None,
+    *, expected_point_lines=None,
 ):
     issues = []
     inv_area = 1.0 / filament_area_mm2(nozzle)
     n_lines = len(lines)
+    exact_shortcut = expected_point_lines is not None and tolerance >= 1.0e-6
     if len(point_markers) != len(toolpath.points):
         issues.append("point_count_mismatch")
     for ordinal, ((line_index, fields), point, sample) in enumerate(
@@ -438,29 +414,14 @@ def _point_readback_issues(
         else:
             issues.append(f"{point.point_id}:missing_motion")
             continue
-        words = _parse_g1(stripped)
-        if words is None:
-            issues.append(f"{point.point_id}:invalid_motion")
+        if exact_shortcut and stripped == expected_point_lines[ordinal - 1]:
             continue
-        jp = sample.joint_positions
-        for word, jid, joint, axis_map, jtype in ordered_specs:
-            if jid not in jp:
-                continue
-            expected_val = axis_map.encode(joint.effective_position(jp[jid]), jtype)
-            actual_val = words.get(word)
-            if actual_val is None or abs(actual_val - expected_val) > tolerance:
-                issues.append(f"{point.point_id}:{word}")
-        if point.point_type == "deposition":
-            expected_e = point.material_volume_mm3 * inv_area
-            actual_e = words.get("E")
-            if actual_e is None or abs(actual_e - expected_e) > max(tolerance, abs(expected_e) * 1e-9):
-                issues.append(f"{point.point_id}:E")
-        elif "E" in words:
-            issues.append(f"{point.point_id}:unexpected_e")
-        expected_feed = point.feedrate_mm_min or 1.0
-        actual_f = words.get("F")
-        if actual_f is None or abs(actual_f - expected_feed) > tolerance:
-            issues.append(f"{point.point_id}:F")
+        issues.extend(
+            check_point_words(
+                stripped, point, sample.joint_positions, compiled_specs,
+                inv_area, tolerance, _parse_g1,
+            )
+        )
     return issues
 
 

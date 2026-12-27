@@ -271,7 +271,9 @@ class CurveGeometryPickerWidget(QGroupBox):
         self.set_language("zh")
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if language == "en" else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         zh = self._language == "zh"
         self.setTitle(
             "导引曲线与支撑面 (NX Guiding Curves)"
@@ -373,7 +375,7 @@ class CurveGeometryPickerWidget(QGroupBox):
     def apply_viewer_edges(self, edge_ids: Sequence[str]) -> None:
         """Accept newly picked 3D edges, auto-match best support face, and emit."""
         edges = [str(eid).strip() for eid in edge_ids if str(eid).strip()]
-        old_flags = dict(zip(self._edge_ids, self._reversed_flags))
+        old_flags = dict(zip(self._edge_ids, self._reversed_flags, strict=False))
         flags = [old_flags.get(eid, False) for eid in edges]
         best_face = best_support_face_for_edges(self._model, edges)
         self._updating = True
@@ -491,7 +493,7 @@ class CurveGeometryPickerWidget(QGroupBox):
             if self._model is not None
             else {}
         )
-        for idx, (eid, rev) in enumerate(zip(self._edge_ids, self._reversed_flags), start=1):
+        for idx, (eid, rev) in enumerate(zip(self._edge_ids, self._reversed_flags, strict=False), start=1):
             edge = edge_map.get(eid)
             dir_text = ("← 反向" if rev else "→ 正向") if zh else ("← Rev" if rev else "→ Fwd")
             if edge is not None:
@@ -610,6 +612,30 @@ class CurveGeometryPickerWidget(QGroupBox):
             )
 
 
+def _write_curve_controls(page: Any, payload: dict[str, Any]) -> list[str]:
+    edges = payload.get("edge_ids") or []
+    flags = payload.get("reversed_flags") or []
+    normal_mode = str(payload.get("normal_mode") or "adjacent_face")
+    support_face_id = payload.get("support_face_id") or ""
+    if (
+        edges
+        and getattr(page.controller, "cad_model", None) is not None
+        and not page.controller.operations
+        and hasattr(page, "_create")
+    ):
+        page._create()
+    page.edge_ids_edit.setText(",".join(edges))
+    page.reverse_flags_edit.setText(",".join("1" if f else "0" for f in flags))
+    mode_idx = page.normal_mode_combo.findData(normal_mode)
+    if mode_idx >= 0:
+        page.normal_mode_combo.setCurrentIndex(mode_idx)
+    page.normal_face_edit.setText(str(support_face_id))
+    if normal_mode == "specified":
+        normal = payload.get("specified_normal") or [0.0, 0.0, 1.0]
+        page.specified_normal_edit.setText(",".join(f"{float(v):g}" for v in normal))
+    return edges
+
+
 def attach_curve_picker(page: Any) -> CurveGeometryPickerWidget:
     """Attach CurveGeometryPickerWidget to CurvePage (never call on FreeformPage)."""
 
@@ -618,29 +644,15 @@ def attach_curve_picker(page: Any) -> CurveGeometryPickerWidget:
             return
         page._syncing_curve_picker = True
         try:
-            edges = payload.get("edge_ids") or []
-            flags = payload.get("reversed_flags") or []
-            normal_mode = str(payload.get("normal_mode") or "adjacent_face")
-            support_face_id = payload.get("support_face_id") or ""
-            page.edge_ids_edit.setText(",".join(edges))
-            page.reverse_flags_edit.setText(",".join("1" if f else "0" for f in flags))
-            mode_idx = page.normal_mode_combo.findData(normal_mode)
-            if mode_idx >= 0:
-                page.normal_mode_combo.setCurrentIndex(mode_idx)
-            page.normal_face_edit.setText(str(support_face_id))
-            if normal_mode == "specified":
-                normal = payload.get("specified_normal") or [0.0, 0.0, 1.0]
-                page.specified_normal_edit.setText(",".join(f"{float(v):g}" for v in normal))
-
-            if edges and getattr(page.controller, "cad_model", None) is not None:
-                if not page.controller.operations and hasattr(page, "_create"):
-                    page._create()
-                if (
-                    getattr(page, "apply_button", None) is not None
-                    and page.apply_button.isEnabled()
-                    and hasattr(page, "_apply")
-                ):
-                    page._apply()
+            edges = _write_curve_controls(page, payload)
+            if (
+                edges
+                and getattr(page.controller, "cad_model", None) is not None
+                and getattr(page, "apply_button", None) is not None
+                and page.apply_button.isEnabled()
+                and hasattr(page, "_apply")
+            ):
+                page._apply()
         finally:
             page._syncing_curve_picker = False
 

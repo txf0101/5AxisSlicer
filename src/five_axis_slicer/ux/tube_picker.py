@@ -10,8 +10,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from PyQt5.QtWidgets import (
     QCheckBox,
@@ -367,24 +368,24 @@ class TubeGeometryPickerWidget(QGroupBox):
         *,
         on_selection_changed: Callable[[TubeDetectionResult, str, bool], None],
         on_highlight_entities: Callable[[list[str], list[str], list[str]], None] | None = None,
+        on_pick_port: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__("管体、参考端面与基体 (Tube / Ports / Base)", parent)
         self._model: Any | None = None
         self._language = "zh"
         self._on_selection_changed = on_selection_changed
         self._on_highlight_entities = on_highlight_entities
+        self._on_pick_port = on_pick_port
         self._updating = False
+        self._port_candidates: list[Any] = []
         self.latest_detection: TubeDetectionResult | None = None
 
         lay = QVBoxLayout(self)
         lay.setSpacing(6)
-
-        top = QHBoxLayout()
         self.auto_btn = QPushButton("⚡ 自动识别管体、参考端面与基体", self)
         self.auto_btn.setObjectName("primaryButton")
         self.auto_btn.clicked.connect(lambda: self.auto_detect_and_apply(highlight=True))
-        top.addWidget(self.auto_btn)
-        lay.addLayout(top)
+        lay.addWidget(self.auto_btn)
 
         tube_row = QHBoxLayout()
         self._tube_label = QLabel("弯管主体:", self)
@@ -394,6 +395,8 @@ class TubeGeometryPickerWidget(QGroupBox):
         self.tube_body_combo.highlighted.connect(self._highlight_tube_index)
         tube_row.addWidget(self.tube_body_combo, 1)
         lay.addLayout(tube_row)
+
+        self._build_port_selectors(lay)
 
         self.include_substrate_checkbox = QCheckBox("同时打印底座/法兰基体", self)
         self.include_substrate_checkbox.setChecked(True)
@@ -422,23 +425,120 @@ class TubeGeometryPickerWidget(QGroupBox):
         self.ports_summary_label = QLabel("尚未识别起止参考端面与中心线。", self)
         self.ports_summary_label.setWordWrap(True)
         self.ports_summary_label.setStyleSheet(
-            "background:#F4F6F8;border:1px solid #C6CCD4;color:#202730;"
-            "padding:5px 7px;font-size:12px;"
+            "background:#F4F6F8;border:1px solid #C6CCD4;color:#202730;padding:5px 7px;font-size:12px;"
         )
         lay.addWidget(self.ports_summary_label)
-
         self.status_label = QLabel("导入弯管模型后点上方【自动识别】即可完成选区。", self)
         self.status_label.setWordWrap(True)
         lay.addWidget(self.status_label)
 
+    def _build_port_selectors(self, lay: QVBoxLayout) -> None:
+        in_row = QHBoxLayout()
+        in_row.setSpacing(4)
+        self._inlet_label = QLabel("● 起始端面:", self)
+        self._inlet_label.setStyleSheet("color:#0E9E5D;font-weight:700;")
+        self.inlet_combo = QComboBox(self)
+        self.inlet_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.inlet_combo.setMinimumContentsLength(12)
+        self.inlet_combo.currentIndexChanged.connect(self._on_port_combo_changed)
+        self.pick_inlet_btn = QPushButton("点选", self)
+        self.pick_inlet_btn.setFixedWidth(48)
+        self.pick_inlet_btn.clicked.connect(lambda: self._request_port_pick("entry_port_id"))
+        in_row.addWidget(self._inlet_label)
+        in_row.addWidget(self.inlet_combo, 1)
+        in_row.addWidget(self.pick_inlet_btn)
+        lay.addLayout(in_row)
+
+        out_row = QHBoxLayout()
+        out_row.setSpacing(4)
+        self._outlet_label = QLabel("● 终止端面:", self)
+        self._outlet_label.setStyleSheet("color:#DC4C22;font-weight:700;")
+        self.outlet_combo = QComboBox(self)
+        self.outlet_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.outlet_combo.setMinimumContentsLength(12)
+        self.outlet_combo.currentIndexChanged.connect(self._on_port_combo_changed)
+        self.pick_outlet_btn = QPushButton("点选", self)
+        self.pick_outlet_btn.setFixedWidth(48)
+        self.pick_outlet_btn.clicked.connect(lambda: self._request_port_pick("exit_port_id"))
+        out_row.addWidget(self._outlet_label)
+        out_row.addWidget(self.outlet_combo, 1)
+        out_row.addWidget(self.pick_outlet_btn)
+        lay.addLayout(out_row)
+
+        self.swap_ports_btn = QPushButton("⇄ 交换起止端面", self)
+        self.swap_ports_btn.clicked.connect(self.swap_ports)
+        lay.addWidget(self.swap_ports_btn)
+
+    def _request_port_pick(self, field: str) -> None:
+        if self._on_pick_port is not None:
+            self._on_pick_port(field)
+
+    def _populate_port_combos(self, tube_body_id: str | None, detection: TubeDetectionResult | None) -> None:
+        from .tube_port_preview import list_tube_port_candidates
+
+        is_en = self._language == "en"
+        self._port_candidates = list_tube_port_candidates(self._model, tube_body_id)
+        self.inlet_combo.clear()
+        self.outlet_combo.clear()
+        for cand in self._port_candidates:
+            txt = cand.label_en if is_en else cand.label_zh
+            self.inlet_combo.addItem(txt, cand.port_key)
+            self.outlet_combo.addItem(txt, cand.port_key)
+        if detection is not None:
+            in_key = detection.inlet_face_id or detection.entry_port_id
+            out_key = detection.outlet_face_id or detection.exit_port_id
+            if (idx := self.inlet_combo.findData(in_key)) >= 0:
+                self.inlet_combo.setCurrentIndex(idx)
+            if (idx := self.outlet_combo.findData(out_key)) >= 0:
+                self.outlet_combo.setCurrentIndex(idx)
+
+    def _on_port_combo_changed(self) -> None:
+        if self._updating or self._model is None or self.latest_detection is None:
+            return
+        from .tube_port_preview import build_detection_with_ports
+
+        in_idx = self.inlet_combo.currentIndex()
+        out_idx = self.outlet_combo.currentIndex()
+        if not (0 <= in_idx < len(self._port_candidates) and 0 <= out_idx < len(self._port_candidates)):
+            return
+        if in_idx == out_idx:
+            return
+        updated = build_detection_with_ports(
+            self.latest_detection, self._port_candidates[in_idx], self._port_candidates[out_idx]
+        )
+        self._publish(updated)
+        self._highlight_detection(updated)
+
+    def swap_ports(self) -> None:
+        """Swap inlet and outlet end-faces and update the 3D dual-color preview immediately."""
+        if self.inlet_combo.count() < 2 or self.latest_detection is None:
+            return
+        i_in, i_out = self.inlet_combo.currentIndex(), self.outlet_combo.currentIndex()
+        self._updating = True
+        self.inlet_combo.setCurrentIndex(i_out)
+        self.outlet_combo.setCurrentIndex(i_in)
+        self._updating = False
+        self._on_port_combo_changed()
+
+    def _highlight_detection(self, detection: TubeDetectionResult) -> None:
+        face_ids = [fid for fid in (detection.inlet_face_id, detection.outlet_face_id) if fid]
+        self._highlight(
+            body_ids=[detection.tube_body_id],
+            face_ids=face_ids,
+            edge_ids=[detection.entry_port_id, detection.exit_port_id],
+        )
+
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         is_en = self._language == "en"
         self.setTitle("Tube, Reference Ports & Base" if is_en else "管体、参考端面与基体 (Tube / Ports / Base)")
         self.auto_btn.setText(
             "⚡ Auto-Detect Tube, Ports & Base" if is_en else "⚡ 自动识别管体、参考端面与基体"
         )
         self._tube_label.setText("Tube Body:" if is_en else "弯管主体:")
+        self._retranslate_port_controls(is_en)
         self.include_substrate_checkbox.setText(
             "Also print flange / base substrate" if is_en else "同时打印底座/法兰基体"
         )
@@ -447,7 +547,7 @@ class TubeGeometryPickerWidget(QGroupBox):
         strat_en = {
             "tube_buildup": "Tube Buildup (Thickened)",
             "tube_thin_wall_indexed": "Tube Thin Wall (Indexed)",
-            "tube_thin_wall_continuous": "Tube Continuous Spiral",
+            "tube_continuous": "Tube Continuous Spiral",
         }
         strat_zh = dict(TUBE_STRATEGY_CHOICES)
         for i in range(self.strategy_combo.count()):
@@ -593,11 +693,18 @@ class TubeGeometryPickerWidget(QGroupBox):
         self.substrate_combo.setEnabled(has_multi)
         self._updating = False
         if model is None:
+            self._port_candidates = []
+            self.inlet_combo.clear()
+            self.outlet_combo.clear()
             self.ports_summary_label.setText("尚未导入弯管模型。")
             self.status_label.setText("导入弯管模型后点上方【自动识别】即可完成选区。")
             return
         if auto_populate and bodies:
-            self.auto_detect_and_apply(highlight=False)
+            self.auto_detect_and_apply(highlight=True)
+        elif bodies:
+            self._updating = True
+            self._populate_port_combos(bodies[0].body_id, None)
+            self._updating = False
 
     def auto_detect_and_apply(self, *, highlight: bool = False) -> TubeDetectionResult | None:
         if self._model is None:
@@ -627,15 +734,10 @@ class TubeGeometryPickerWidget(QGroupBox):
         if st_idx >= 0:
             self.strategy_combo.setCurrentIndex(st_idx)
         self._updating = False
-
+        self._populate_port_combos(detection.tube_body_id, detection)
         self._publish(detection)
         if highlight:
-            face_ids = [fid for fid in (detection.inlet_face_id, detection.outlet_face_id) if fid]
-            self._highlight(
-                body_ids=[detection.tube_body_id],
-                face_ids=face_ids,
-                edge_ids=[detection.entry_port_id, detection.exit_port_id],
-            )
+            self._highlight_detection(detection)
         return detection
 
     def _emit_current(self) -> None:
@@ -655,7 +757,19 @@ class TubeGeometryPickerWidget(QGroupBox):
         if detection is None:
             self.status_label.setText("所选实体未找到有效的起止圆形端口，请重新选择管体。")
             return
+        self._updating = True
+        self._populate_port_combos(detection.tube_body_id, detection)
+        self._updating = False
         self._publish(detection)
+        self._highlight_detection(detection)
+
+    def _retranslate_port_controls(self, is_en: bool) -> None:
+        self._inlet_label.setText("● Inlet Face:" if is_en else "● 起始端面:")
+        self._outlet_label.setText("● Outlet Face:" if is_en else "● 终止端面:")
+        pick_txt = "Pick" if is_en else "点选"
+        self.pick_inlet_btn.setText(pick_txt)
+        self.pick_outlet_btn.setText(pick_txt)
+        self.swap_ports_btn.setText("⇄ Swap Inlet / Outlet" if is_en else "⇄ 交换起止端面")
 
     def _publish(self, detection: TubeDetectionResult) -> None:
         self.latest_detection = detection

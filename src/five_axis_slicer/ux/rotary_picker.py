@@ -459,7 +459,9 @@ class RotaryGeometryPickerWidget(QGroupBox):
         lay.addWidget(self.status_label)
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         zh = self._language == "zh"
         self.setTitle(
             "回转基体、特征与回转轴 (Rotary Mandrel & Axis)"

@@ -133,17 +133,16 @@ def generate_solid_fill_product_path(
             cancelled=cancelled,
         )
     elif isinstance(geometry, RadialSolidGeometrySelection):
+        from .infill_bridge import radial_infill_kwargs
+
         _require_source_z_axis(geometry)
-        has_sub = geometry.substrate_body is not None
-        blade_scale = 0.72 if has_sub else 0.94
+        blade_scale = 0.72 if geometry.substrate_body is not None else 0.94
         raw_paths, audit = generate_radial_solid_fill(
             model,
             tuple(
                 RadialSolidBladeSelection(
-                    item.body.object_id,
-                    geometry.hub_body.object_id,
-                    item.root_face.object_id,
-                    item.outer_face.object_id,
+                    item.body.object_id, geometry.hub_body.object_id,
+                    item.root_face.object_id, item.outer_face.object_id,
                 )
                 for item in geometry.blades
             ),
@@ -157,18 +156,11 @@ def generate_solid_fill_product_path(
                 retract_length_mm=parameters.retract_length_mm,
                 sample_segments=parameters.sample_segments,
                 face_metric_samples=parameters.face_metric_samples,
-                blade_order=(
-                    "blade_sequential"
-                    if parameters.growth_order == "body_sequential"
-                    else "layer_synchronous"
-                ),
+                blade_order="blade_sequential" if parameters.growth_order == "body_sequential" else "layer_synchronous",
+                **radial_infill_kwargs(),
             ),
             cancelled=cancelled,
-            progress=(
-                None
-                if progress is None
-                else lambda f, msg: progress(f * blade_scale, msg)
-            ),
+            progress=None if progress is None else lambda f, msg: progress(f * blade_scale, msg),
         )
     else:  # pragma: no cover - guarded by the operation contract
         raise ValueError(f"unsupported solid-fill geometry: {type(geometry).__name__}")
@@ -176,20 +168,20 @@ def generate_solid_fill_product_path(
     _checkpoint(cancelled)
     substrate = geometry.substrate_body
     if substrate is not None:
+        from .infill_bridge import active_substrate_fill_params
+
         if progress is not None:
             progress(0.75, f"中心基体/轮毂 {substrate.object_id}：正在生成分层打印路径...")
         base_path = generate_substrate_toolpath(
-            model,
-            substrate.object_id,
-            f"{operation.operation_id}-base",
+            model, substrate.object_id, f"{operation.operation_id}-base",
             FeatureToolpathParameters(
-                bead_width_mm=parameters.bead_width_mm,
-                layer_height_mm=parameters.layer_height_mm,
+                bead_width_mm=parameters.bead_width_mm, layer_height_mm=parameters.layer_height_mm,
                 deposition_feedrate_mm_min=parameters.deposition_feedrate_mm_min,
                 travel_feedrate_mm_min=parameters.travel_feedrate_mm_min,
                 retract_length_mm=parameters.retract_length_mm,
                 z_hop_mm=max(0.4, 2.0 * parameters.layer_height_mm),
             ),
+            fill_parameters=active_substrate_fill_params(parameters.bead_width_mm),
         )
         raw_paths = (base_path, *raw_paths)
     if progress is not None:

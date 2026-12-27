@@ -156,7 +156,9 @@ class WorkbenchSetupPanel(QScrollArea):
         self._edit_node(self.key, str(item.data(Qt.ItemDataRole.UserRole)))
 
     def set_language(self, language: str) -> None:
-        zh = language != "en"
+        from .i18n_catalog import is_zh_locale
+
+        zh = is_zh_locale(language)
         self.title.setText("制造设置" if zh else "Manufacturing Setup")
         self.copy_button.setText("导入公共设置" if zh else "Copy common Setup")
         self.copy_button.setToolTip(
@@ -179,20 +181,23 @@ class WorkbenchSetupPanel(QScrollArea):
                 item.setText(label if zh else label.split(" / ")[-1])
 
     def refresh_setup(self, setup: ManufacturingSetup, *, local: bool, language: str) -> None:
+        from .i18n_catalog import is_zh_locale
+
+        zh = is_zh_locale(language)
         self.set_language(language)
         self.scope.setText(
             ("本工作台独立设置" if local else "使用公共制造设置")
-            if language != "en"
+            if zh
             else ("Local workbench Setup" if local else "Using common Setup")
         )
-        missing = "未设置" if language != "en" else "Not set"
+        missing = "未设置" if zh else "Not set"
         self.resources.setText(
             "\n".join(
-                f"{label}: {_resource_label(snapshot, missing, language)}"
+                f"{label}: {_resource_label(snapshot, missing, 'zh' if zh else 'en')}"
                 for label, snapshot in (
-                    ("机床 / Machine" if language != "en" else "Machine", setup.machine),
-                    ("喷嘴 / Nozzle" if language != "en" else "Nozzle", setup.nozzle),
-                    ("材料 / Material" if language != "en" else "Material", setup.material),
+                    ("机床 / Machine" if zh else "Machine", setup.machine),
+                    ("喷嘴 / Nozzle" if zh else "Nozzle", setup.nozzle),
+                    ("材料 / Material" if zh else "Material", setup.material),
                 )
             )
         )

@@ -37,7 +37,10 @@ _EXTRUSION_ROLES = frozenset(
     {
         "none",
         "thin_wall",
+        "external_perimeter",
+        "perimeter",
         "buildup",
+        "solid_infill",
         "skin",
         "infill",
         "support",
@@ -59,7 +62,10 @@ _PREVIEW_MOVE_TYPES = {
 _PREVIEW_EXTRUSION_ROLES = {
     "none": "unknown",
     "thin_wall": "external_perimeter",
+    "external_perimeter": "external_perimeter",
+    "perimeter": "perimeter",
     "buildup": "solid_infill",
+    "solid_infill": "solid_infill",
     "skin": "top_solid_infill",
     "infill": "internal_infill",
     "support": "support_material",

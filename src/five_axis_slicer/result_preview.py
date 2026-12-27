@@ -354,8 +354,10 @@ if QT_AVAILABLE:
         def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
             super().resizeEvent(event)
             margin = 12
+            hud = getattr(self.viewer, "_slicing_hud", None)
+            hud_offset = hud.width() + 12 if (hud is not None and hud.isVisible()) else 0
             self.orientation_cube.move(
-                max(margin, self.width() - self.orientation_cube.width() - margin),
+                max(margin, self.width() - self.orientation_cube.width() - margin - hud_offset),
                 self.tool_rail.sizeHint().height() + margin,
             )
             self.axis_triad.move(

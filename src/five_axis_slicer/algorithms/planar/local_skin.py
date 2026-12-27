@@ -88,12 +88,16 @@ def local_skin_masks(layers, parameters, globally_solid, active_indices=None):
             result.append(None)
             continue
         neighbours = _neighbours(index, len(layers), parameters)
-        changed = [other for other in neighbours if keys[other] != keys[index]]
-        if not changed:
+        seen_nkeys: dict[object, int] = {}
+        for other in neighbours:
+            other_key = keys[other]
+            if other_key != keys[index] and other_key not in seen_nkeys:
+                seen_nkeys[other_key] = other
+        if not seen_nkeys:
             result.append(None)
             continue
-        key = (keys[index], tuple(keys[other] for other in changed))
+        key = (keys[index], frozenset(seen_nkeys))
         if key not in masks:
-            masks[key] = _exposed(index, changed, layers, keys, shapes)
+            masks[key] = _exposed(index, list(seen_nkeys.values()), layers, keys, shapes)
         result.append(masks[key])
     return result

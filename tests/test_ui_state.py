@@ -191,39 +191,40 @@ class UiStateTests(unittest.TestCase):
 
         window.enter_workbench("freeform")
         self.assertEqual(window.current_state()["workbench"]["workbench"], "freeform")
-
-        window.toggle_language()
         self.assertEqual(window.current_state()["language"], "en")
         self.assertIn("Freeform Surface", window.operation_combo.itemText(0))
+
+        window.toggle_language()
+        self.assertEqual(window.current_state()["language"], "zh")
 
     def test_home_gcode_viewer_entry_opens_empty_result_preview(self) -> None:
         window = MainWindow(http_port=0)
         self.addCleanup(window.close)
 
-        self.assertEqual(window.gcode_viewer_button.text(), "G-code 文件预览")
+        self.assertEqual(window.gcode_viewer_button.text(), "G-code File Preview")
         window.gcode_viewer_button.click()
 
         self.assertIs(window.stack.currentWidget(), window.result_page)
         self.assertEqual(window.result_page.state.status, "empty")
         window.toggle_language()
-        self.assertEqual(window.gcode_viewer_button.text(), "G-code File Preview")
+        self.assertEqual(window.gcode_viewer_button.text(), "G-code 文件预览")
 
     def test_result_menus_and_language_preference_are_global(self) -> None:
         window = MainWindow(http_port=0, result_viewer_factory=ResultViewerStub)
         self.addCleanup(window.close)
         self.assertEqual(
             [action.text() for action in window.menuBar().actions()],
-            ["文件", "模型", "切片", "预览", "G-code", "工具", "帮助"],
+            ["File", "Model", "Slice", "Preview", "G-code", "Tools", "Help"],
         )
 
-        window.set_language("en")
+        window.set_language("zh")
         self.assertEqual(
             [action.text() for action in window.menuBar().actions()],
-            ["File", "Model", "Slice", "Preview", "G-code", "Tools", "Help"],
+            ["文件", "模型", "切片", "预览", "G-code", "工具", "帮助"],
         )
         second = MainWindow(http_port=0, result_viewer_factory=ResultViewerStub)
         self.addCleanup(second.close)
-        self.assertEqual(second.language, "en")
+        self.assertEqual(second.language, "zh")
 
     def test_result_source_paths_elide_without_widening_the_supported_layout(
         self,
@@ -337,10 +338,11 @@ G1 X1 Y0 E0.4 A12 C-4 F1200
         window.viewer.visible_path_segment_count = len(preview.segments)
         window._sync_preview_controls()
 
-        self.assertIn("行号", window.segment_property.text())
-        window.toggle_language()
+        self.assertIn("Line 4", window.segment_property.text())
         self.assertEqual(window.segment_property_title.text(), "Segment Properties")
         self.assertEqual(window.localized_groups[0][0].title(), "Layer and Bead")
+        window.toggle_language()
+        self.assertIn("行号", window.segment_property.text())
 
     def test_preview_progress_endpoint_updates_current_step(self) -> None:
         window = MainWindow(http_port=0)
@@ -370,7 +372,7 @@ G1 E-0.2
         self.assertEqual(progress["current_step"]["move_type"], "extrude")
         self.assertEqual(window.progress_slider.value(), 1)
         self.assertEqual(window.preview_progress_slider.value(), 1)
-        self.assertIn("行号", window.segment_property.text())
+        self.assertIn("Line 5", window.segment_property.text())
 
 
 if __name__ == "__main__":

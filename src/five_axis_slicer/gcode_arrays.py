@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -256,14 +257,292 @@ def _rotary_array(rotaries: list[dict[str, float]]) -> np.ndarray:
     )
 
 
+def _wrap_near(angle: float, target: float) -> float:
+    """Shift *angle* by a multiple of 2*pi to lie closest to *target*."""
+    diff = (angle - target + math.pi) % (2.0 * math.pi) - math.pi
+    return target + diff
+
+
+def _pick_ac_pair(
+    candidates: tuple[tuple[float, float], ...],
+    prev_a: float,
+    prev_c: float,
+    a_bounds: tuple[float, float],
+    c_bounds: tuple[float, float] | None,
+) -> tuple[float, float]:
+    """Choose the lowest-cost mathematically exact ``(A, C)`` honoring optional joint bounds."""
+    a_lo, a_hi = a_bounds
+    best: tuple[float, float] | None = None
+    best_cost = float("inf")
+    for cand_a, base_c in candidates:
+        if not (a_lo - 1.0e-9 <= cand_a <= a_hi + 1.0e-9):
+            continue
+        cand_cs: tuple[float, ...]
+        if c_bounds is None:
+            cand_cs = (_wrap_near(base_c, prev_c),)
+        else:
+            c_lo, c_hi = c_bounds
+            k0 = round((prev_c - base_c) / (2.0 * math.pi))
+            cand_cs = tuple(
+                c
+                for k in (k0 - 2, k0 - 1, k0, k0 + 1, k0 + 2)
+                if c_lo - 1.0e-9 <= (c := base_c + 2.0 * math.pi * k) <= c_hi + 1.0e-9
+            )
+        for cand_c in cand_cs:
+            cost = abs(cand_a - prev_a) + 0.35 * abs(cand_c - prev_c)
+            if c_bounds is not None:
+                cost += 0.02 * abs(cand_c)
+            if cost < best_cost:
+                best_cost = cost
+                best = (cand_a, cand_c)
+    if best is not None:
+        return best
+    # Fallback: preserve exact nozzle orientation so Step 5 flags the out-of-range step.
+    fallback = min(
+        ((ca, _wrap_near(bc, prev_c)) for ca, bc in candidates),
+        key=lambda p: (
+            0 if (a_lo - 1.0e-9 <= p[0] <= a_hi + 1.0e-9) else 1,
+            abs(p[0] - prev_a) + 0.35 * abs(p[1] - prev_c),
+        ),
+    )
+    return fallback
+
+
+def _solve_ac_sequence(
+    axes: np.ndarray,
+    *,
+    a_limits_deg: tuple[float, float] = (-105.0, 105.0),
+    c_limits_deg: tuple[float, float] | None = (-360.0, 360.0),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solve continuous XYZAC (A, C) degrees matching ``fixed_machine_nozzle_axis = (0, 0, -1)``.
+
+    Satisfies ``Rx(A) @ Rz(C) @ q == (0, 0, -1)`` for every unit nozzle axis ``q`` while
+    keeping ``C`` inside ``c_limits_deg`` whenever a 2*pi-equivalent branch is feasible.
+    """
+    n = int(axes.shape[0])
+    arr = axes.astype(np.float64, copy=False)
+    norms = np.linalg.norm(arr, axis=1)
+    safe = np.where(norms > 1.0e-12, norms, 1.0)
+    qx, qy = arr[:, 0] / safe, arr[:, 1] / safe
+    qz = np.clip(arr[:, 2] / safe, -1.0, 1.0)
+    xy = np.hypot(qx, qy)
+    a_bounds = (math.radians(a_limits_deg[0]), math.radians(a_limits_deg[1]))
+    c_bounds = (
+        None
+        if c_limits_deg is None
+        else (math.radians(c_limits_deg[0]), math.radians(c_limits_deg[1]))
+    )
+    a_out = np.zeros(n, dtype=np.float64)
+    c_out = np.zeros(n, dtype=np.float64)
+    prev_a = prev_c = 0.0
+    for i in range(n):
+        if norms[i] <= 1.0e-12 or xy[i] <= 1.0e-5:
+            prev_a = 0.0 if qz[i] <= 0.0 else math.pi
+            a_out[i], c_out[i] = prev_a, prev_c
+            continue
+        alpha = math.acos(float(-qz[i]))
+        candidates = (
+            (alpha, math.atan2(float(-qx[i]), float(-qy[i]))),
+            (-alpha, math.atan2(float(qx[i]), float(qy[i]))),
+        )
+        prev_a, prev_c = _pick_ac_pair(candidates, prev_a, prev_c, a_bounds, c_bounds)
+        a_out[i], c_out[i] = prev_a, prev_c
+    return np.rad2deg(a_out).astype(np.float32), np.rad2deg(c_out).astype(np.float32)
+
+
+def rotary_arrays_from_nozzle_axes(
+    axes_prev: np.ndarray,
+    axes_curr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build 6-column XYZAC rotary arrays (A, B, C, U, V, W) from unit nozzle axes."""
+    from .gcode_preview import ROTARY_AXES
+
+    n = int(axes_curr.shape[0])
+    ncols = len(ROTARY_AXES)
+    rot_s = np.zeros((n, ncols), dtype=np.float32)
+    rot_e = np.zeros((n, ncols), dtype=np.float32)
+    if n == 0:
+        return rot_s, rot_e
+    has_tilt_or_inv = (
+        bool(np.any((axes_curr[:, 0] ** 2 + axes_curr[:, 1] ** 2) > 1.0e-8))
+        or bool(np.any((axes_prev[:, 0] ** 2 + axes_prev[:, 1] ** 2) > 1.0e-8))
+        or bool(np.any(axes_curr[:, 2] > 1.0e-6))
+        or bool(np.any(axes_prev[:, 2] > 1.0e-6))
+    )
+    if not has_tilt_or_inv:
+        return rot_s, rot_e
+
+    a_s, c_s = _solve_ac_sequence(axes_prev)
+    a_e, c_e = _solve_ac_sequence(axes_curr)
+    rot_s[:, 0] = a_s
+    rot_s[:, 2] = c_s
+    rot_e[:, 0] = a_e
+    rot_e[:, 2] = c_e
+    return rot_s, rot_e
+
+
+def _pack_generated_step_attributes(
+    raw_points: Any,
+    n_seg: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[str, int],
+    dict[str, int],
+]:
+    from collections import Counter
+
+    from .gcode_preview import MOVE_CODES, ROLE_CODES
+    from .manufacturing.toolpath import _PREVIEW_EXTRUSION_ROLES, _PREVIEW_MOVE_TYPES
+
+    layers = np.empty(n_seg, dtype=np.int32)
+    move_codes = np.empty(n_seg, dtype=np.uint8)
+    role_codes = np.empty(n_seg, dtype=np.uint8)
+    feedrates = np.empty(n_seg, dtype=np.float32)
+    delta_es = np.empty(n_seg, dtype=np.float32)
+    widths = np.empty(n_seg, dtype=np.float32)
+    heights = np.empty(n_seg, dtype=np.float32)
+    layer_map: dict[str, int] = {}
+    move_counts: Counter[str] = Counter()
+    role_counts: Counter[str] = Counter()
+    default_mv, default_rl = MOVE_CODES["noop"], ROLE_CODES["unknown"]
+    for i in range(n_seg):
+        cur = raw_points[i + 1]
+        layers[i] = layer_map.setdefault(cur.layer_id, len(layer_map))
+        mv = _PREVIEW_MOVE_TYPES[cur.point_type]
+        rl = _PREVIEW_EXTRUSION_ROLES[cur.extrusion_role]
+        move_codes[i] = MOVE_CODES.get(mv, default_mv)
+        role_codes[i] = ROLE_CODES.get(rl, default_rl)
+        move_counts[mv] += 1
+        role_counts[rl] += 1
+        feedrates[i] = np.nan if cur.feedrate_mm_min is None else float(cur.feedrate_mm_min)
+        delta_es[i] = float(cur.material_volume_mm3)
+        widths[i] = np.nan if cur.bead_width_mm is None else float(cur.bead_width_mm)
+        heights[i] = np.nan if cur.layer_height_mm is None else float(cur.layer_height_mm)
+    return (
+        layers,
+        move_codes,
+        role_codes,
+        feedrates,
+        delta_es,
+        widths,
+        heights,
+        dict(move_counts),
+        dict(role_counts),
+    )
+
+
+def _extract_toolpath_pos_axes(
+    raw_points: Any,
+    source_from_build: Any | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    n_pts = len(raw_points)
+    pos = np.empty((n_pts, 3), dtype=np.float32)
+    nax = np.empty((n_pts, 3), dtype=np.float32)
+    for i, pt in enumerate(raw_points):
+        pos[i] = pt.position
+        nax[i] = pt.nozzle_axis
+    if source_from_build is not None:
+        mat = np.asarray(source_from_build.matrix, dtype=np.float64)
+        pos[:, :] = (pos.astype(np.float64) @ mat[:3, :3].T + mat[:3, 3]).astype(np.float32)
+        nax[:, :] = (nax.astype(np.float64) @ mat[:3, :3].T).astype(np.float32)
+    return pos, nax
+
+
+def _build_generated_timeline_arrays(
+    raw_points: Any,
+    pos: np.ndarray,
+    nax: np.ndarray,
+) -> tuple[Any, bool, dict[str, int], dict[str, int]]:
+    from .gcode_preview import (
+        TIMELINE_FLAG_HAS_SPATIAL_AXIS,
+        TIMELINE_FLAG_HAS_SPATIAL_LENGTH,
+        GCodeTimelineArrays,
+    )
+
+    n_seg = len(raw_points) - 1
+    starts, ends = pos[:-1], pos[1:]
+    d = ends - starts
+    has_spatial = (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) > 1.0e-12
+    rot_s, rot_e = rotary_arrays_from_nozzle_axes(nax[:-1], nax[1:])
+    has_rot = bool(np.any(np.abs(rot_e[:, 0]) > 1.0e-3) or np.any(np.abs(rot_s[:, 0]) > 1.0e-3))
+    layers, mv_c, rl_c, feeds, des, widths, heights, mv_cnt, rl_cnt = (
+        _pack_generated_step_attributes(raw_points, n_seg)
+    )
+    spatial_bits = np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS | TIMELINE_FLAG_HAS_SPATIAL_LENGTH)
+    flags = np.where(has_spatial, spatial_bits, np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS))
+    nan3 = np.full((n_seg, 3), np.nan, dtype=np.float32)
+    arrays = GCodeTimelineArrays(
+        line_numbers=np.zeros(n_seg, dtype=np.int32),
+        layers=layers,
+        starts=starts,
+        ends=ends,
+        rotary_starts=rot_s,
+        rotary_ends=rot_e,
+        move_codes=mv_c,
+        role_codes=rl_c,
+        feedrates=feeds,
+        delta_es=des,
+        widths=widths,
+        heights=heights,
+        machine_starts=nan3,
+        machine_ends=nan3,
+        flags=flags,
+        path_segment_indices=np.arange(n_seg, dtype=np.int32),
+    )
+    return arrays, has_rot, mv_cnt, rl_cnt
+
+
+def fast_preview_from_generated_toolpath(
+    toolpath: Any,
+    source_from_build: Any | None = None,
+) -> Any:
+    """Compact NumPy GCodePreview fast-path for large generated toolpaths (>2,000 points)."""
+    from pathlib import Path
+
+    from .gcode_preview import GCodePreview
+
+    raw_points = getattr(toolpath, "points", ())
+    n_seg = len(raw_points) - 1
+    pos, nax = _extract_toolpath_pos_axes(raw_points, source_from_build)
+    arrays, has_rot, mv_cnt, rl_cnt = _build_generated_timeline_arrays(raw_points, pos, nax)
+    layers = arrays.layers
+    pmin, pmax = pos.min(axis=0), pos.max(axis=0)
+    bounds = (
+        (float(pmin[0]), float(pmin[1]), float(pmin[2])),
+        (float(pmax[0]), float(pmax[1]), float(pmax[2])),
+    )
+    coord = "source" if source_from_build is not None else toolpath.coordinate_frame
+    return GCodePreview(
+        source_path=Path(f"<generated:{toolpath.operation_id}>"),
+        segments=[],
+        total_segment_count=n_seg,
+        layer_min=int(layers.min()) if n_seg else 0,
+        layer_max=int(layers.max()) if n_seg else -1,
+        bounds=bounds,
+        move_counts=mv_cnt,
+        role_counts=rl_cnt,
+        rotary_axes=["A", "C"] if has_rot else [],
+        coordinate_transform=coord,
+        timeline_arrays=arrays,
+    )
+
+
 def _rotary_row_to_dict(row: np.ndarray) -> dict[str, float]:
     from .gcode_preview import ROTARY_AXES
 
-    return {
-        axis: float(row[index])
-        for index, axis in enumerate(ROTARY_AXES)
-        if abs(float(row[index])) > 1.0e-9
-    }
+    limit = min(len(ROTARY_AXES), int(len(row)))
+    out: dict[str, float] = {}
+    for index in range(limit):
+        val = float(row[index])
+        if math.isfinite(val) and abs(val) > 1.0e-9:
+            out[ROTARY_AXES[index]] = val
+    return out
 
 
 def _tuple3(row: np.ndarray) -> tuple[float, float, float]:

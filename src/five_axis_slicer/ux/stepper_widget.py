@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from PyQt5.QtCore import QPointF, QRectF, QSize, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
@@ -24,7 +25,17 @@ from .recommender import (
     recommend_workbench_for_step,
     translate_issue_to_guidance,
 )
-from .setup_initializer import auto_initialize_model_setup, ensure_default_hardware, real_setup_flags
+from .setup_initializer import (
+    auto_initialize_model_setup,
+    ensure_default_hardware,
+    real_setup_flags,
+)
+from .step5_handoff import (
+    open_step5_simulation_page,
+    preinstall_step5_page,
+    retranslate_prusa_overlays,
+    sync_slice_hud_visibility,
+)
 
 _CHEVRON_COLORS = {
     "done": ("#EDF5F2", "#DCECE6", "#14634C", True),
@@ -76,7 +87,7 @@ class _ChevronStepButton(QPushButton):
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
         text_w = self.fontMetrics().horizontalAdvance(self.text())
-        return QSize(max(142, text_w + 42), 32)
+        return QSize(max(150, text_w + 54), 32)
 
     def enterEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._hovered = True
@@ -228,10 +239,10 @@ class WorkflowStepperBar(QFrame):
         self._update_banner(mismatch=mismatch, guidance=guidance, is_en=is_en)
 
     def sync_from_window(self, host: Any) -> None:
-        from ..i18n_catalog import apply_i18n_to_window, base_ui_language
+        from ..i18n_catalog import apply_i18n_to_window, base_ui_language, normalize_language_code
         from .step_pages import retranslate_docked_sidebar
 
-        raw_lang = str(getattr(host, "language", "en"))
+        raw_lang = normalize_language_code(getattr(host, "language", "en"))
         base_lang = base_ui_language(raw_lang)
         prev_lang = self._language
         self.set_language(base_lang)
@@ -249,27 +260,27 @@ class WorkflowStepperBar(QFrame):
         landing = getattr(host, "import_landing_page", None)
         if landing is not None:
             if lang_changed and hasattr(landing, "set_language"):
-                landing.set_language(self._language)
-            landing.sync_model(model, rec, self._language)
+                landing.set_language(raw_lang)
+            landing.sync_model(model, rec, raw_lang)
         for attr in ("step2_hardware_page", "step3_coords_page"):
             sub = getattr(host, attr, None)
             if sub is None:
                 continue
             if lang_changed and hasattr(sub, "set_language"):
-                sub.set_language(self._language)
+                sub.set_language(raw_lang)
             elif getattr(host, "stack", None) is not None and host.stack.currentWidget() is sub:
                 sub.refresh_from_host()
 
         hud = getattr(host, "slice_progress_hud", None)
         if lang_changed and hud is not None and hasattr(hud, "set_language"):
-            hud.set_language(self._language)
-
+            hud.set_language(raw_lang)
         if lang_changed:
+            retranslate_prusa_overlays(host, raw_lang)
             for wk in _WORKBENCH_KEYS:
                 wb_page = getattr(host, f"{wk}_page", None)
                 if wb_page is None:
                     continue
-                retranslate_docked_sidebar(wb_page, self._language)
+                retranslate_docked_sidebar(wb_page, raw_lang)
                 for picker_attr in (
                     "hub_blades_picker",
                     "tube_picker",
@@ -279,13 +290,13 @@ class WorkflowStepperBar(QFrame):
                 ):
                     picker = getattr(wb_page, picker_attr, None)
                     if picker is not None and hasattr(picker, "set_language"):
-                        picker.set_language(self._language)
+                        picker.set_language(raw_lang)
 
         part_ok, hw_ok, cs_ok = real_setup_flags(host)
         has_result, has_export, first_error = _inspect_active_workbench(host, wb_key)
         active_key = _detect_active_step(host)
+        sync_slice_hud_visibility(host, active_key)
         steps = _build_step_snapshots(model is not None, part_ok, hw_ok, cs_ok, has_result, has_export, first_error)
-
         if self.slicing_bar is not None:
             on_slice_step = active_key == "slice"
             self.slicing_bar.setVisible(on_slice_step)
@@ -293,7 +304,7 @@ class WorkflowStepperBar(QFrame):
                 self.slicing_bar.sync(
                     wb_key,
                     None if rec is None else rec.workbench_key,
-                    self._language,
+                    raw_lang,
                     can_export=bool(has_export or has_result),
                 )
 
@@ -308,23 +319,24 @@ class WorkflowStepperBar(QFrame):
             else None
         )
         self.apply_state(steps, active_key=active_key, mismatch=mismatch, guidance=guidance)
-        self._sync_glossary(host)
-        if raw_lang not in {"zh", "en"} and not getattr(self, "_applying_i18n", False):
+        self._sync_glossary(host, raw_lang)
+        if raw_lang != "zh" and not getattr(self, "_applying_i18n", False):
             self._applying_i18n = True
             try:
                 apply_i18n_to_window(host, raw_lang)
             finally:
                 self._applying_i18n = False
 
-    def _sync_glossary(self, host: Any) -> None:
+    def _sync_glossary(self, host: Any, raw_lang: str | None = None) -> None:
         stack = getattr(host, "stack", None)
         cur_w = None if stack is None else stack.currentWidget()
         if cur_w is None:
             return
-        gkey = (self._language, id(cur_w))
+        loc = str(raw_lang or getattr(self, "_last_raw_language", self._language) or self._language)
+        gkey = (loc, id(cur_w))
         if gkey != self._glossary_key:
             self._glossary_key = gkey
-            install_glossary_tooltips(cur_w, self._language)
+            install_glossary_tooltips(cur_w, loc)
 
     def _update_banner(
         self,
@@ -430,7 +442,11 @@ def _detect_active_step(host: Any) -> str:
         return "coords"
     if cur is getattr(host, "tube_page", None) and getattr(cur, "_common_setup_mode", False):
         return "coords"
-    if cur in {getattr(host, "result_page", None), getattr(host, "simulation_page", None)}:
+    if cur in {
+        getattr(host, "result_page", None),
+        getattr(host, "simulation_page", None),
+        getattr(host, "step5_sim_page", None),
+    }:
         return "export"
     return "slice"
 
@@ -475,15 +491,21 @@ def _inspect_active_workbench(host: Any, key: str) -> tuple[bool, bool, str | No
         str(payload.get("error")) if (status == "error" and isinstance(payload, dict) and payload.get("error")) else None
     )
     ready = status in {"ready", "warning"}
-    exportable = bool(manifest.get("ready_for_export")) if isinstance(manifest, dict) else ready
-    if not exportable and op_id is not None and hasattr(controller, "product_result"):
+    return ready, _is_exportable(ready, manifest, controller, op_id), first_err
+
+
+def _is_exportable(ready: bool, manifest: Any, controller: Any, op_id: str | None) -> bool:
+    if not ready:
+        return False
+    if not isinstance(manifest, dict) or manifest.get("ready_for_export"):
+        return True
+    if op_id is not None and hasattr(controller, "product_result"):
         try:
             res = controller.product_result(op_id)
-            if res is not None and bool(getattr(res, "gcode", "")):
-                exportable = True
+            return res is not None and bool(getattr(res, "gcode", ""))
         except Exception:
-            pass
-    return ready, exportable, first_err
+            return False
+    return False
 
 
 def _hide_redundant_subpage_controls(window: Any) -> None:
@@ -558,7 +580,7 @@ def _install_step_pages(window: Any, stepper: WorkflowStepperBar, switch_wb: Cal
         window.step3_coords_page = cs_page
         window.stack.addWidget(hw_page)
         window.stack.addWidget(cs_page)
-
+        preinstall_step5_page(window, on_export=lambda: _export_active_gcode(window, stepper))
         def _open_craft() -> None:
             dlg = ProcessSettingsDialog(window, window.process_gcode_settings, getattr(window, "language", "zh"))
             if dlg.exec_() == dlg.Accepted:
@@ -587,9 +609,10 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
     """Trigger slice/generate on the active workbench from the pinned top-right Slice button.
     从右上角常驻“开始切片”按钮直接触发当前工作台的应用与生成刀路，并在底部播报实时进度。
     """
+    from ..i18n_catalog import is_zh_locale
     from .preflight import run_pre_slice_preflight
 
-    is_en = str(getattr(window, "language", "zh")).lower().startswith("en")
+    is_en = not is_zh_locale(getattr(window, "language", "en"))
     wb_key = str(getattr(window, "current_workbench_key", "planar"))
     page = getattr(window, f"{wb_key}_page", None)
     if page is None:
@@ -650,39 +673,22 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
     apply_btn = getattr(page, "operation_apply_button", None) if wb_key == "tube" else getattr(page, "apply_button", None)
     if not auto_prepared and apply_btn is not None and apply_btn.isEnabled():
         if hud is not None:
-            hud.set_stage(
-                6,
-                f"⚙ [1/5] Applying [{wb_name}] geometry & process..."
-                if is_en
-                else f"⚙ [1/5] 正在应用【{wb_name}】几何选区与工艺参数...",
-            )
+            hud.set_stage(6, f"⚙ [1/5] Applying [{wb_name}] geometry & process..." if is_en else f"⚙ [1/5] 正在应用【{wb_name}】几何选区与工艺参数...")
         apply_btn.click()
 
     if gen_btn is not None and gen_btn.isEnabled():
         if hud is not None:
             hud.set_stage(
                 8,
-                (
-                    f"⚙ [1/5] Computing [{wb_name}] 5-axis toolpath..."
-                    if is_en
-                    else f"⚙ [1/5] 正在后台计算【{wb_name}】五轴切片刀路..."
-                ),
-                (
-                    "UI stays responsive; click Cancel anytime..."
-                    if is_en
-                    else "窗口保持响应，可随时点击右侧取消..."
-                ),
+                f"⚙ [1/5] Computing [{wb_name}] 5-axis toolpath..." if is_en else f"⚙ [1/5] 正在后台计算【{wb_name}】五轴切片刀路...",
+                "UI stays responsive; click Cancel anytime..." if is_en else "窗口保持响应，可随时点击右侧取消...",
             )
         gen_btn.click()
         ready, _exp, err = _inspect_active_workbench(window, wb_key)
         last_err = getattr(page, "_last_error", None) or getattr(page, "_last_generation_error", None)
         if hud is not None:
             if ready:
-                hud.finish_success(
-                    f"[{wb_name}] Slicing complete! Toolpath rendered in 3D viewport"
-                    if is_en
-                    else f"【{wb_name}】切片完成！刀路已渲染到 3D 视口"
-                )
+                hud.finish_success(f"[{wb_name}] Slicing complete! Toolpath rendered in 3D viewport" if is_en else f"【{wb_name}】切片完成！刀路已渲染到 3D 视口")
             elif last_err or err:
                 hud.finish_error(str(last_err or err))
             else:
@@ -710,8 +716,6 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
 
 def _default_export_directory(window: Any) -> Path:
     """Return the folder containing the loaded model file, or current working dir as fallback."""
-    from pathlib import Path
-
     model = getattr(window, "model", None)
     source_path = getattr(model, "source_path", None) if model is not None else None
     if source_path:
@@ -743,6 +747,8 @@ def _resolve_active_export_target(window: Any) -> tuple[Any, Any, str, Any] | No
         if op_id and op_id not in candidates:
             candidates.append(op_id)
     for op_id in candidates:
+        if hasattr(ctrl, "product_state") and str(getattr(ctrl.product_state(op_id), "status", "")) not in {"ready", "warning"}:
+            continue
         res = ctrl.product_result(op_id) if hasattr(ctrl, "product_result") else None
         if res is not None and bool(getattr(res, "gcode", None)):
             return page, ctrl, op_id, res
@@ -750,19 +756,24 @@ def _resolve_active_export_target(window: Any) -> tuple[Any, Any, str, Any] | No
 
 
 def _export_active_gcode(window: Any, stepper: WorkflowStepperBar) -> None:
-    """Prompt for a destination folder (defaulting to the model's folder) and export G-code."""
-    from pathlib import Path
+    """Validate export safety, prompt destination path, and write G-code (+ optional bundle)."""
     from threading import Event
+
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
-    from ..postprocessing.artifact_io import write_gcode_streaming
+    from ..i18n_catalog import is_zh_locale
     from ..postprocessing.indexed_tube import GenerationCancelled
     from .background_runner import _ProgressBridge, run_in_background_thread
+    from .step5_repair_panel import (
+        check_and_confirm_export_safety,
+        resolve_export_gcode_source,
+        run_export_job,
+    )
 
-    is_en = str(getattr(window, "language", "zh")).lower().startswith("en")
-    target_info = _resolve_active_export_target(window)
-    if target_info is None:
+    is_en = not is_zh_locale(getattr(window, "language", "en"))
+    source = resolve_export_gcode_source(window, _resolve_active_export_target(window))
+    if source is None:
         QMessageBox.information(
             window,
             "No G-code to Export" if is_en else "暂无可导出的 G-code",
@@ -771,144 +782,62 @@ def _export_active_gcode(window: Any, stepper: WorkflowStepperBar) -> None:
             else "当前工作台还没有已完成的切片结果，请先点击【▶ 开始切片】。",
         )
         return
-
-    page, ctrl, op_id, result = target_info
-    default_dir = _default_export_directory(window)
-    model = getattr(window, "model", None)
-    source_path = getattr(model, "source_path", None) if model is not None else None
-    stem = Path(str(source_path)).stem if source_path else op_id
-    safe_stem = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in stem).strip() or op_id
-
-    default_file = default_dir / f"{safe_stem}.gcode"
+    stack = getattr(window, "stack", None)
+    from_step5 = stack is not None and stack.currentWidget() is getattr(window, "step5_sim_page", None)
+    if not check_and_confirm_export_safety(window, from_step5=from_step5):
+        return
+    gcode_text, stem, ctrl, op_id, can_bundle = source
+    safe_stem = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in stem).strip() or "slice"
+    default_file = _default_export_directory(window) / f"{safe_stem}.gcode"
     chosen, _ = QFileDialog.getSaveFileName(
-        window,
-        "Export G-code (Save As)" if is_en else "导出 G-code（另存为）",
-        str(default_file),
-        "G-code Files (*.gcode *.nc);;All Files (*.*)"
-        if is_en
-        else "G-code 文件 (*.gcode *.nc);;所有文件 (*.*)",
+        window, "Export G-code (Save As)" if is_en else "导出 G-code（另存为）", str(default_file),
+        "G-code Files (*.gcode *.nc);;All Files (*.*)" if is_en else "G-code 文件 (*.gcode *.nc);;所有文件 (*.*)",
     )
     if not chosen:
         return
-
     direct_gcode_path = Path(chosen)
     if direct_gcode_path.suffix.lower() not in {".gcode", ".nc"}:
         direct_gcode_path = direct_gcode_path.with_suffix(".gcode")
     direct_gcode_path.parent.mkdir(parents=True, exist_ok=True)
-    gcode_text = str(getattr(result, "gcode", ""))
     bundle_dir = direct_gcode_path.parent / f"{direct_gcode_path.stem}_5axis_export"
-
-    cancel_event = Event()
-    hud = getattr(window, "slice_progress_hud", None)
-    if hud is not None and hasattr(hud, "set_language"):
-        hud.set_language("en" if is_en else "zh")
+    cancel_event, hud = Event(), getattr(window, "slice_progress_hud", None)
     bridge: _ProgressBridge | None = None
     progress_cb: Callable[[int, str, str], None] | None = None
     if hud is not None:
+        if hasattr(hud, "set_language"):
+            hud.set_language("en" if is_en else "zh")
         hud.start_export(direct_gcode_path.name, on_cancel=cancel_event.set)
         bridge = _ProgressBridge(window)
         bridge.progress.connect(hud.set_real_progress, Qt.QueuedConnection)
         progress_cb = bridge.progress.emit
-
-    can_export_bundle = bool(
-        getattr(result, "exportable", getattr(result, "offline_exportable", False))
-    )
-
-    def _run_export() -> tuple[bool, str]:
-        write_gcode_streaming(
-            direct_gcode_path,
-            gcode_text,
-            cancelled=cancel_event.is_set,
-            progress_callback=progress_cb,
-            stage_title=(
-                "⚙ [1/5] Writing ready-to-print G-code file..."
-                if is_en
-                else "⚙ [1/5] 正在写入直接可用的 G-code 文件..."
-            ),
-            base_pct=2,
-            span_pct=8,
-        )
-        bundle_exported = False
-        bundle_note = ""
-        if can_export_bundle and hasattr(ctrl, "export_operation_product"):
-            try:
-                ctrl.export_operation_product(
-                    op_id,
-                    str(bundle_dir),
-                    cancelled=cancel_event.is_set,
-                    progress_callback=progress_cb,
-                )
-                bundle_exported = True
-            except GenerationCancelled:
-                raise
-            except TypeError:
-                # Fallback for custom/mock controllers without progress_callback kwargs
-                ctrl.export_operation_product(op_id, str(bundle_dir))
-                bundle_exported = True
-            except Exception as exc:
-                bundle_note = (
-                    f"\n(Note: full verification bundle was not written: {exc})"
-                    if is_en
-                    else f"\n（注：完整校验包未写入：{exc}）"
-                )
-        return bundle_exported, bundle_note
-
     try:
-        bundle_exported, bundle_note = run_in_background_thread(_run_export, parent=window)
-        summary = (
-            f"G-code exported: {direct_gcode_path}" if is_en else f"G-code 已导出：{direct_gcode_path}"
+        bundle_exported, bundle_note = run_in_background_thread(
+            lambda: run_export_job(
+                direct_gcode_path, gcode_text, ctrl, op_id, bundle_dir, can_bundle,
+                cancel_event, progress_cb, is_en,
+            ),
+            parent=window,
         )
-        if bundle_exported:
-            detail = (
-                f"G-code file:\n{direct_gcode_path}\n\nFull 5-axis export bundle:\n{bundle_dir}"
-                if is_en
-                else f"G-code 文件：\n{direct_gcode_path}\n\n完整五轴导出包：\n{bundle_dir}"
-            )
-        else:
-            detail = (
-                f"G-code file:\n{direct_gcode_path}{bundle_note}"
-                if is_en
-                else f"G-code 文件：\n{direct_gcode_path}{bundle_note}"
-            )
-        bar = getattr(window, "statusBar", None)
-        if callable(bar):
-            bar().showMessage(summary, 8000)
+        detail = (
+            f"G-code file:\n{direct_gcode_path}" + (f"\n\nFull 5-axis export bundle:\n{bundle_dir}" if bundle_exported else bundle_note)
+            if is_en
+            else f"G-code 文件：\n{direct_gcode_path}" + (f"\n\n完整五轴导出包：\n{bundle_dir}" if bundle_exported else bundle_note)
+        )
+        if callable(bar := getattr(window, "statusBar", None)):
+            bar().showMessage(f"G-code exported: {direct_gcode_path}" if is_en else f"G-code 已导出：{direct_gcode_path}", 8000)
         if hud is not None:
             hud.finish_export_success(
-                (
-                    f"G-code export complete: {direct_gcode_path.name}"
-                    if is_en
-                    else f"G-code 导出完成：{direct_gcode_path.name}"
-                ),
-                (
-                    f"Saved to: {direct_gcode_path}"
-                    + (f" (including bundle {bundle_dir.name})" if bundle_exported else "")
-                )
-                if is_en
-                else (
-                    f"已保存到：{direct_gcode_path}"
-                    + (f"（含完整校验包 {bundle_dir.name}）" if bundle_exported else "")
-                ),
+                f"G-code export complete: {direct_gcode_path.name}" if is_en else f"G-code 导出完成：{direct_gcode_path.name}",
+                (f"Saved to: {direct_gcode_path}" if is_en else f"已保存到：{direct_gcode_path}"),
             )
-        QMessageBox.information(
-            window, "G-code Exported" if is_en else "G-code 导出成功", detail
-        )
+        QMessageBox.information(window, "G-code Exported" if is_en else "G-code 导出成功", detail)
     except GenerationCancelled:
         if hud is not None:
-            hud.finish_export_error(
-                "Export cancelled" if is_en else "已取消导出",
-                "Existing files were preserved; no incomplete bundle written."
-                if is_en
-                else "已保留目标目录原有文件，未写入不完整的导出包。",
-            )
+            hud.finish_export_error("Export cancelled" if is_en else "已取消导出", "Existing files were preserved; no incomplete bundle written." if is_en else "已保留目标目录原有文件，未写入不完整的导出包。")
     except Exception as exc:
         if hud is not None:
             hud.finish_export_error(str(exc))
-        QMessageBox.warning(
-            window,
-            "G-code Export Failed" if is_en else "G-code 导出失败",
-            f"An error occurred during export:\n{exc}" if is_en else f"导出过程中发生错误：\n{exc}",
-        )
+        QMessageBox.warning(window, "G-code Export Failed" if is_en else "G-code 导出失败", f"An error occurred during export:\n{exc}" if is_en else f"导出过程中发生错误：\n{exc}")
     finally:
         if bridge is not None:
             bridge.deleteLater()
@@ -924,12 +853,7 @@ def _open_advanced_3d_cs(window: Any) -> None:
         window.stack.setCurrentWidget(window.tube_page)
 
 
-def _navigate_step(
-    window: Any,
-    stepper: WorkflowStepperBar,
-    step_key: str,
-    switch_wb: Callable[[str], None],
-) -> None:
+def _navigate_step(window: Any, stepper: WorkflowStepperBar, step_key: str, switch_wb: Callable[[str], None]) -> None:
     landing = getattr(window, "import_landing_page", None)
     if step_key == "model" and landing is not None:
         window.stack.setCurrentWidget(landing)
@@ -940,10 +864,7 @@ def _navigate_step(
         window.step3_coords_page.refresh_from_host()
         window.stack.setCurrentWidget(window.step3_coords_page)
     elif step_key == "export":
-        if hasattr(window, "result_page"):
-            window.stack.setCurrentWidget(window.result_page)
-        elif hasattr(window, "open_simulation_page"):
-            window.open_simulation_page()
+        open_step5_simulation_page(window, on_export=lambda: _export_active_gcode(window, stepper))
     else:  # slice
         model = getattr(window, "model", None)
         if model is None:

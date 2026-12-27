@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from pathlib import Path
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -36,7 +35,6 @@ from .manufacturing.toolpath import GeneratedToolpath
 from .ui_controls import ScrollSafeDoubleSpinBox, ScrollSafeSpinBox
 from .viewer import ModelViewer
 from .workbench_issue_ui import jump_to_issue, operation_status_text, refresh_issue_list
-
 
 _TEXT = {
     "zh": {
@@ -409,6 +407,7 @@ class CurvePage(QWidget):
             self.viewer.load_model(controller.cad_model)
         if getattr(self, "curve_picker", None) is not None:
             self.curve_picker.set_model(controller.cad_model, auto_populate=False)
+        _reset_curve_model_state(self, force_clear=True)
         self._set_pick_kind()
         self.refresh()
 
@@ -604,6 +603,7 @@ class CurvePage(QWidget):
 
     def _export(self) -> None:
         from pathlib import Path
+
         from .postprocessing.indexed_tube import GenerationCancelled
         from .ux.background_runner import run_export_with_hud
 
@@ -688,41 +688,7 @@ class CurvePage(QWidget):
 
     def auto_prepare_for_slice(self) -> bool:
         """Ensure CurvePage has an operation with complete guide-curve geometry before slicing."""
-        if self.controller.cad_model is None:
-            return False
-        if not self.controller.operations:
-            self._create()
-        operation = self._selected_operation()
-        if operation is None:
-            return False
-        if not operation.geometry.is_complete:
-            if not self.edge_ids_edit.text().strip():
-                if self.curve_picker is not None:
-                    if getattr(self.curve_picker, "_model", None) is not self.controller.cad_model:
-                        self.curve_picker.set_model(self.controller.cad_model, auto_populate=False)
-                    self.curve_picker.auto_detect_and_apply(highlight=False)
-                else:
-                    from .ux.curve_picker import detect_curve_geometry
-
-                    detected = detect_curve_geometry(self.controller.cad_model)
-                    if detected is not None:
-                        self.edge_ids_edit.setText(",".join(detected["edge_ids"]))
-                        self.reverse_flags_edit.setText(
-                            ",".join("1" if f else "0" for f in detected["reversed_flags"])
-                        )
-                        idx = self.normal_mode_combo.findData(detected["normal_mode"])
-                        if idx >= 0:
-                            self.normal_mode_combo.setCurrentIndex(idx)
-                        self.normal_face_edit.setText(detected["support_face_id"] or "")
-            operation = self._selected_operation()
-            if (
-                operation is not None
-                and not operation.geometry.is_complete
-                and self.edge_ids_edit.text().strip()
-            ):
-                self._apply()
-        operation = self._selected_operation()
-        return bool(operation is not None and operation.geometry.is_complete)
+        return _auto_prepare_curve_for_slice(self)
 
     def _load_controls(self, operation: Any) -> None:
         self.edge_ids_edit.setText(
@@ -780,96 +746,71 @@ class CurvePage(QWidget):
         return _TEXT[self.language][key]
 
 
-def _preview_from_toolpath(toolpath: GeneratedToolpath) -> GCodePreview:
-    import numpy as np
-    from .gcode_preview import (
-        GCodeTimelineArrays,
-        MOVE_CODES,
-        ROLE_CODES,
-        TIMELINE_FLAG_HAS_SPATIAL_AXIS,
-        TIMELINE_FLAG_HAS_SPATIAL_LENGTH,
-    )
+def _detect_and_stage_curve_edges(page: CurvePage) -> None:
+    if page.curve_picker is not None:
+        if getattr(page.curve_picker, "_model", None) is not page.controller.cad_model:
+            page.curve_picker.set_model(page.controller.cad_model, auto_populate=False)
+        page.curve_picker.auto_detect_and_apply(highlight=False)
+        return
+    from .ux.curve_picker import detect_curve_geometry
 
-    segments = toolpath.to_preview_segments()
-    count = len(segments)
-    move_counts: Counter[str] = Counter()
-    role_counts: Counter[str] = Counter()
-    bounds = None
-    layer_min = 0
-    layer_max = -1
-    timeline_arrays: GCodeTimelineArrays | None = None
-    if count:
-        starts_arr = np.empty((count, 3), dtype=np.float32)
-        ends_arr = np.empty((count, 3), dtype=np.float32)
-        layers_arr = np.empty(count, dtype=np.int32)
-        line_numbers_arr = np.empty(count, dtype=np.int64)
-        move_codes_arr = np.empty(count, dtype=np.uint8)
-        role_codes_arr = np.empty(count, dtype=np.uint8)
-        feedrates_arr = np.empty(count, dtype=np.float32)
-        delta_es_arr = np.empty(count, dtype=np.float32)
-        widths_arr = np.empty(count, dtype=np.float32)
-        heights_arr = np.empty(count, dtype=np.float32)
-        flags_arr = np.empty(count, dtype=np.uint8)
-        default_move = MOVE_CODES["noop"]
-        default_role = ROLE_CODES["unknown"]
-        spatial_flags = np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS | TIMELINE_FLAG_HAS_SPATIAL_LENGTH)
-        zero_flag = np.uint8(TIMELINE_FLAG_HAS_SPATIAL_AXIS)
-        for i, segment in enumerate(segments):
-            starts_arr[i] = segment.start
-            ends_arr[i] = segment.end
-            layers_arr[i] = segment.layer
-            line_numbers_arr[i] = segment.line_number
-            mt = segment.move_type
-            er = segment.extrusion_role
-            move_counts[mt] += 1
-            role_counts[er] += 1
-            move_codes_arr[i] = MOVE_CODES.get(mt, default_move)
-            role_codes_arr[i] = ROLE_CODES.get(er, default_role)
-            feedrates_arr[i] = segment.feedrate or 0.0
-            delta_es_arr[i] = segment.delta_e
-            widths_arr[i] = segment.width
-            heights_arr[i] = segment.height
-            flags_arr[i] = spatial_flags if segment.has_spatial_length else zero_flag
-        layer_min = int(layers_arr.min())
-        layer_max = int(layers_arr.max())
-        s_min = np.minimum(starts_arr.min(axis=0), ends_arr.min(axis=0))
-        s_max = np.maximum(starts_arr.max(axis=0), ends_arr.max(axis=0))
-        bounds = (
-            (float(s_min[0]), float(s_min[1]), float(s_min[2])),
-            (float(s_max[0]), float(s_max[1]), float(s_max[2])),
-        )
-        empty_rot = np.zeros((count, 2), dtype=np.float32)
-        timeline_arrays = GCodeTimelineArrays(
-            line_numbers=line_numbers_arr,
-            layers=layers_arr,
-            starts=starts_arr,
-            ends=ends_arr,
-            rotary_starts=empty_rot,
-            rotary_ends=empty_rot,
-            move_codes=move_codes_arr,
-            role_codes=role_codes_arr,
-            feedrates=feedrates_arr,
-            delta_es=delta_es_arr,
-            widths=widths_arr,
-            heights=heights_arr,
-            machine_starts=starts_arr,
-            machine_ends=ends_arr,
-            flags=flags_arr,
-            path_segment_indices=np.arange(count, dtype=np.int32),
-        )
-    return GCodePreview(
-        source_path=Path(f"<generated:{toolpath.operation_id}>"),
-        segments=segments,
-        total_segment_count=count,
-        layer_min=layer_min,
-        layer_max=layer_max,
-        bounds=bounds,
-        move_counts=dict(move_counts),
-        role_counts=dict(role_counts),
-        rotary_axes=[],
-        coordinate_transform=toolpath.coordinate_frame,
-        timeline_arrays=timeline_arrays,
-    )
+    detected = detect_curve_geometry(page.controller.cad_model)
+    if detected is None:
+        return
+    page.edge_ids_edit.setText(",".join(detected["edge_ids"]))
+    page.reverse_flags_edit.setText(",".join("1" if f else "0" for f in detected["reversed_flags"]))
+    idx = page.normal_mode_combo.findData(detected["normal_mode"])
+    if idx >= 0:
+        page.normal_mode_combo.setCurrentIndex(idx)
+    page.normal_face_edit.setText(detected["support_face_id"] or "")
+
+
+def _auto_prepare_curve_for_slice(page: CurvePage) -> bool:
+    if page.controller.cad_model is None:
+        return False
+    if not page.controller.operations:
+        page._create()
+    operation = page._selected_operation()
+    if operation is None:
+        return False
+    if operation.geometry.is_complete:
+        if page.apply_button.isEnabled():
+            page._apply()
+    else:
+        if not page.edge_ids_edit.text().strip():
+            _detect_and_stage_curve_edges(page)
+        operation = page._selected_operation()
+        if (
+            operation is not None
+            and not operation.geometry.is_complete
+            and page.edge_ids_edit.text().strip()
+        ):
+            page._apply()
+    operation = page._selected_operation()
+    return bool(operation is not None and operation.geometry.is_complete)
+
+
+def _reset_curve_model_state(page: CurvePage, *, force_clear: bool = False) -> None:
+    model = page.controller.cad_model
+    model_id = None if model is None else id(model)
+    prev_id = getattr(page, "_last_cad_model_id", None)
+    model_changed = model_id != prev_id
+    if (model_changed or force_clear) and not page.controller.operations:
+        if hasattr(page.viewer, "clear_gcode_preview"):
+            page.viewer.clear_gcode_preview()
+        page.edge_ids_edit.clear()
+        page.reverse_flags_edit.clear()
+        page.normal_face_edit.clear()
+    elif model_changed and hasattr(page.viewer, "clear_gcode_preview"):
+        page.viewer.clear_gcode_preview()
+    page._last_cad_model_id = model_id
+
+
+def _preview_from_toolpath(toolpath: GeneratedToolpath) -> GCodePreview:
+    """Delegate to the unified fast preview adapter with 6-column rotary arrays."""
+    from .gcode_preview import preview_from_generated_toolpath
+
+    return preview_from_generated_toolpath(toolpath)
 
 
 __all__ = ["CurvePage"]

@@ -119,7 +119,9 @@ class SliceProgressHUD(QFrame):
         self.setVisible(False)
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         is_en = self._language == "en"
         self.export_btn.setText("Go to: 5. Simulation & Export →" if is_en else "前往：5. 仿真与导出 →")
         if self._state == "exporting":

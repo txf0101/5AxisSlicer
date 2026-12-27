@@ -59,7 +59,7 @@ five-axis-slicer = "five_axis_slicer.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"five_axis_slicer" = ["locales/*.json"]
+"five_axis_slicer" = ["locales/*.json", "assets/*.png", "ux/icons/*.svg", "ux/glossary_gifs/*.gif"]
 "five_axis_slicer.manufacturing" = ["profiles/*.json"]
 
 [tool.setuptools.data-files]

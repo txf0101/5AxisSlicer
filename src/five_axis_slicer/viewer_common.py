@@ -271,12 +271,19 @@ def representative_path_segment(
             index = preview.nearest_segment_index_for_step(current.step_index)
         if index is not None and 0 <= index < len(preview.segments):
             return preview.segments[index]
-    visible = [segment for segment in preview.segments if segment_visible(segment, settings)]
-    spatial = [segment for segment in visible if segment.has_spatial_length]
-    return next(
-        (segment for segment in spatial if segment.move_type == "extrude"),
-        spatial[0] if spatial else (visible[0] if visible else None),
-    )
+    first_visible: GCodePathSegment | None = None
+    first_spatial: GCodePathSegment | None = None
+    for segment in preview.segments:
+        if not segment_visible(segment, settings):
+            continue
+        if first_visible is None:
+            first_visible = segment
+        if segment.has_spatial_length:
+            if segment.move_type == "extrude":
+                return segment
+            if first_spatial is None:
+                first_spatial = segment
+    return first_spatial if first_spatial is not None else first_visible
 
 
 def preview_state_payload(

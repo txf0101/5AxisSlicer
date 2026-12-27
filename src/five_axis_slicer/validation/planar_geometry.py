@@ -32,15 +32,22 @@ def point_segment_distances(points, a, b):
 
 
 def inside_points(points, region: PlanarRegion):
+    if len(points) == 0:
+        return np.zeros(0, dtype=bool)
     result = np.zeros(len(points), dtype=bool)
     on_boundary = np.zeros(len(points), dtype=bool)
     x, y = points[:, 0], points[:, 1]
     for a, b in zip(*boundary_edges(region)):
-        on_boundary |= point_segment_distances(points, a, b) <= 1e-8
-        if a[1] != b[1]:
-            result ^= ((a[1] > y) != (b[1] > y)) & (
-                x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]
-            )
+        ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+        xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
+        ylo, yhi = (ay, by) if ay <= by else (by, ay)
+        cand = np.flatnonzero(
+            (x >= xlo - 1e-7) & (x <= xhi + 1e-7) & (y >= ylo - 1e-7) & (y <= yhi + 1e-7)
+        )
+        if cand.size:
+            on_boundary[cand] |= point_segment_distances(points[cand], a, b) <= 1e-8
+        if ay != by:
+            result ^= ((ay > y) != (by > y)) & (x < (bx - ax) * (y - ay) / (by - ay) + ax)
     return result | on_boundary
 
 
@@ -78,31 +85,68 @@ def segment_outside(a, b, width, region: PlanarRegion, edges) -> tuple[float, fl
     return centre_error, bead_error
 
 
+def _pack_strokes(segments: list) -> list[tuple]:
+    strokes: dict[int, list] = {}
+    for segment in segments:
+        strokes.setdefault(segment[5], []).append(segment)
+    packed: list[tuple] = []
+    for stroke in strokes.values():
+        a_arr = np.asarray([s[2][:2] for s in stroke], dtype=float)
+        b_arr = np.asarray([s[3][:2] for s in stroke], dtype=float)
+        r_arr = np.asarray([float(s[4]) * 0.5 + 1e-9 for s in stroke], dtype=float)
+        seg_lo = np.minimum(a_arr, b_arr) - r_arr[:, None]
+        seg_hi = np.maximum(a_arr, b_arr) + r_arr[:, None]
+        packed.append((a_arr, b_arr, r_arr, seg_lo, seg_hi, seg_lo.min(axis=0), seg_hi.max(axis=0)))
+    return packed
+
+
+def _accumulate_stroke_counts(points: np.ndarray, packed: list[tuple]) -> np.ndarray:
+    counts = np.zeros(len(points), dtype=np.uint32)
+    if len(points) == 0:
+        return counts
+    px, py = points[:, 0], points[:, 1]
+    clo = (float(px.min()), float(py.min()))
+    chi = (float(px.max()), float(py.max()))
+    for a_arr, b_arr, r_arr, seg_lo, seg_hi, st_lo, st_hi in packed:
+        if st_hi[0] < clo[0] or st_lo[0] > chi[0] or st_hi[1] < clo[1] or st_lo[1] > chi[1]:
+            continue
+        s_idx = np.flatnonzero(
+            (px >= st_lo[0]) & (px <= st_hi[0]) & (py >= st_lo[1]) & (py <= st_hi[1])
+        )
+        if s_idx.size == 0:
+            continue
+        s_pts = points[s_idx]
+        s_mask = np.zeros(s_idx.size, dtype=bool)
+        for i in range(len(r_arr)):
+            local = np.flatnonzero(
+                (~s_mask)
+                & (s_pts[:, 0] >= seg_lo[i, 0])
+                & (s_pts[:, 0] <= seg_hi[i, 0])
+                & (s_pts[:, 1] >= seg_lo[i, 1])
+                & (s_pts[:, 1] <= seg_hi[i, 1])
+            )
+            if local.size:
+                s_mask[local] |= (
+                    point_segment_distances(s_pts[local], a_arr[i], b_arr[i]) <= r_arr[i]
+                )
+        counts[s_idx[s_mask]] += 1
+    return counts
+
+
 def sample_region_coverage(region, segments, cell):
     """Count unions of continuous strokes, avoiding false overlap at tessellation joints."""
     outer = np.asarray(region.outer)
     low, high = outer[:, :2].min(axis=0), outer[:, :2].max(axis=0)
     x = np.arange(low[0] + cell / 2, high[0], cell)
     y = np.arange(low[1] + cell / 2, high[1], cell)
-    strokes: dict[int, list] = {}
-    for segment in segments:
-        strokes.setdefault(segment[5], []).append(segment)
+    packed = _pack_strokes(segments)
     sampled = covered = overlap = 0
-    # Bound memory even when a caller requests a fine grid over a large part.
-    for row in range(0, len(y), max(1, 65536 // max(1, len(x)))):
-        ys = y[row : row + max(1, 65536 // max(1, len(x)))]
-        xx, yy = np.meshgrid(x, ys)
+    row_step = max(1, 65536 // max(1, len(x)))
+    for row in range(0, len(y), row_step):
+        xx, yy = np.meshgrid(x, y[row : row + row_step])
         points = np.column_stack((xx.ravel(), yy.ravel()))
         points = points[inside_points(points, region)]
-        counts = np.zeros(len(points), dtype=np.uint32)
-        for stroke in strokes.values():
-            mask = np.zeros(len(points), dtype=bool)
-            for _, _, a, b, width, _ in stroke:
-                mask |= (
-                    point_segment_distances(points, np.asarray(a[:2]), np.asarray(b[:2]))
-                    <= width / 2 + 1e-9
-                )
-            counts += mask
+        counts = _accumulate_stroke_counts(points, packed)
         sampled += len(points)
         covered += int(np.count_nonzero(counts))
         overlap += int(np.count_nonzero(counts > 1))

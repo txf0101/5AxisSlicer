@@ -17,6 +17,7 @@ from typing import Any
 from .algorithms.planar.adhesion import (
     ADHESION_TYPES, AdhesionParameters, generate_adhesion_toolpath, prepend_adhesion_to_toolpath,
 )
+from .algorithms.planar.offset import PlanarOffsetError, inset_region
 from .algorithms.planar.region import PlanarSliceLayer
 from .algorithms.planar.seam_wipe import SEAM_POSITIONS
 from .algorithms.planar.zigzag import ZigzagParameters, generate_zigzag_toolpath
@@ -98,6 +99,25 @@ def _build_toolpath(
     return tp
 
 
+def _drop_sub_bead_slivers(
+    layers: tuple[PlanarSliceLayer, ...], bead_width_mm: float
+) -> tuple[PlanarSliceLayer, ...]:
+    """Filter out mesh triangle-tip sliver contours narrower than one extruded bead."""
+    kept_layers: list[PlanarSliceLayer] = []
+    half_w = bead_width_mm * 0.5
+    for layer in layers:
+        viable = []
+        for reg in layer.regions:
+            try:
+                if inset_region(reg, half_w):
+                    viable.append(reg)
+            except PlanarOffsetError:
+                continue
+        if viable:
+            kept_layers.append(PlanarSliceLayer(layer.layer_id, layer.z_mm, tuple(viable)))
+    return tuple(kept_layers) if kept_layers else layers
+
+
 def quick_slice_mesh(
     mesh_path: str | Path,
     output_path: str | Path | None = None,
@@ -110,7 +130,9 @@ def quick_slice_mesh(
     if not layers:
         raise ValueError(f"no sliceable layers found in mesh: {mesh.name}")
 
-    tp = _build_toolpath(f"quick-{mesh.name}", layers, opts)
+    tp = _build_toolpath(
+        f"quick-{mesh.name}", _drop_sub_bead_slivers(layers, opts.bead_width_mm), opts
+    )
     tp_proc = apply_process_settings(tp, opts.process)
     machine = own_ac_profile()
     nozzle = NozzleProfile(

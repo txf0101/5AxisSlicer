@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
@@ -168,7 +169,9 @@ class HubBladesPickerWidget(QGroupBox):
         lay.addWidget(self.status_label)
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        from ..i18n_catalog import base_ui_language
+
+        self._language = base_ui_language(language)
         is_en = self._language == "en"
         self.setTitle("Hub & Surrounding Blades" if is_en else "中心轮毂与周围叶片 (Hub / Blades)")
         self.auto_btn.setText(
@@ -230,8 +233,24 @@ class HubBladesPickerWidget(QGroupBox):
         else:
             self._highlight_blade_item(item)
 
+    def _default_status_text(self, body_count: int) -> str:
+        is_en = self._language == "en"
+        if body_count == 1:
+            return (
+                "Current model has fewer than 2 bodies; cannot split into Hub + Blades."
+                if is_en
+                else "当前模型少于 2 个实体，无法按“轮毂+叶片”拆分。"
+            )
+        return (
+            "Load a multi-body model and click [Auto-Detect] above."
+            if is_en
+            else "导入多体模型后点上方【自动识别】即可完成选区。"
+        )
+
     def set_model(self, model: Any | None, *, auto_populate: bool = False) -> None:
         self._model = model
+        self._last_payload = None
+        self.latest_json = ""
         self._updating = True
         self.hub_combo.clear()
         self.blade_list.clear()
@@ -246,7 +265,10 @@ class HubBladesPickerWidget(QGroupBox):
             self.blade_list.addItem(item)
         self._updating = False
         self._highlight([])
-        if auto_populate and len(bodies) >= 2:
+        self.status_label.setText(self._default_status_text(len(bodies) if model is not None else 0))
+        if len(bodies) < 2:
+            return
+        if auto_populate:
             self.auto_detect_and_apply(highlight=False)
 
     def auto_detect_and_apply(self, *, highlight: bool = False) -> None:

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -26,7 +27,6 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .workbench_issue_ui import jump_to_rotary_issue
 from .build_surface_presentation import refresh_source_platform
 from .command_kernel import CommandError
 from .gcode_preview import GCodePreview
@@ -41,14 +41,11 @@ from .manufacturing.toolpath import GeneratedToolpath
 from .rotary_commands import RotaryCommandService
 from .rotary_controller import RotaryController
 from .rotary_operation_service import bind_rotary_geometry_references
-from .ui_controls import (
-    ScrollSafeDoubleSpinBox as _ScrollSafeDoubleSpinBox,
-    ScrollSafeSpinBox as _ScrollSafeSpinBox,
-)
-from .viewer import ModelViewer
+from .ui_controls import ScrollSafeDoubleSpinBox as _ScrollSafeDoubleSpinBox
+from .ui_controls import ScrollSafeSpinBox as _ScrollSafeSpinBox
 from .ux.rotary_picker import RotaryGeometryPickerWidget
-from .workbench_issue_ui import refresh_rotary_issues, rotary_status_text
-
+from .viewer import ModelViewer
+from .workbench_issue_ui import jump_to_rotary_issue, refresh_rotary_issues, rotary_status_text
 
 _TEXT = {
     "zh": {
@@ -1064,17 +1061,11 @@ class RotaryPage(QWidget):
         return None if operation is None else self.controller.product_result(operation.operation_id)
 
     def _highlight_picker_entities(
-        self,
-        body_ids: list[str],
-        face_ids: list[str],
-        edge_ids: list[str],
+        self, body_ids: list[str], face_ids: list[str], edge_ids: list[str]
     ) -> None:
         if hasattr(self.viewer, "set_selection"):
             self.viewer.set_selection(
-                body_ids=body_ids,
-                face_ids=face_ids,
-                edge_ids=edge_ids,
-                vertex_ids=[],
+                body_ids=body_ids, face_ids=face_ids, edge_ids=edge_ids, vertex_ids=[]
             )
 
     def _stage_picker_detection_to_controls(self, detected: dict[str, Any]) -> None:
@@ -1160,14 +1151,7 @@ class RotaryPage(QWidget):
         return bool(self.generate_button.isEnabled())
 
     def _load_model_into_viewer(self) -> None:
-        model = self.controller.cad_model
-        if model is None:
-            if hasattr(self.viewer, "clear_model"):
-                self.viewer.clear_model()
-        elif hasattr(self.viewer, "load_model"):
-            self.viewer.load_model(model)
-        if hasattr(self, "rotary_picker"):
-            self.rotary_picker.set_model(model, auto_populate=False)
+        _sync_rotary_viewer_model(self)
 
     def _install_generation_event_pump(self) -> None:
         self.controller.set_generation_event_pump(throttled_event_pump(QApplication.processEvents))
@@ -1225,8 +1209,24 @@ class RotaryPage(QWidget):
         return _TEXT[self.language][key]
 
 
+def _sync_rotary_viewer_model(page: RotaryPage) -> None:
+    model = page.controller.cad_model
+    if not page.controller.operations and hasattr(page.viewer, "clear_gcode_preview"):
+        page._loaded_preview_key = page._precomputed_preview = None
+        page.viewer.clear_gcode_preview()
+    if model is None and hasattr(page.viewer, "clear_model"):
+        page.viewer.clear_model()
+    elif model is not None and hasattr(page.viewer, "load_model"):
+        page.viewer.load_model(model)
+    if hasattr(page, "rotary_picker"):
+        auto = model is not None and not page.controller.operations
+        page.rotary_picker.set_model(model, auto_populate=auto)
+
+
 def _normalise_language(value: Any) -> str:
-    return "en" if str(value).lower().startswith("en") else "zh"
+    from .i18n_catalog import base_ui_language
+
+    return base_ui_language(str(value))
 
 
 def _preview_from_toolpath(toolpath: GeneratedToolpath) -> GCodePreview:

@@ -472,9 +472,21 @@ def _restore_viewer_projection(viewer: ViewerProtocol, snapshot: _ViewerSnapshot
     )
 
 
+def setup_preserving_hardware(previous_setup: Any) -> Any:
+    """Create a fresh CAD-unbound ManufacturingSetup that retains Step 2 hardware choices."""
+    from .manufacturing.setup import ManufacturingSetup
+
+    return ManufacturingSetup(
+        machine=getattr(previous_setup, "machine", None),
+        nozzle=getattr(previous_setup, "nozzle", None),
+        material=getattr(previous_setup, "material", None),
+    )
+
+
 __all__ = [
     "SourceUpdateBaseline",
     "publication_transaction",
     "refresh_publication_ui",
+    "setup_preserving_hardware",
     "source_update_transaction",
 ]

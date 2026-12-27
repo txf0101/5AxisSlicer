@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from setuptools import setup
@@ -13,12 +14,21 @@ def native_build() -> tuple[list[object], dict[str, object]]:
 
     from pybind11.setup_helpers import Pybind11Extension, build_ext
 
-    warning_flags = ["/W4"] if os.name == "nt" else ["-Wall", "-Wextra", "-Wpedantic"]
+    extra_compile_args: list[str]
+    extra_link_args: list[str] = []
+    if os.name == "nt":
+        extra_compile_args = ["/O2", "/W4", "/utf-8", "/fp:precise", "/openmp"]
+    elif sys.platform == "darwin":
+        extra_compile_args = ["-O3", "-Wall", "-Wextra", "-Wpedantic"]
+    else:
+        extra_compile_args = ["-O3", "-Wall", "-Wextra", "-Wpedantic", "-fopenmp"]
+        extra_link_args = ["-fopenmp"]
     extension = Pybind11Extension(
         "five_axis_slicer_native",
         [str(Path("native") / "five_axis_slicer_native.cpp")],
         cxx_std=17,
-        extra_compile_args=warning_flags,
+        extra_compile_args=extra_compile_args,
+        extra_link_args=extra_link_args,
     )
     return [extension], {"build_ext": build_ext}
 

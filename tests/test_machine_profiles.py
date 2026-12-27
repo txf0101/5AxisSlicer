@@ -64,10 +64,22 @@ class MachineProfileValidationTests(unittest.TestCase):
 
         self.assertEqual(
             [profile.name for profile in profiles],
-            ["自有 AC 五轴打印机 / Own AC FDM", "Cartesian Reference", "Generic XYZAC Reference"],
+            [
+                "自有 AC 五轴打印机 / Own AC FDM",
+                "CoreXY + AC 双转台 / CoreXY AC Trunnion",
+                "i3 龙门 + AC 双转台 / i3 Gantry AC Trunnion",
+                "B 摆头 + C 转台 / B-Tilting Head + C-Table",
+                "Cartesian Reference",
+                "Generic XYZAC Reference",
+            ],
         )
+        ref_names = {
+            "自有 AC 五轴打印机 / Own AC FDM",
+            "Cartesian Reference",
+            "Generic XYZAC Reference",
+        }
         for profile in profiles:
-            self.assertTrue(profile.reference_only)
+            self.assertEqual(profile.reference_only, profile.name in ref_names)
             self.assertIs(profile.validate(), profile)
             self.assertTrue(profile.mount_datums)
             self.assertTrue(profile.build_surfaces)

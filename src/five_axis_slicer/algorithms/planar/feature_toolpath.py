@@ -62,13 +62,14 @@ def generate_feature_toolpath(
             source_region = _source_region(region)
             if source_region is None:
                 continue
-            for contour in region.wall_contours:
+            for wall_idx, contour in enumerate(region.wall_contours):
+                wall_role = "external_perimeter" if wall_idx == 0 else "perimeter"
                 _add_path(
                     builder,
                     source_layer,
                     source_region,
                     tuple(point[:2] for point in contour),
-                    "skin",
+                    wall_role,
                     f"{stage_prefix}_shell",
                 )
             stage, role = _infill_semantics(layer, region, stage_prefix)
@@ -111,12 +112,12 @@ def _source_region(region: FeatureRegionPlan) -> PlanarRegion | None:
 
 def _infill_semantics(layer, region: FeatureRegionPlan, prefix: str) -> tuple[str, str]:
     if layer.is_bottom_skin:
-        return f"{prefix}_bottom_skin", "skin"
+        return f"{prefix}_bottom_skin", "solid_infill"
     if layer.is_top_skin:
         return f"{prefix}_top_skin", "skin"
     if region.feature_type == "sparse_infill":
         return f"{prefix}_sparse_infill", "infill"
-    return f"{prefix}_solid_infill", "infill"
+    return f"{prefix}_solid_infill", "solid_infill"
 
 
 __all__ = ["FeatureToolpathParameters", "generate_feature_toolpath"]

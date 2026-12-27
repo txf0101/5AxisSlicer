@@ -625,11 +625,18 @@ class TubeSetupPage(QWidget):
         return _matching_profile_key(kind, snapshot, profiles)
 
     def _resource_choice_label(self, kind: str, key: str, profile: Any) -> str:
-        name = (
-            machine_profile_ui.display_name(profile, self.language)
-            if isinstance(profile, MachineProfile)
-            else profile.display_name
-        )
+        from .i18n_catalog import base_ui_language
+
+        base = base_ui_language(self.language)
+        if isinstance(profile, MachineProfile):
+            name = machine_profile_ui.display_name(profile, base)
+        else:
+            raw = str(profile.display_name or "")
+            if " / " in raw:
+                zh_part, en_part = raw.split(" / ", 1)
+                name = en_part.strip() if base == "en" else zh_part.strip()
+            else:
+                name = raw
         origin = self._resource_origins.get(kind, {}).get(key, "user")
         if origin == "builtin":
             qualifier = self._t("resource_origin_builtin")
@@ -794,24 +801,16 @@ class TubeSetupPage(QWidget):
             geom_inner,
             on_selection_changed=self._on_tube_picker_changed,
             on_highlight_entities=self._highlight_tube_entities,
+            on_pick_port=lambda f: tube_operation_ui.start_pick(self, f),
         )
         geom_lay.addWidget(self.tube_picker)
-
-        self.step4_tuning_box = QGroupBox("参考端口与截面微调 (可选)", geom_inner)
+        self.step4_tuning_box = QGroupBox("截面参数 (可选)", geom_inner)
         tuning_lay = QVBoxLayout(self.step4_tuning_box)
         tuning_lay.setSpacing(6)
-        pick_row = QHBoxLayout()
         self.step4_pick_entry_btn = QPushButton("3D 重选起始端口", self.step4_tuning_box)
         self.step4_pick_exit_btn = QPushButton("3D 重选终止端口", self.step4_tuning_box)
-        self.step4_pick_entry_btn.clicked.connect(
-            lambda _c=False: tube_operation_ui.start_pick(self, "entry_port_id")
-        )
-        self.step4_pick_exit_btn.clicked.connect(
-            lambda _c=False: tube_operation_ui.start_pick(self, "exit_port_id")
-        )
-        pick_row.addWidget(self.step4_pick_entry_btn)
-        pick_row.addWidget(self.step4_pick_exit_btn)
-        tuning_lay.addLayout(pick_row)
+        self.step4_pick_entry_btn.hide()
+        self.step4_pick_exit_btn.hide()
 
         wedge_form = QFormLayout()
         self.step4_wedge_spin = _make_spin(0.1, 90.0, 15.0, 2)
@@ -925,17 +924,16 @@ class TubeSetupPage(QWidget):
             )
 
     def _highlight_tube_entities(
-        self,
-        body_ids: list[str],
-        face_ids: list[str],
-        edge_ids: list[str],
+        self, body_ids: list[str], face_ids: list[str], edge_ids: list[str]
     ) -> None:
+        from .ux.tube_port_preview import apply_tube_port_3d_preview
+
+        det = self.tube_picker.latest_detection if self.tube_picker is not None else None
+        if det is not None and (face_ids or edge_ids):
+            return apply_tube_port_3d_preview(self.viewer, self.model, det)
         if hasattr(self.viewer, "set_selection"):
             self.viewer.set_selection(
-                body_ids=body_ids,
-                face_ids=face_ids,
-                edge_ids=edge_ids,
-                vertex_ids=[],
+                body_ids=body_ids, face_ids=face_ids, edge_ids=edge_ids, vertex_ids=[]
             )
 
     def _on_tube_picker_changed(
@@ -961,7 +959,7 @@ class TubeSetupPage(QWidget):
             if self._selected_operation_id is not None and not self._operation_apply_failed:
                 tube_operation_ui.apply(self)
 
-    def _on_craft_panel_changed(self, settings: Any, vals: dict[str, float]) -> None:
+    def _on_craft_panel_changed(self, settings: Any, vals: dict[str, Any]) -> None:
         win = self.window() if hasattr(self, "window") else None
         if win is not None and hasattr(win, "process_gcode_settings"):
             win.process_gcode_settings = settings
@@ -971,20 +969,10 @@ class TubeSetupPage(QWidget):
         if self._selected_operation_id is not None and self.controller.operations:
             tube_operation_ui.apply(self)
 
-    def _apply_craft_values_to_spins(self, vals: dict[str, float]) -> None:
-        mapping = (
-            ("layer_height_mm", "layer_height_mm"),
-            ("bead_width_mm", "bead_width_mm"),
-            ("feedrate_mm_min", "deposition_feedrate_mm_min"),
-            ("travel_feedrate_mm_min", "travel_feedrate_mm_min"),
-        )
-        for src_key, dst_key in mapping:
-            if src_key in vals and dst_key in self._operation_parameter_spins:
-                self._operation_parameter_spins[dst_key].setValue(float(vals[src_key]))
-        bead_w = vals.get("bead_width_mm")
-        if bead_w is not None and hasattr(self, "operation_maximum_pass_spacing_mm"):
-            if self.operation_maximum_pass_spacing_mm.value() > float(bead_w):
-                self.operation_maximum_pass_spacing_mm.setValue(float(bead_w))
+    def _apply_craft_values_to_spins(self, vals: dict[str, Any]) -> None:
+        from .ux.craft_strength_tab import sync_tube_craft_values
+
+        sync_tube_craft_values(self, vals)
 
     def _step4_generate_clicked(self) -> None:
         if self.auto_prepare_for_slice():

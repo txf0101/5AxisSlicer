@@ -165,7 +165,9 @@ class TubeScriptService:
         self._sync_console()
 
     def _text(self, key: str, **values: Any) -> str:
-        language_index = 1 if self.window.language == "en" else 0
+        from .i18n_catalog import is_zh_locale
+
+        language_index = 0 if is_zh_locale(self.window.language) else 1
         return _UI_TEXT[key][language_index].format(**values)
 
     def _new_kernel(self, controller: TubeSetupController) -> CommandKernel:
@@ -174,7 +176,10 @@ class TubeScriptService:
             self.provider,
             persist=self._persist_candidate,
             on_publish=self._published,
-            is_busy=lambda: bool(self.window.load_coordinator.busy),
+            is_busy=lambda: bool(
+                self.window.load_coordinator.busy
+                and getattr(self.window, "_model_publication_depth", 0) == 0
+            ),
         )
 
     def _connect_console(self) -> None:
@@ -539,7 +544,9 @@ class TubeScriptService:
                 "diverged": "External YAML change; automatic writes paused",
             },
         }
-        language = self.window.language if self.window.language in labels else "zh"
+        from .i18n_catalog import base_ui_language
+
+        language = base_ui_language(self.window.language)
         self.console.set_status(labels[language][state["status"]], revision=self.kernel.revision)
         self.console.set_draft_conflict(self.page.controller.has_drafts)
 

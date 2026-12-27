@@ -53,10 +53,8 @@ from .i18n_catalog import (
     SUPPORTED_LANGUAGES,
     apply_i18n_to_window,
     base_ui_language,
-    detect_system_language,
 )
 from .localization import tr
-from .manufacturing.own_printer import default_printer_setup
 from .manufacturing.preview_kinematics import (
     AC_INVERSE_TRANSFORM,
     MACHINE_COORDINATE_TRANSFORM,
@@ -89,6 +87,7 @@ from .tube_ui import TubeSetupPage
 from .ui_controls import action_button, scrollable_panel
 from .ui_menu_titles import set_menu_titles
 from .ux import attach_workflow_stepper, open_resource_setup_dialog
+from .ux.glossary import install_glossary_tooltips
 from .viewer import ModelViewer
 from .workbench_issue_ui import command_error_text
 from .workbench_setup_panel import WorkbenchSetupPanel, confirm_setup_change, draft_setup_prompt
@@ -120,11 +119,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.settings = QSettings("5AxisSclicer", "5AxisSclicer V2.0")
-        raw_saved_lang = self.settings.value("language", None)
-        if raw_saved_lang is not None and str(raw_saved_lang) in SUPPORTED_LANGUAGE_CODES:
-            self.language = str(raw_saved_lang)
-        else:
-            self.language = detect_system_language()
+        saved = str(self.settings.value("language", "") or "")
+        self.language = saved if saved in SUPPORTED_LANGUAGE_CODES else "en"
         self.model: CadModel | None = None
         self._original_step_path: Path | None = None
         self.gcode_preview = None
@@ -747,71 +743,69 @@ class MainWindow(QMainWindow):
     def _commit_model(self, model: CadModel) -> None:
         """Publish one fully loaded CAD model to both workbench viewers."""
 
-        if not self._commit_local_setup_editor():
-            raise RuntimeError("model import cancelled while local Setup has unapplied drafts")
-        started_from_home = self.stack.currentWidget() in {
-            self.home_page,
-            getattr(self, "import_landing_page", None),
-        }
+        if not getattr(self, "_interactive_import_pending", False):
+            if not self._commit_local_setup_editor():
+                raise RuntimeError("model import cancelled while local Setup has unapplied drafts")
+        home_set = {self.home_page, getattr(self, "import_landing_page", None)}
+        started_from_home = self.stack.currentWidget() in home_set
         with model_commit.publication_transaction(self):
-            previous_controller = self.tube_page.controller
-            previous_planar = self.planar_page.controller
-            previous_curve = self.curve_page.controller
-            previous_freeform = self.freeform_page.controller
-            previous_rotary = self.rotary_page.controller
-            previous_source = previous_controller.state_json()["source"]["hash"]
-            previous_operations = previous_controller.operations
-            self.model = model
-            self._original_step_path = Path(model.source_path).expanduser().resolve()
+            prev_c, prev_p = self.tube_page.controller, self.planar_page.controller
+            prev_cu, prev_f = self.curve_page.controller, self.freeform_page.controller
+            prev_r = self.rotary_page.controller
+            previous_source = prev_c.state_json()["source"]["hash"]
+            self.model, self._original_step_path = (
+                model,
+                Path(model.source_path).expanduser().resolve(),
+            )
             self.viewer.load_model(model)
             if previous_source is None:
                 controller = TubeSetupController(
-                    model, setup=previous_controller.setup, operations=previous_operations
+                    model, setup=prev_c.setup, operations=prev_c.operations
                 )
             elif previous_source == model.source_hash:
                 controller = self.tube_page.controller
                 controller.attach_cad_model(model, mark_modified=False)
             else:
-                controller = TubeSetupController(model, setup=default_printer_setup())
+                controller = TubeSetupController(
+                    model, setup=model_commit.setup_preserving_hardware(prev_c.setup)
+                )
             self.tube_page.set_controller(controller, model)
             keep_setups = previous_source in {None, model.source_hash}
-            planar_controller = planar_shell.controller_for_model(
-                previous_planar, previous_planar.setup if keep_setups else controller.setup, model
+            pc = planar_shell.controller_for_model(
+                prev_p, prev_p.setup if keep_setups else controller.setup, model
             )
-            self.planar_page.set_controller(planar_controller)
+            self.planar_page.set_controller(pc)
             self.planar_command_service = self.planar_page.commands
-            curve_controller = curve_shell.controller_for_model(
-                previous_curve, previous_curve.setup if keep_setups else controller.setup, model
+            cc = curve_shell.controller_for_model(
+                prev_cu, prev_cu.setup if keep_setups else controller.setup, model
             )
-            self.curve_page.set_controller(curve_controller)
+            self.curve_page.set_controller(cc)
             self.curve_command_service = self.curve_page.commands
-            freeform_controller = freeform_shell.controller_for_model(
-                previous_freeform,
-                previous_freeform.setup if keep_setups else controller.setup,
-                model,
+            fc = freeform_shell.controller_for_model(
+                prev_f, prev_f.setup if keep_setups else controller.setup, model
             )
-            self.freeform_page.set_controller(freeform_controller)
+            self.freeform_page.set_controller(fc)
             self.freeform_command_service = self.freeform_page.commands
-            rotary_controller = rotary_shell.controller_for_model(
-                previous_rotary, previous_rotary.setup if keep_setups else controller.setup, model
+            rc = rotary_shell.controller_for_model(
+                prev_r, prev_r.setup if keep_setups else controller.setup, model
             )
-            self.rotary_page.set_controller(rotary_controller)
+            self.rotary_page.set_controller(rc)
             self.rotary_command_service = self.rotary_page.commands
-            if controller is not previous_controller:
+            if controller is not prev_c:
                 self.last_project_dir = None
             self._refresh_setup_panels()
             model_commit.refresh_publication_ui(self)
             workbench_navigation.show_after_model_import(self, started_from_home)
-            message = tr(
+            msg = tr(
                 self.language,
                 "status_loaded",
                 body_count=len(model.bodies),
                 edge_count=len(model.edges),
             )
             if len(model.solid_bodies) == 1:
-                message += " | " + tr(self.language, "status_single_body")
-            self.statusBar().showMessage(message)
-        if controller is previous_controller:
+                msg += " | " + tr(self.language, "status_single_body")
+            self.statusBar().showMessage(msg)
+        if controller is prev_c:
             self.tube_script_service.synchronize_external_controller(write_config=False)
         else:
             self.tube_script_service.bind_new_controller(controller)
@@ -1402,7 +1396,7 @@ class MainWindow(QMainWindow):
             self,
             tr(self.language, "action_save_project_as"),
             str(default_dir / default_name),
-            "5Axis 项目目录 (*)" if self.language != "en" else "5Axis Project Folder (*)",
+            "5Axis 项目目录 (*)" if self.language == "zh" else "5Axis Project Folder (*)",
         )
         if not chosen:
             return
@@ -1583,6 +1577,8 @@ class MainWindow(QMainWindow):
             return
         self.enter_workbench("tube")
         self.tube_page.set_common_setup_mode(True)
+        if hasattr(self, "workflow_stepper"):
+            self.workflow_stepper.sync_from_window(self)
 
     def _install_workbench_setup_panels(self) -> None:
         for key in LOCAL_WORKBENCHES:
@@ -1603,7 +1599,9 @@ class MainWindow(QMainWindow):
         common_id = self.tube_page.controller.setup.setup_id
         for key, panel in self._setup_panels.items():
             setup = getattr(self, f"{key}_page").controller.setup
-            panel.refresh_setup(setup, local=setup.setup_id != common_id, language=self.language)
+            panel.refresh_setup(
+                setup, local=setup.setup_id != common_id, language=base_ui_language(self.language)
+            )
 
     def _copy_common_to_workbench(self, key: str) -> None:
         if not self._commit_local_setup_editor():
@@ -1774,6 +1772,7 @@ class MainWindow(QMainWindow):
             raise ValueError(f"Unsupported UI language: {language}")
         self.language = language
         self.settings.setValue("language", language)
+        self.settings.sync()
         self.retranslate()
 
     def _on_language_combo_changed(self, index: int) -> None:
@@ -1867,8 +1866,8 @@ class MainWindow(QMainWindow):
         stepper = getattr(self, "workflow_stepper", None)
         if stepper is not None:
             stepper.sync_from_window(self)
-        if self.language not in {"zh", "en"}:
-            apply_i18n_to_window(self, self.language)
+        install_glossary_tooltips(self, self.language)
+        apply_i18n_to_window(self, self.language)
 
     def _retranslate_menus(self) -> None:
         set_menu_titles(self)
@@ -2104,8 +2103,6 @@ class MainWindow(QMainWindow):
         self.tools_menu = menu_bar.addMenu("")
         self.help_menu = menu_bar.addMenu("")
 
-        self.file_menu.addAction(self.load_results_demo_action)
-        self.file_menu.addSeparator()
         self.file_menu.addAction(self.open_project_action)
         self.file_menu.addAction(self.open_action)
         self.file_menu.addAction(self.open_gcode_action)
@@ -2603,18 +2600,10 @@ class MainWindow(QMainWindow):
     _current_page_name = workbench_navigation.current_page_name
 
     def _open_model_from_shell(self) -> None:
-        if self.stack.currentWidget() in {
-            self.home_page,
-            self.session_page,
-            self.tube_page,
-            self.planar_page,
-            self.curve_page,
-            self.freeform_page,
-            self.rotary_page,
-        }:
-            self.open_model_dialog()
-        else:
+        if self.stack.currentWidget() is self.result_page:
             self.open_result_model_dialog()
+        else:
+            self.open_model_dialog()
 
     _open_gcode_from_shell = workbench_navigation.open_gcode_from_shell
 
@@ -2951,17 +2940,15 @@ class MainWindow(QMainWindow):
             checkbox.setText(role_label(role, self.language))
 
     def _update_workbench_texts(self) -> None:
+        base_lang = base_ui_language(self.language)
+        is_en = base_lang == "en"
         current = self._current_workbench()
-        self.workbench_title.setText(
-            current.title_en if self.language == "en" else current.title_zh
-        )
-        self.workbench_summary.setText(
-            current.summary_en if self.language == "en" else current.summary_zh
-        )
+        self.workbench_title.setText(current.title_en if is_en else current.title_zh)
+        self.workbench_summary.setText(current.summary_en if is_en else current.summary_zh)
         for workbench in WORKBENCHES:
-            title = workbench.title_en if self.language == "en" else workbench.title_zh
-            summary = workbench.summary_en if self.language == "en" else workbench.summary_zh
-            status = workbench.status_en if self.language == "en" else workbench.status_zh
+            title = workbench.title_en if is_en else workbench.title_zh
+            summary = workbench.summary_en if is_en else workbench.summary_zh
+            status = workbench.status_en if is_en else workbench.status_zh
             self.workbench_buttons[workbench.key].setText(f"{title}\n{summary}\n[{status}]")
         if hasattr(self, "workflow_stepper"):
             self.workflow_stepper.sync_from_window(self)

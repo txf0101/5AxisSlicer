@@ -17,6 +17,8 @@ def generate_substrate_toolpath(
     body_id: str,
     operation_id: str,
     parameters: FeatureToolpathParameters,
+    *,
+    fill_parameters: FeatureFillParameters | None = None,
 ) -> GeneratedToolpath:
     """Slice a selected +Z substrate with two walls, skins and 20% infill.
 
@@ -52,7 +54,8 @@ def generate_substrate_toolpath(
     if any(not layer.regions for layer in layers):
         raise ValueError("substrate contains an empty build layer")
     filled = plan_feature_fill(
-        layers, FeatureFillParameters(bead_width_mm=parameters.bead_width_mm)
+        layers,
+        fill_parameters if fill_parameters is not None else FeatureFillParameters(bead_width_mm=parameters.bead_width_mm),
     )
     path = generate_feature_toolpath(
         operation_id, filled, replace(parameters, layer_height_mm=step), stage_prefix="base"

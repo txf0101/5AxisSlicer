@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from ._xyzac_rotary_accel import solve_rotary_arrays
 from ..manufacturing.coordinates import RigidTransform
 from ..manufacturing.machine import JointSpec, MachineProfile
 from ..manufacturing.setup import IssueSeverity, ValidationIssue
@@ -475,125 +476,18 @@ def _try_solve_xyzac_vectorized(
         raise ValueError("zero-length vector")
     nax /= nax_norm[:, None]
 
-    # 2. Analytic rotary solve (A, C) with exact limit checking and continuous C unwrapping
-    a_axis = axes["A"]
-    c_axis = axes["C"]
+    # 2. Analytic rotary solve (A, C) via C++17 native accelerator or Python fallback
     eps = 1.0e-12
-    a_off = a_axis.zero_offset
-    a_lo = -math.inf if a_axis.soft_limit_min is None else a_axis.soft_limit_min - eps
-    a_hi = math.inf if a_axis.soft_limit_max is None else a_axis.soft_limit_max + eps
-    c_off = c_axis.zero_offset
-    c_lo = -math.inf if c_axis.soft_limit_min is None else c_axis.soft_limit_min - eps
-    c_hi = math.inf if c_axis.soft_limit_max is None else c_axis.soft_limit_max + eps
-    c_eq_lo = -2.0 * math.pi if c_axis.soft_limit_min is None else c_axis.soft_limit_min
-    c_eq_hi = 2.0 * math.pi if c_axis.soft_limit_max is None else c_axis.soft_limit_max
-    two_pi = 2.0 * math.pi
-
-    qx = nax[:, 0]
-    qy = nax[:, 1]
-    qz = nax[:, 2]
-    radial = np.hypot(qx, qy)
-    singular_mask = radial <= 1.0e-8
-    angles = np.arccos(np.clip(-qz, -1.0, 1.0))
-    c_pos = np.arctan2(-qx, -qy)
-    c_neg = np.arctan2(qx, qy)
-
-    a_arr = np.empty(n, dtype=np.float64)
-    c_arr = np.empty(n, dtype=np.float64)
-
-    prev_a = 0.0
-    prev_c = 0.0
-    has_prev = False
-    has_pref = preferred_joint_positions is not None
+    a_arr, c_arr, singular_mask = solve_rotary_arrays(
+        points,
+        nax,
+        axes["A"],
+        axes["C"],
+        preferred_joint_positions=preferred_joint_positions,
+        checkpoint=checkpoint,
+        error_cls=XYZACInverseKinematicsError,
+    )
     singular_list = singular_mask.tolist()
-    qz_list = qz.tolist()
-    ang_list = angles.tolist()
-    cpos_list = c_pos.tolist()
-    cneg_list = c_neg.tolist()
-
-    for i in range(n):
-        if checkpoint is not None and (i & 8191) == 0:
-            checkpoint()
-        if singular_list[i]:
-            if qz_list[i] > 0.0:
-                raise XYZACInverseKinematicsError("xyzac.orientation_unreachable", points[i].point_id)
-            if has_pref:
-                cv = float(preferred_joint_positions[i]["C"])  # type: ignore[index]
-            else:
-                cv = prev_c if has_prev else 0.0
-            eff_c = cv + c_off
-            if not math.isfinite(eff_c) or eff_c < c_lo or eff_c > c_hi:
-                raise XYZACInverseKinematicsError("xyzac.axis_limit", points[i].point_id, "C")
-            a_arr[i] = 0.0
-            c_arr[i] = cv
-            prev_a = 0.0
-            prev_c = cv
-            has_prev = True
-            continue
-
-        if has_pref:
-            pref_i = preferred_joint_positions[i]  # type: ignore[index]
-            seed_a = float(pref_i["A"])
-            seed_c = float(pref_i["C"])
-        elif has_prev:
-            seed_a = prev_a
-            seed_c = prev_c
-        else:
-            seed_a = 0.0
-            seed_c = 0.0
-
-        ang = ang_list[i]
-        best_cost = math.inf
-        best_a = 0.0
-        best_c = 0.0
-        found = False
-        for a_cand, base_c in ((ang, cpos_list[i]), (-ang, cneg_list[i])):
-            eff_a = a_cand + a_off
-            if eff_a < a_lo or eff_a > a_hi:
-                continue
-            da = abs(a_cand - seed_a)
-            # Pick nearest turn to seed_c within C limits (same set as _angle_equivalents)
-            k_min = math.floor((c_eq_lo - base_c) / two_pi) - 1
-            k_max = math.ceil((c_eq_hi - base_c) / two_pi) + 1
-            # Nearest integer turn to seed_c
-            k_near = round((seed_c - base_c) / two_pi)
-            k_candidates: tuple[int, ...]
-            if k_min <= k_near <= k_max:
-                k_candidates = (k_near, k_near - 1, k_near + 1)
-            else:
-                k_candidates = (k_min, k_max)
-            local_found = False
-            for k in k_candidates:
-                if k < k_min or k > k_max:
-                    continue
-                cv = base_c + k * two_pi
-                eff_c = cv + c_off
-                if c_lo <= eff_c <= c_hi:
-                    cost = da + abs(cv - seed_c)
-                    if cost < best_cost:
-                        best_cost = cost
-                        best_a = a_cand
-                        best_c = cv
-                        found = True
-                    local_found = True
-            if not local_found:
-                for k in range(k_min, k_max + 1):
-                    cv = base_c + k * two_pi
-                    eff_c = cv + c_off
-                    if c_lo <= eff_c <= c_hi:
-                        cost = da + abs(cv - seed_c)
-                        if cost < best_cost:
-                            best_cost = cost
-                            best_a = a_cand
-                            best_c = cv
-                            found = True
-        if not found:
-            raise XYZACInverseKinematicsError("xyzac.orientation_unreachable", points[i].point_id)
-        a_arr[i] = best_a
-        c_arr[i] = best_c
-        prev_a = best_a
-        prev_c = best_c
-        has_prev = True
 
     if checkpoint is not None:
         checkpoint()

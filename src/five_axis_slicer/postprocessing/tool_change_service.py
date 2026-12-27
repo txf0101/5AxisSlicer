@@ -17,6 +17,7 @@ from typing import Mapping
 
 import numpy as np
 
+from .._native_accel import native_profile_distance_batch
 from .printed_segment_index import _PrintedSegmentIndex
 
 from ..kinematics.xyzac import MachineAxisTrajectory
@@ -1290,7 +1291,9 @@ def _profile_to_segment_distance(tip, axis, profile, start, end):
 
 def _profile_to_segments_distance_batch(tip, axis, profile, starts, ends):
     """Evaluate the same convex frustum distance for many candidate beads."""
-
+    native = native_profile_distance_batch(tip, axis, profile, starts, ends)
+    if native is not None:
+        return native
     offset = starts - np.asarray(tip, dtype=float)
     span = ends - starts
     direction = np.asarray(axis, dtype=float)
@@ -1304,7 +1307,6 @@ def _profile_to_segments_distance_batch(tip, axis, profile, starts, ends):
     count = len(starts)
     best_distance: np.ndarray = np.full(count, np.inf)
     best_height: np.ndarray = np.zeros(count)
-
     for (first_radius, first_height), (last_radius, last_height) in (
         tuple(zip(profile, profile[1:])) or ((profile[0], profile[0]),)
     ):
@@ -1320,49 +1322,33 @@ def _profile_to_segments_distance_batch(tip, axis, profile, starts, ends):
         def separation(fraction):
             height = axial_start + fraction * axial_span
             radial = np.sqrt(np.maximum(
-                0.0,
-                radial_constant + fraction * (2.0 * radial_linear + fraction * radial_quadratic),
+                0.0, radial_constant + fraction * (2.0 * radial_linear + fraction * radial_quadratic),
             ))
             distance: np.ndarray = np.full(count, np.inf)
             contact_height: np.ndarray = np.zeros(count)
             for edge_height, edge_radius, dh, dr, length_squared in edges:
                 along = (
                     np.zeros(count) if length_squared <= 1.0e-18
-                    else np.clip(
-                        ((height - edge_height) * dh + (radial - edge_radius) * dr)
-                        / length_squared, 0.0, 1.0,
-                    )
+                    else np.clip(((height - edge_height) * dh + (radial - edge_radius) * dr) / length_squared, 0.0, 1.0)
                 )
                 closest_height = edge_height + along * dh
-                candidate = np.hypot(
-                    height - closest_height,
-                    radial - edge_radius - along * dr,
-                )
+                candidate = np.hypot(height - closest_height, radial - edge_radius - along * dr)
                 better = candidate < distance
                 distance = np.where(better, candidate, distance)
                 contact_height = np.where(better, closest_height, contact_height)
-            if profile_height == 0.0:
-                radius_at_height = np.full(count, first_radius)
-            else:
-                radius_at_height = first_radius + profile_radius * (
-                    (height - first_height) / profile_height
-                )
-            inside = (
-                (height >= first_height) & (height <= last_height)
-                & (radial <= radius_at_height)
+            radius_at_height = (
+                np.full(count, first_radius) if profile_height == 0.0
+                else first_radius + profile_radius * ((height - first_height) / profile_height)
             )
-            return np.where(inside, 0.0, distance), np.where(
-                inside, height, contact_height,
-            )
+            inside = (height >= first_height) & (height <= last_height) & (radial <= radius_at_height)
+            return np.where(inside, 0.0, distance), np.where(inside, height, contact_height)
 
         lower: np.ndarray = np.zeros(count)
         upper: np.ndarray = np.ones(count)
         for _ in range(28):
             left = lower + (upper - lower) * 0.3819660112501051
             right = upper - (upper - lower) * 0.3819660112501051
-            left_distance, _ = separation(left)
-            right_distance, _ = separation(right)
-            choose_left = left_distance <= right_distance
+            choose_left = separation(left)[0] <= separation(right)[0]
             upper = np.where(choose_left, right, upper)
             lower = np.where(choose_left, lower, left)
         for fraction in (np.zeros(count), np.ones(count), (lower + upper) / 2.0):

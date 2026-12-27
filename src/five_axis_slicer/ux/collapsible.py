@@ -55,7 +55,9 @@ class CollapsibleSection(QFrame):
         self._content_layout.addWidget(widget)
 
     def set_language(self, language: str) -> None:
-        self._language = "en" if language == "en" else "zh"
+        from ..i18n_catalog import is_zh_locale
+
+        self._language = "zh" if is_zh_locale(language) else "en"
         self._refresh_title()
 
     def _on_toggled(self, checked: bool) -> None:

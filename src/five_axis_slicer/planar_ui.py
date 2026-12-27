@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -27,6 +27,10 @@ from PyQt5.QtWidgets import (
 )
 
 from .build_surface_presentation import refresh_source_platform
+from .command_kernel import CommandError
+from .gcode_preview import GCodePreview
+from .generation_event_pump import throttled_event_pump
+from .manufacturing.toolpath import GeneratedToolpath
 from .planar_commands import PlanarCommandService
 from .planar_controller import PlanarController
 from .planar_generation_context import (
@@ -34,18 +38,10 @@ from .planar_generation_context import (
     validate_planar_generation_inputs,
 )
 from .planar_ui_diagnostics import generation_error_text, product_issues_text, product_status_text
-from .command_kernel import CommandError
-from .gcode_preview import GCodePreview
-from .generation_event_pump import throttled_event_pump
-from .manufacturing.toolpath import GeneratedToolpath
 from .ui_controls import ScrollSafeDoubleSpinBox, ScrollSafeSpinBox
 from .ux import CollapsibleSection
-from .ux.planar_picker import (
-    PLANAR_STRATEGY_INFO,
-    PlanarGeometryPickerWidget,
-)
+from .ux.planar_picker import PLANAR_STRATEGY_INFO, PlanarGeometryPickerWidget
 from .viewer import ModelViewer
-
 
 _TEXT = {
     "zh": {
@@ -412,14 +408,8 @@ class _PlanarPageView(QWidget):
             form.addRow(label, widget)
 
     def _add_action_buttons(self, actions: QGridLayout) -> None:
-        for index, button in enumerate(
-            (
-                self.create_button,
-                self.apply_button,
-                self.generate_button,
-                self.export_button,
-            )
-        ):
+        buttons = (self.create_button, self.apply_button, self.generate_button, self.export_button)
+        for index, button in enumerate(buttons):
             actions.addWidget(button, index // 2, index % 2)
         actions.addWidget(self.cancel_button, 2, 0, 1, 2)
 
@@ -469,7 +459,12 @@ class _PlanarPageView(QWidget):
         self.set_model(model)
 
     def _sync_picker_model(self, model: Any | None) -> None:
-        self._picker_model_id = None if model is None else id(model)
+        new_id = None if model is None else id(model)
+        if new_id != self._picker_model_id or not self.controller.operations:
+            self._viewer_operation_id = self._loaded_preview_key = self._precomputed_preview = None
+            if hasattr(self.viewer, "clear_gcode_preview"):
+                self.viewer.clear_gcode_preview()
+        self._picker_model_id = new_id
         if hasattr(self, "planar_picker"):
             self.planar_picker.set_model(model, auto_populate=False)
 
@@ -511,7 +506,8 @@ class _PlanarPageView(QWidget):
             self._apply()
 
     def set_language(self, language: str) -> None:
-        self.language = "en" if str(language).lower().startswith("en") else "zh"
+        from .i18n_catalog import base_ui_language
+        self.language = base_ui_language(language)
         t = self._t
         self.title_label.setText(t("title"))
         self.back_button.setText(t("back"))
@@ -794,16 +790,15 @@ class PlanarPage(_PlanarPageView):
                 if idx >= 0:
                     self.operation_type_combo.setCurrentIndex(idx)
             self._create()
-
-        # 若层区间仍为默认单层 0.2~0.2，则自动对齐检测到的实体 Z 范围
-        if (
-            abs(self.first_layer_spin.value() - 0.2) < 1e-6
-            and abs(self.last_layer_spin.value() - 0.2) < 1e-6
-            and payload.get("first_layer_z_mm") is not None
-            and payload.get("last_layer_z_mm") is not None
-        ):
-            self.first_layer_spin.setValue(float(payload["first_layer_z_mm"]))
-            self.last_layer_spin.setValue(float(payload["last_layer_z_mm"]))
+            # 仅对新建操作且层区间仍为默认单层 0.2~0.2 时，自动对齐检测到的实体 Z 范围
+            if (
+                abs(self.first_layer_spin.value() - 0.2) < 1e-6
+                and abs(self.last_layer_spin.value() - 0.2) < 1e-6
+                and payload.get("first_layer_z_mm") is not None
+                and payload.get("last_layer_z_mm") is not None
+            ):
+                self.first_layer_spin.setValue(float(payload["first_layer_z_mm"]))
+                self.last_layer_spin.setValue(float(payload["last_layer_z_mm"]))
 
         if self._selected_operation() is not None and self.apply_button.isEnabled():
             self._apply()

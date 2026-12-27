@@ -22,6 +22,7 @@ from ..manufacturing.resources import NozzleProfile
 from ..manufacturing.setup import IssueSeverity, ValidationIssue
 from ..manufacturing.toolpath import GeneratedResultStatus, GeneratedToolpath, ToolpathPoint
 from ..models import Vector3
+from ._collision_native import try_native_collision_issues
 from .tube_support import transition_support_issues
 
 
@@ -279,21 +280,22 @@ def _collision_issues(
     stop_on_collision: bool = False,
     nozzle_toolpath: GeneratedToolpath | None = None,
 ) -> tuple[list[ValidationIssue], int]:
+    motion_points = _nozzle_motion_points(toolpath, nozzle_toolpath)
+    native_result = try_native_collision_issues(
+        toolpath, motion_points, nozzle, obstacles, sample_error,
+        check_ipw=check_ipw, checkpoint=checkpoint, stop_on_collision=stop_on_collision,
+    )
+    if native_result is not None:
+        return native_result
     issues: list[ValidationIssue] = []
     checked = 0
     deposited: list[tuple[Vector3, Vector3, float, str, Vector3, Vector3]] = []
     index = _DepositedSegmentIndex(max(radius for radius, _ in nozzle.outer_profile_rz_mm))
     indexed_count = 0
     behind_tip = all(z >= 0.0 for _, z in nozzle.outer_profile_rz_mm)
-    max_dep_r_xy = 0.0
-    max_dep_z = -math.inf
-    dep_min_x = math.inf
-    dep_min_y = math.inf
-    dep_min_z = math.inf
-    dep_max_x = -math.inf
-    dep_max_y = -math.inf
-    dep_max_z = -math.inf
-    motion_points = _nozzle_motion_points(toolpath, nozzle_toolpath)
+    max_dep_r_xy, max_dep_z = 0.0, -math.inf
+    dep_min_x = dep_min_y = dep_min_z = math.inf
+    dep_max_x = dep_max_y = dep_max_z = -math.inf
     no_obstacles = not obstacles
 
     def _update_dep_bounds(dep_bounds: tuple[float, float, float, float, float, float, float, float] | None) -> None:
@@ -301,22 +303,9 @@ def _collision_issues(
         if dep_bounds is None:
             return
         r_xy, z_top, bx0, by0, bz0, bx1, by1, bz1 = dep_bounds
-        if r_xy > max_dep_r_xy:
-            max_dep_r_xy = r_xy
-        if z_top > max_dep_z:
-            max_dep_z = z_top
-        if bx0 < dep_min_x:
-            dep_min_x = bx0
-        if by0 < dep_min_y:
-            dep_min_y = by0
-        if bz0 < dep_min_z:
-            dep_min_z = bz0
-        if bx1 > dep_max_x:
-            dep_max_x = bx1
-        if by1 > dep_max_y:
-            dep_max_y = by1
-        if bz1 > dep_max_z:
-            dep_max_z = bz1
+        max_dep_r_xy, max_dep_z = max(max_dep_r_xy, r_xy), max(max_dep_z, z_top)
+        dep_min_x, dep_min_y, dep_min_z = min(dep_min_x, bx0), min(dep_min_y, by0), min(dep_min_z, bz0)
+        dep_max_x, dep_max_y, dep_max_z = max(dep_max_x, bx1), max(dep_max_y, by1), max(dep_max_z, bz1)
 
     def _aabb_below_tip_plane(pos: Vector3, up: Vector3) -> bool:
         if max_dep_z == -math.inf:
@@ -331,54 +320,13 @@ def _collision_issues(
 
     for segment_index, (left, right) in enumerate(zip(toolpath.points, toolpath.points[1:])):
         _collision_checkpoint(checkpoint, segment_index)
-        # Segment-level exact convex-envelope fast-reject when no external obstacles exist:
-        # if both endpoints lie strictly outside the printed cylinder / above printed top Z
-        # with matching axis direction, every interpolated pose also lies outside.
-        if check_ipw and behind_tip and no_obstacles:
-            m_left = motion_points[segment_index]
-            m_right = motion_points[segment_index + 1]
-            la = m_left.nozzle_axis
-            ra = m_right.nozzle_axis
-            if max_dep_z == -math.inf:
-                checked += 1
-                _update_dep_bounds(_record_deposition(left, right, deposited, index, False))
-                continue
-            if (
-                abs(la[0]) <= 1.0e-6 and abs(la[1]) <= 1.0e-6 and la[2] <= -1.0 + 1.0e-6
-                and abs(ra[0]) <= 1.0e-6 and abs(ra[1]) <= 1.0e-6 and ra[2] <= -1.0 + 1.0e-6
-                and m_left.position[2] >= max_dep_z - 1.0e-6
-                and m_right.position[2] >= max_dep_z - 1.0e-6
-            ):
-                checked += 1
-                _update_dep_bounds(_record_deposition(left, right, deposited, index, False))
-                continue
-            if (
-                abs(la[0] - ra[0]) <= 1.0e-6
-                and abs(la[1] - ra[1]) <= 1.0e-6
-                and abs(la[2] - ra[2]) <= 1.0e-6
-            ):
-                up_const = (-la[0], -la[1], -la[2])
-                if _aabb_below_tip_plane(m_left.position, up_const) and _aabb_below_tip_plane(
-                    m_right.position, up_const
-                ):
-                    checked += 1
-                    _update_dep_bounds(_record_deposition(left, right, deposited, index, False))
-                    continue
-            if (
-                abs(la[2]) <= 1.0e-6 and abs(ra[2]) <= 1.0e-6
-                and (la[0] * ra[0] + la[1] * ra[1]) >= 0.0
-            ):
-                # For any chord between two points on/outside a circle of radius R
-                # with radial-outward axes, check conservative midpoint radial bound.
-                dot_l = -(m_left.position[0] * la[0] + m_left.position[1] * la[1])
-                dot_r = -(m_right.position[0] * ra[0] + m_right.position[1] * ra[1])
-                cos_half = math.sqrt(max(0.0, 0.5 * (1.0 + max(-1.0, min(1.0, la[0] * ra[0] + la[1] * ra[1])))))
-                # Allow <=0.01 mm chord sagitta on the active cylindrical layer while
-                # still catching any inward re-entry (which is >= layer_height ~0.2 mm).
-                if min(dot_l, dot_r) * cos_half >= max_dep_r_xy - 0.01:
-                    checked += 1
-                    _update_dep_bounds(_record_deposition(left, right, deposited, index, False))
-                    continue
+        if check_ipw and behind_tip and no_obstacles and _segment_ipw_fast_reject(
+            motion_points[segment_index], motion_points[segment_index + 1],
+            max_dep_z, max_dep_r_xy, _aabb_below_tip_plane,
+        ):
+            checked += 1
+            _update_dep_bounds(_record_deposition(left, right, deposited, index, False))
+            continue
         samples = _motion_samples(
             motion_points[segment_index], motion_points[segment_index + 1], nozzle, sample_error
         )
@@ -447,6 +395,45 @@ def _collision_issues(
             return issues, checked
         _update_dep_bounds(_record_deposition(left, right, deposited, index, False))
     return issues, checked
+
+
+def _is_vertical_down(axis: Vector3) -> bool:
+    return abs(axis[0]) <= 1.0e-6 and abs(axis[1]) <= 1.0e-6 and axis[2] <= -1.0 + 1.0e-6
+
+
+def _is_radial_clear(
+    m_left: ToolpathPoint, m_right: ToolpathPoint, max_dep_r_xy: float
+) -> bool:
+    la, ra = m_left.nozzle_axis, m_right.nozzle_axis
+    if abs(la[2]) > 1.0e-6 or abs(ra[2]) > 1.0e-6:
+        return False
+    dot_ax = la[0] * ra[0] + la[1] * ra[1]
+    if dot_ax < 0.0:
+        return False
+    dot_l = -(m_left.position[0] * la[0] + m_left.position[1] * la[1])
+    dot_r = -(m_right.position[0] * ra[0] + m_right.position[1] * ra[1])
+    cos_half = math.sqrt(max(0.0, 0.5 * (1.0 + max(-1.0, min(1.0, dot_ax)))))
+    return min(dot_l, dot_r) * cos_half >= max_dep_r_xy - 0.01
+
+
+def _segment_ipw_fast_reject(
+    m_left: ToolpathPoint,
+    m_right: ToolpathPoint,
+    max_dep_z: float,
+    max_dep_r_xy: float,
+    aabb_below: Callable[[Vector3, Vector3], bool],
+) -> bool:
+    if max_dep_z == -math.inf:
+        return True
+    la, ra = m_left.nozzle_axis, m_right.nozzle_axis
+    if _is_vertical_down(la) and _is_vertical_down(ra):
+        if m_left.position[2] >= max_dep_z - 1.0e-6 and m_right.position[2] >= max_dep_z - 1.0e-6:
+            return True
+    if max(abs(la[0] - ra[0]), abs(la[1] - ra[1]), abs(la[2] - ra[2])) <= 1.0e-6:
+        up_const = (-la[0], -la[1], -la[2])
+        if aabb_below(m_left.position, up_const) and aabb_below(m_right.position, up_const):
+            return True
+    return _is_radial_clear(m_left, m_right, max_dep_r_xy)
 
 
 def _nozzle_motion_points(toolpath, nozzle_toolpath):

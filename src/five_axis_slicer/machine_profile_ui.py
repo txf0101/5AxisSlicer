@@ -27,9 +27,16 @@ from .manufacturing.own_printer import OWN_AC_ID, own_ac_document
 
 
 def display_name(profile: MachineProfile, language: str) -> str:
+    from .i18n_catalog import base_ui_language
+
+    base = base_ui_language(language)
     if profile.profile_id == OWN_AC_ID:
-        return "自有 AC 五轴打印机" if language == "zh" else "Own AC FDM"
-    return profile.name
+        return "自有 AC 五轴打印机" if base == "zh" else "Own AC FDM"
+    raw = str(profile.name or "")
+    if " / " in raw:
+        zh_part, en_part = raw.split(" / ", 1)
+        return en_part.strip() if base == "en" else zh_part.strip()
+    return raw
 
 
 def read_machine(text: str) -> MachineProfile:

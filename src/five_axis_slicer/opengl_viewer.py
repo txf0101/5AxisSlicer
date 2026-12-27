@@ -108,6 +108,11 @@ from .models import (
     PickRequest,
     SelectionState,
 )
+from .opengl_prusaslicer import (
+    PrusaSlicerGpuRenderer,
+    draw_viewer_path_layer,
+    prusa_preview_endpoints,
+)
 from .viewer_common import (
     PickCallback,
     SelectionCallback,
@@ -212,8 +217,6 @@ class _Buffer:
     vbo: int = 0
     ibo: int = 0
     ibo_count: int = 0
-    ibo_lod: int = 0
-    ibo_lod_count: int = 0
     dirty: bool = True
 
     @property
@@ -268,6 +271,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         self._color_loc = -1
         self._mvp_loc = -1
         self._depth_bias_loc = -1
+        self._prusa, self._slicing_hud = PrusaSlicerGpuRenderer(), None
         self._buffers: dict[str, _Buffer] = {}
         self._body_triangles: dict[str, np.ndarray] = {}
         self._face_triangles: dict[str, np.ndarray] = {}
@@ -365,7 +369,11 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         self._refresh_grid_buffer()
         self.fit_view()
 
-    def load_gcode_preview(self, preview: GCodePreview) -> None:
+    def load_gcode_preview(
+        self, preview: GCodePreview, *, shared_prusa: PrusaSlicerGpuRenderer | None = None
+    ) -> None:
+        from .ux.slicing_result_hud import sync_viewer_slicing_hud
+
         self.gcode_preview = preview
         self.preview_settings = preview_settings_for(
             preview,
@@ -375,15 +383,17 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         )
         self._path_cache_key = None
         self._settle_timer.stop()
-        self._progress_dragging = self.quality_mode != "paper"
+        self._progress_dragging = False
+        stats = self._prusa.load_or_share(preview, shared_prusa)
         self.refresh_selection()
         self.refresh_path_preview()
-        if self._progress_dragging:
-            self._settle_timer.start(INITIAL_SOLID_SETTLE_MS)
+        sync_viewer_slicing_hud(self, stats)
         self._refresh_grid_buffer()
         self.fit_view()
 
     def clear_gcode_preview(self) -> None:
+        from .ux.slicing_result_hud import sync_viewer_slicing_hud
+
         self.gcode_preview = None
         self.preview_settings = PreviewSettings(render_backend=self.backend)
         self.visible_path_segment_count = 0
@@ -393,6 +403,8 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         self._settle_timer.stop()
         self._interaction_preview = False
         self._progress_dragging = False
+        self._prusa.clear()
+        sync_viewer_slicing_hud(self, None)
         for key in (
             "path_line",
             "path_solid",
@@ -494,6 +506,8 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         self.preview_settings.quality_mode = mode
         self.preview_settings.solid_rendering = expected_solid
         self._path_cache_key = None
+        if self._slicing_hud is not None:
+            self._slicing_hud.sync_solid_mode(expected_solid)
         if self.gcode_preview is not None:
             self.refresh_path_preview()
         else:
@@ -802,6 +816,15 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
     def refresh_path_preview(self) -> None:
         if self.gcode_preview is None:
             return
+        if (
+            self._prusa.has_data
+            and self.preview_settings.line_min is None
+            and self.preview_settings.line_max is None
+        ):
+            self._sync_prusa_path_state()
+            self._refresh_current_buffer()
+            self.update()
+            return
         state = self.progress_state()
         current_global_step = state.get("current_global_step")
         interactive = self._interaction_preview or self._progress_dragging
@@ -910,7 +933,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         was_progress_dragging = self._progress_dragging
         self._interaction_preview = False
         self._progress_dragging = False
-        if self.quality_mode == "paper" and not was_progress_dragging:
+        if self._prusa.has_data or (self.quality_mode == "paper" and not was_progress_dragging):
             self.update()
             return
         self.refresh_path_preview()
@@ -935,11 +958,15 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         self._color_loc = glGetAttribLocation(self._program, "color")
         self._mvp_loc = glGetUniformLocation(self._program, "mvp")
         self._depth_bias_loc = glGetUniformLocation(self._program, "depth_bias")
+        self._prusa.init_gl()
         for buffer in self._buffers.values():
             buffer.dirty = True
 
     def resizeGL(self, width: int, height: int) -> None:  # noqa: N802 - Qt API
         glViewport(0, 0, max(1, width), max(1, height))
+        if self._slicing_hud is not None and self._prusa.has_data:
+            self._slicing_hud.setVisible(self.width() >= 380)
+            self._slicing_hud.reposition()
         if self._build_surface is not None and self.model is None and self.gcode_preview is None:
             self.fit_view()
 
@@ -960,7 +987,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             return
         glUseProgram(self._program)
         scene_mvp = self._projection_matrix(width, height) @ self._view_matrix()
-        model_mvp = scene_mvp @ self._model_transform
+        model_mvp = scene_mvp @ self._prusa.workpiece_matrix() @ self._model_transform
         self._set_shader_mvp(scene_mvp)
         line_scale = max(
             0.5,
@@ -999,20 +1026,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
                     depth_bias=0.0010,
                 )
             self._set_shader_mvp(scene_mvp)
-        if self.path_render_mode == "opengl_paper_full_timeline":
-            draw_count += self._draw_buffer(
-                "path_paper",
-                line_width=0.70 * line_scale,
-                depth_bias=0.0010,
-            )
-        elif self.path_render_mode.startswith("opengl_solid"):
-            draw_count += self._draw_buffer("path_solid", line_width=1.0, depth_bias=0.0004)
-        else:
-            draw_count += self._draw_buffer(
-                "path_line",
-                line_width=2.4 * line_scale,
-                depth_bias=0.0004,
-            )
+        draw_count += draw_viewer_path_layer(self, scene_mvp, line_scale)
         draw_count += self._draw_buffer("pose", line_width=1.3 * line_scale, depth_bias=0.0008)
         draw_count += self._draw_buffer("current", line_width=4.5 * line_scale, depth_bias=0.0010)
         if self._start_end_visible:
@@ -1030,8 +1044,21 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
 
         if record_metrics:
             self._last_gpu_draw_count = draw_count
-            self._last_memory_bytes = sum(buffer.nbytes for buffer in self._buffers.values())
+            self._last_memory_bytes = self._prusa.nbytes + sum(
+                buffer.nbytes for buffer in self._buffers.values()
+            )
             self._frame_ms.append((time.perf_counter() - started) * 1000.0)
+
+    def _sync_prusa_path_state(self) -> None:
+        stats = self._prusa.stats
+        count = 0 if stats is None else stats.extrude_count
+        self.visible_path_segment_count = self.drawn_path_segment_count = count
+        self.path_render_mode = (
+            "opengl_paper_full_timeline" if self.quality_mode == "paper" else "opengl_solid"
+        )
+        endpoints = prusa_preview_endpoints(self.gcode_preview)
+        if endpoints is not None:
+            self._refresh_endpoint_buffers(*endpoints)
 
     def _view_left_click(self, pos: QPoint) -> None:
         hit = self._pick(pos)
@@ -1047,19 +1074,18 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             return
         self._settle_timer.stop()
         self._interaction_preview = True
-        if self.quality_mode == "paper" and not self._progress_dragging:
-            self.update()
-            return
+        if self._prusa.has_data or (self.quality_mode == "paper" and not self._progress_dragging):
+            return self.update()
         self.refresh_path_preview()
 
     def _view_interaction_finished(self) -> None:
         if self.gcode_preview is not None:
-            self._settle_timer.start(150)
+            self._settle_timer.start(120)
 
     def _view_zoom(self, factor: float, pos: QPoint) -> None:
-        if self.gcode_preview is not None and self.quality_mode == "paper":
+        if self.gcode_preview is not None:
             self._interaction_preview = True
-            self._settle_timer.start(150)
+            self._settle_timer.start(120)
         super()._view_zoom(factor, pos)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API
@@ -1707,7 +1733,6 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         old = self._buffers.get(key)
         vbo = 0 if old is None else old.vbo
         ibo = 0 if old is None else old.ibo
-        ibo_lod = 0 if old is None else old.ibo_lod
         self._buffers[key] = _Buffer(
             vertex_array,
             color_array,
@@ -1716,7 +1741,6 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             draw_counts=range_counts,
             vbo=vbo,
             ibo=ibo,
-            ibo_lod=ibo_lod,
             dirty=True,
         )
 
@@ -1735,7 +1759,6 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             # single GPU element buffer (GL_LINES) so every frame renders in
             # ONE draw call instead of 60k+ Python glDrawArrays calls.
             buffer.ibo_count = 0
-            buffer.ibo_lod_count = 0
             if (
                 buffer.primitive == GL_LINE_STRIP
                 and buffer.draw_starts is not None
@@ -1749,22 +1772,6 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
                     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer.ibo)
                     glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices, GL_STATIC_DRAW)
                     buffer.ibo_count = int(indices.size)
-                    # Build a one-time interactive LOD index buffer (~100k segments)
-                    # for silky 60fps orbit/zoom on million-segment paths.
-                    seg_count = int(indices.size // 2)
-                    if seg_count > 120_000:
-                        lod_stride = max(2, seg_count // 100_000)
-                        lod_indices = np.ascontiguousarray(
-                            indices.reshape((-1, 2))[::lod_stride].reshape(-1),
-                            dtype=np.uint32,
-                        )
-                        if buffer.ibo_lod == 0:
-                            buffer.ibo_lod = int(glGenBuffers(1))
-                        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer.ibo_lod)
-                        glBufferData(
-                            GL_ELEMENT_ARRAY_BUFFER, lod_indices.nbytes, lod_indices, GL_STATIC_DRAW
-                        )
-                        buffer.ibo_lod_count = int(lod_indices.size)
                     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
             buffer.dirty = False
         glBindBuffer(GL_ARRAY_BUFFER, buffer.vbo)
@@ -1774,16 +1781,11 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         glUniform1f(self._depth_bias_loc, float(depth_bias))
         glVertexAttribPointer(self._position_loc, 3, GL_FLOAT, False, stride, ctypes.c_void_p(0))
         glVertexAttribPointer(self._color_loc, 4, GL_FLOAT, False, stride, ctypes.c_void_p(3 * 4))
-        if buffer.primitive == GL_LINES:
-            glLineWidth(line_width)
-        elif buffer.primitive == GL_LINE_STRIP:
+        if buffer.primitive in (GL_LINES, GL_LINE_STRIP):
             glLineWidth(line_width)
         if buffer.ibo_count > 0:
-            use_lod = self._interaction_preview and buffer.ibo_lod_count > 0
-            target_ibo = buffer.ibo_lod if use_lod else buffer.ibo
-            target_cnt = buffer.ibo_lod_count if use_lod else buffer.ibo_count
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, target_ibo)
-            glDrawElements(GL_LINES, target_cnt, GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer.ibo)
+            glDrawElements(GL_LINES, buffer.ibo_count, GL_UNSIGNED_INT, ctypes.c_void_p(0))
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
         elif buffer.draw_starts is not None and buffer.draw_counts is not None:
             range_count = int(buffer.draw_starts.size)
@@ -1848,12 +1850,13 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         width = self.width() if width is None else int(width)
         height = self.height() if height is None else int(height)
         aspect = max(width, 1) / max(height, 1)
-        near = max(0.1, self._distance - self._radius * 1.6)
-        far = self._distance + self._radius * 2.5 + 20.0
+        clip_r = max(self._radius, self._prusa.machine.bounding_radius())
+        near, far = max(0.5, self._distance - clip_r * 1.8), self._distance + clip_r * 2.6 + 20.0
         return _perspective(math.radians(45.0), aspect, near, far)
 
     def close(self) -> bool:  # noqa: D102 - Qt API
         self.makeCurrent()
+        self._prusa.release_gl()
         for buffer in self._buffers.values():
             if getattr(buffer, "vbo", 0):
                 glDeleteBuffers(1, [buffer.vbo])
@@ -1861,9 +1864,6 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
             if getattr(buffer, "ibo", 0):
                 glDeleteBuffers(1, [buffer.ibo])
                 buffer.ibo = 0
-            if getattr(buffer, "ibo_lod", 0):
-                glDeleteBuffers(1, [buffer.ibo_lod])
-                buffer.ibo_lod = 0
         self.doneCurrent()
         return super().close()
 

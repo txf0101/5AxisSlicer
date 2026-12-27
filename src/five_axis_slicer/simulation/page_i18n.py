@@ -11,7 +11,9 @@ if TYPE_CHECKING:
 
 
 def retranslate_page(page: SimulationPage, language: str) -> None:
-    page.language = language if language in {"zh", "en"} else "zh"
+    from ..i18n_catalog import base_ui_language
+
+    page.language = base_ui_language(language)
     for control, key in (
         (page.page_title, "page_title"),
         (page.page_subtitle, "page_subtitle"),

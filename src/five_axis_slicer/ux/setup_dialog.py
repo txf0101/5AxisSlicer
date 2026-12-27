@@ -44,14 +44,15 @@ class QuickResourceSetupDialog(QDialog):
         language: str = "zh",
     ) -> None:
         super().__init__(parent)
-        self.kind = kind
-        self._language = language
-        self._profiles = list(profiles)
-        self.selected_profile: Any | None = None
-        self.open_advanced_requested = False
+        from ..i18n_catalog import apply_i18n_to_window, base_ui_language, normalize_language_code
+        self.kind, self._profiles = kind, list(profiles)
+        self._locale = normalize_language_code(language)
+        self._language = base_ui_language(self._locale)
+        is_en = self._language == "en"
+        self.selected_profile, self.open_advanced_requested = None, False
 
         zh, en = _TITLES.get(kind, (kind, kind))
-        self.setWindowTitle(en if language == "en" else zh)
+        self.setWindowTitle(en if is_en else zh)
         self.setMinimumSize(460, 340)
 
         root = QVBoxLayout(self)
@@ -60,7 +61,7 @@ class QuickResourceSetupDialog(QDialog):
 
         hint = QLabel(
             "Select a profile below and click Apply (the 3D workbench stays open)."
-            if language == "en"
+            if is_en
             else "在下方选择配置并点击“确定应用”，当前工作台与 3D 视图保持不动：",
             self,
         )
@@ -87,8 +88,10 @@ class QuickResourceSetupDialog(QDialog):
         self.details.setReadOnly(True)
         self.details.setMaximumHeight(96)
         root.addWidget(self.details, 1)
-        root.addLayout(self._build_button_row(language))
+        root.addLayout(self._build_button_row(self._language))
         self._update_details(self.list_widget.currentRow())
+        if self._locale not in {"zh", "en"}:
+            apply_i18n_to_window(self, self._locale)
 
     def _build_button_row(self, language: str) -> QHBoxLayout:
         buttons = QHBoxLayout()

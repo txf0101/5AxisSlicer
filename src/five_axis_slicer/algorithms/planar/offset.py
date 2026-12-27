@@ -17,6 +17,12 @@ from OCP.GeomAbs import GeomAbs_Arc
 from ...models import Vector3
 from ...step_topology import sample_edge_points
 from .._segment_pairs import nonadjacent_overlap_pairs
+from ._offset_fast import (
+    inset_region_multi as _inset_region_multi,
+    loops_intersect_sweepline,
+    make_polygon_wire,
+    offset_holed_face_fast,
+)
 from .region import PlanarRegion
 
 _GEOMETRY_TOLERANCE = 1.0e-7
@@ -209,35 +215,20 @@ def _offset_loops(
     return _offset_simple_face(face, distance_mm)
 
 
-def _offset_holed_face(face, distance_mm):
-    """Erode the exterior and subtract expanded voids explicitly.
+def inset_region_multi(
+    region: PlanarRegion, distances: tuple[float, ...]
+) -> list[tuple[tuple[PlanarRegion, ...] | None, tuple[str, str] | None]]:
+    """Compute multiple inward insets of *region*, reusing its prepared face and Voronoi solver."""
+    import sys
 
-    Offsetting all wires together can fail when opposing wavefronts meet in
-    a thin annulus. Boolean subtraction represents this genuine exhaustion.
-    Kernel failures from either individual boundary still propagate.
-    """
-    try:
-        exterior = cq.Face.makeFromWires(face.outerWire())
-        outer_loops, error = _offset_simple_face(exterior, distance_mm)
-        if error or not outer_loops:
-            return outer_loops, error
-        material = _faces_from_offset_loops(outer_loops)
-        for wire in face.innerWires():
-            hole = cq.Face.makeFromWires(_wire(_orient(_wire_loop(wire), True)))
-            expanded, error = _offset_simple_face(hole, -distance_mm)
-            if error:
-                return (), error
-            if not expanded:
-                return (), ("planar.offset_kernel_failed", "expanded void disappeared")
-            material = material.cut(_faces_from_offset_loops(expanded))
-            if not material.isValid():
-                return (), ("planar.offset_kernel_failed", "invalid eroded material face")
-        loops = tuple(_wire_loop(wire) for part in material.Faces() for wire in part.Wires())
-        if any(_self_intersects(loop) for loop in loops):
-            return (), ("planar.offset_output_self_intersection", "eroded boundary crosses itself")
-        return _normalise_output(loops), None
-    except Exception as error:
-        return (), ("planar.offset_kernel_failed", str(error))
+    return _inset_region_multi(region, distances, sys.modules[__name__])
+
+
+def _offset_holed_face(face, distance_mm):
+    """Erode the exterior and subtract expanded voids explicitly."""
+    import sys
+
+    return offset_holed_face_fast(face, distance_mm, sys.modules[__name__])
 
 
 def _faces_from_offset_loops(loops):
@@ -272,7 +263,7 @@ def _offset_simple_face(
 
 
 def _wire(loop: tuple[Vector3, ...]) -> cq.Wire:
-    return cq.Wire.makePolygon(loop[:-1], close=True)
+    return make_polygon_wire(loop)
 
 
 def _wire_loop(wire: cq.Wire) -> tuple[Vector3, ...]:
@@ -366,11 +357,7 @@ def _self_intersects(loop: tuple[Vector3, ...]) -> bool:
 
 
 def _loops_intersect(left: tuple[Vector3, ...], right: tuple[Vector3, ...]) -> bool:
-    return any(
-        _segments_intersect(a, b, c, d)
-        for a, b in zip(left, left[1:])
-        for c, d in zip(right, right[1:])
-    )
+    return loops_intersect_sweepline(left, right, _GEOMETRY_TOLERANCE, _segments_intersect)
 
 
 def _segments_intersect(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> bool:

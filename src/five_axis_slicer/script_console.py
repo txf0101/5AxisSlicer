@@ -343,8 +343,10 @@ class ScriptConsoleDock(QDockWidget):
         self._completion = provider
 
     def set_language(self, language: str) -> None:
+        from .i18n_catalog import base_ui_language
+
         default_status = self.status_label.text() in {value["ready"] for value in _TEXT.values()}
-        self._language = language if language in _TEXT else "zh"
+        self._language = base_ui_language(language)
         text = _TEXT[self._language]
         self.setWindowTitle(text["title"])
         for name, button in self._buttons.items():

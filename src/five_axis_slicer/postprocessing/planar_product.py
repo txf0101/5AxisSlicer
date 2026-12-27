@@ -674,29 +674,21 @@ def _postprocess_path(
 
 
 def _zigzag_geometry(model, operation, transform, cancelled):
-    parameters = operation.parameters
-    body = operation.geometry.body
+    from .infill_bridge import try_build_planar_feature_toolpath
+
+    parameters, body = operation.parameters, operation.geometry.body
     assert body is not None
     layers = slice_planar_layers(
-        model,
-        (body.object_id,),
-        first_layer_z_mm=parameters.first_layer_z_mm,
-        layer_height_mm=parameters.layer_height_mm,
-        last_layer_z_mm=parameters.last_layer_z_mm,
-        T_model_from_build=transform,
-        cancelled=cancelled,
+        model, (body.object_id,),
+        first_layer_z_mm=parameters.first_layer_z_mm, layer_height_mm=parameters.layer_height_mm,
+        last_layer_z_mm=parameters.last_layer_z_mm, T_model_from_build=transform, cancelled=cancelled,
     )
     _checkpoint(cancelled)
-    toolpath = generate_zigzag_toolpath(
-        operation.operation_id,
-        layers,
+    toolpath = try_build_planar_feature_toolpath(operation, layers) or generate_zigzag_toolpath(
+        operation.operation_id, layers,
         ZigzagParameters(
-            parameters.line_spacing_mm,
-            parameters.bead_width_mm,
-            parameters.layer_height_mm,
-            parameters.feedrate_mm_min,
-            parameters.travel_feedrate_mm_min,
-            parameters.retract_length_mm,
+            parameters.line_spacing_mm, parameters.bead_width_mm, parameters.layer_height_mm,
+            parameters.feedrate_mm_min, parameters.travel_feedrate_mm_min, parameters.retract_length_mm,
         ),
     )
     return layers, toolpath
