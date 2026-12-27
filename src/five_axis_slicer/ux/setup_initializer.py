@@ -53,12 +53,21 @@ def _calibrated_machine(profile: Any) -> Any:
     return replace(profile, reference_only=False) if hasattr(profile, "reference_only") else profile
 
 
+def _safe_current_machine(controller: Any) -> Any | None:
+    if not hasattr(controller, "machine_profile"):
+        return None
+    try:
+        return controller.machine_profile()
+    except ValueError:
+        return None
+
+
 def ensure_default_hardware(controller: Any) -> None:
     """Ensure Machine, complete Nozzle (with R-Z envelope), and reviewed Material are VALID.
     确保机床、带合法长度与包络的默认喷嘴、已确认的默认材料全部处于真实 VALID 状态。
     """
     states = controller.validation_report().node_states
-    cur_machine = controller.machine_profile() if hasattr(controller, "machine_profile") else None
+    cur_machine = _safe_current_machine(controller)
     if states.get(MACHINE_NODE) != NodeState.VALID or getattr(cur_machine, "reference_only", False):
         if cur_machine is not None and getattr(cur_machine, "reference_only", False):
             controller.select_machine(_calibrated_machine(cur_machine))

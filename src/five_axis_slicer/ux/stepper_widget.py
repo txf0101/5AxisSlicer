@@ -38,7 +38,7 @@ from .step5_handoff import (
 )
 
 _CHEVRON_COLORS = {
-    "done": ("#EDF5F2", "#DCECE6", "#14634C", True),
+    "done": ("#F2F3F5", "#E8F3F5", "#111418", False),
     "missing": ("#FBEEEC", "#F6DCD7", "#B83D24", True),
     "default": ("#F0F1F3", "#E8F3F5", "#111418", False),
     "optional": ("#F4F5F7", "#E8F3F5", "#4E555E", False),
@@ -232,7 +232,7 @@ class WorkflowStepperBar(QFrame):
             if btn is None:
                 continue
             badge = snap.badge_en if is_en else snap.badge_zh
-            btn.setText(f"{titles[snap.key]}  {badge}")
+            btn.setText(f"{titles[snap.key]}  {badge}" if badge else titles[snap.key])
             btn.setToolTip(snap.tip_en if is_en else snap.tip_zh)
             btn.set_step_state(snap.state, active=(snap.key == active_key))
             btn.updateGeometry()
@@ -397,13 +397,13 @@ def _build_step_snapshots(
     first_error: str | None,
 ) -> tuple[StepSnapshot, ...]:
     if has_result:
-        slice_snap = StepSnapshot("slice", "done", "✓ 已生成", "✓ Ready", "刀路已生成并通过检查", "Toolpath ready")
+        slice_snap = StepSnapshot("slice", "done", "✓", "✓", "刀路已生成并通过检查", "Toolpath ready")
     elif first_error:
         slice_snap = StepSnapshot("slice", "missing", "✕ 待处理", "✕ Issue", "切片校验发现问题，请看下方提示", "Issue found")
     else:
-        slice_snap = StepSnapshot("slice", "optional", "○ 待切片", "○ Pending", "选择切片策略、点选几何并生成刀路", "Configure & slice")
+        slice_snap = StepSnapshot("slice", "optional", "", "", "选择切片策略、点选几何并生成刀路", "Configure & slice")
 
-    cs_fail = ("missing", "✕ 必做", "✕ Required", "请确认模型基准原点与转台装夹") if has_model else ("optional", "○ 待导入", "○ Pending", "导入模型后自动对齐底面中心")
+    cs_fail = ("missing", "✕ 必做", "✕ Required", "请确认模型基准原点与转台装夹") if has_model else ("optional", "", "", "导入模型后自动对齐底面中心")
     return (
         _step(
             "model", has_model and part_ok,
@@ -412,19 +412,19 @@ def _build_step_snapshots(
         ),
         _step(
             "hardware", hw_ok,
-            ("done", "✓ 已就绪", "✓ Ready", "机床、喷嘴与耗材已有效配置"),
+            ("done", "✓", "✓", "机床、喷嘴与耗材已有效配置"),
             ("missing", "✕ 待配置", "✕ Setup", "第 2 步：请确认机床、喷嘴与耗材"),
         ),
         _step(
             "coords", cs_ok,
-            ("done", "✓ 已就绪", "✓ Ready", "模型坐标系与转台装夹已有效对齐"),
+            ("done", "✓", "✓", "模型坐标系与转台装夹已有效对齐"),
             cs_fail,
         ),
         slice_snap,
         _step(
             "export", has_export,
-            ("done", "✓ 可导出", "✓ Ready", "可逐层预览刀路、运行碰撞仿真并导出 G-code"),
-            ("optional", "○ 待导出", "○ Pending", "切片完成后在此仿真并导出 G-code"),
+            ("done", "✓", "✓", "可逐层预览刀路、运行碰撞仿真并导出 G-code"),
+            ("optional", "", "", "切片完成后在此仿真并导出 G-code"),
         ),
     )
 

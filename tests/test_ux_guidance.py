@@ -180,9 +180,9 @@ def test_real_mainwindow_five_step_linear_workflow_and_switch():
         assert window.model is model
         assert stepper._banner.isHidden()
 
-        # Click Step 5 chevron -> Export / Preview page
+        # Click Step 5 chevron -> Unified Step 5 Simulation & Export page
         stepper._buttons["export"].click()
-        assert window.stack.currentWidget() is window.result_page
+        assert window.stack.currentWidget() is getattr(window, "step5_sim_page", window.result_page)
     finally:
         window.close()
 

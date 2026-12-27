@@ -23,6 +23,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from .hub_blades_picker import install_full_row_check_toggle
+
 from ..manufacturing.rotary_parameters import RotaryGeometrySelection
 from ..rotary_operation_service import bind_rotary_geometry_references
 
@@ -433,9 +435,8 @@ class RotaryGeometryPickerWidget(QGroupBox):
         axis_row = QHBoxLayout()
         self.axis_preset_label = QLabel("回转轴预设:", self)
         self.axis_preset_combo = QComboBox(self)
-        self.axis_preset_combo.addItem("Z 轴回转", "Z")
-        self.axis_preset_combo.addItem("X 轴回转", "X")
-        self.axis_preset_combo.addItem("Y 轴回转", "Y")
+        for lbl, ax in (("Z 轴回转", "Z"), ("X 轴回转", "X"), ("Y 轴回转", "Y")):
+            self.axis_preset_combo.addItem(lbl, ax)
         self.axis_preset_combo.currentIndexChanged.connect(self._on_axis_preset_changed)
         self.origin_label = QLabel("原点: (0, 0, 0)", self)
         axis_row.addWidget(self.axis_preset_label)
@@ -452,6 +453,7 @@ class RotaryGeometryPickerWidget(QGroupBox):
         self.feature_list.currentItemChanged.connect(self._highlight_feature_item)
         self.feature_list.itemClicked.connect(self._highlight_feature_item)
         self.feature_list.itemEntered.connect(self._highlight_feature_item)
+        install_full_row_check_toggle(self.feature_list)
         lay.addWidget(self.feature_list)
 
         self.status_label = QLabel("导入模型后点上方【自动识别】即可完成回转基体与轴选区。", self)

@@ -365,11 +365,13 @@ def _override_joint(
     c_limits_deg: tuple[float | None, float | None] = (-360.0, 360.0),
 ) -> JointSpec:
     if j.joint_id == "X":
-        return replace(j, soft_limit_max=float(tx), max_velocity=float(vel))
+        hx = 0.5 * float(tx)
+        return replace(j, soft_limit_min=-hx, soft_limit_max=hx, max_velocity=float(vel))
     if j.joint_id == "Y":
-        return replace(j, soft_limit_max=float(ty), max_velocity=float(vel))
+        hy = 0.5 * float(ty)
+        return replace(j, soft_limit_min=-hy, soft_limit_max=hy, max_velocity=float(vel))
     if j.joint_id == "Z":
-        return replace(j, soft_limit_max=float(tz))
+        return replace(j, soft_limit_min=-40.0, soft_limit_max=float(tz))
     if j.joint_id == tilt_id:
         return replace(
             j, soft_limit_min=math.radians(float(t_lo)), soft_limit_max=math.radians(float(t_hi))
@@ -384,6 +386,22 @@ def _override_joint(
     return j
 
 
+def _build_custom_robot_profile(
+    rid: str, name: str, travels: tuple[float, float, float], table_diameter_mm: float
+) -> MachineProfile:
+    from .machine_catalog import robotic_arm_6axis_profile
+
+    reach_scale = max(0.75, min(2.2, max(travels[0], travels[1]) / 320.0))
+    return robotic_arm_6axis_profile(
+        profile_id=rid,
+        name=name,
+        bed_diameter_mm=float(table_diameter_mm),
+        base_x_mm=-420.0 * reach_scale,
+        l2_mm=360.0 * reach_scale,
+        d4_mm=340.0 * reach_scale,
+    )
+
+
 def _build_custom_machine_profile(
     rid: str,
     name: str,
@@ -394,6 +412,8 @@ def _build_custom_machine_profile(
     max_speed_mm_s: float,
     c_limits_deg: tuple[float | None, float | None] = (-360.0, 360.0),
 ) -> MachineProfile:
+    if architecture == "robotic_arm_6axis":
+        return _build_custom_robot_profile(rid, name, travels, table_diameter_mm)
     from .machine_catalog import corexy_ac_profile, head_table_bc_profile, i3_ac_profile
 
     template = {"head_table_bc": head_table_bc_profile, "i3_ac": i3_ac_profile}.get(
@@ -407,28 +427,14 @@ def _build_custom_machine_profile(
         for j in template.joints
     )
     plate = BuildSurface(
-        f"{_slug(rid)}_plate",
-        f"{name} plate",
-        "circle",
-        diameter_mm=float(table_diameter_mm),
-        thickness_mm=8.0,
+        f"{_slug(rid)}_plate", f"{name} plate", "circle",
+        diameter_mm=float(table_diameter_mm), thickness_mm=8.0,
     )
-    datum = MountDatum(
-        "build_plate_mount", "Rotary center", "c_table", build_surface_id=plate.surface_id
-    )
+    datum = MountDatum("build_plate_mount", "Rotary center", "c_table", build_surface_id=plate.surface_id)
     return MachineProfile(
-        rid,
-        name,
-        1,
-        joints,
-        (datum,),
-        (plate,),
-        template.root_link_id,
-        template.tool_link_id,
-        template.workpiece_link_id,
-        reference_only=False,
-        manufacturer="Custom",
-        model=f"Custom {architecture}",
+        rid, name, 1, joints, (datum,), (plate,),
+        template.root_link_id, template.tool_link_id, template.workpiece_link_id,
+        reference_only=False, manufacturer="Custom", model=f"Custom {architecture}",
         source_uri=f"user://machine/{_slug(rid)}",
     ).validate()
 
@@ -469,14 +475,26 @@ def save_custom_machine(
     return profile
 
 
-def _joint_max_or(jm: Any, jid: str, default: float) -> float:
+def _joint_span_or(jm: Any, jid: str, default: float) -> float:
     j = jm.get(jid)
-    return float(j.soft_limit_max) if (j is not None and j.soft_limit_max is not None) else default
+    if j is None or j.soft_limit_max is None:
+        return default
+    hi = float(j.soft_limit_max)
+    lo = float(j.soft_limit_min) if j.soft_limit_min is not None else 0.0
+    if jid in ("X", "Y") and lo < 0.0:
+        return hi - lo
+    return hi
 
 
 def _tilt_limits_deg(jm: Any, arch: str) -> tuple[float, float]:
+    if arch == "robotic_arm_6axis" and "J5" in jm:
+        j = jm["J5"]
+        return (
+            math.degrees(float(j.soft_limit_min)) if j.soft_limit_min is not None else -135.0,
+            math.degrees(float(j.soft_limit_max)) if j.soft_limit_max is not None else 135.0,
+        )
     tid = "B" if (arch == "head_table_bc" and "B" in jm) else "A"
-    lo, hi = (-60.0, 60.0) if arch == "head_table_bc" else (-105.0, 105.0)
+    lo, hi = (-95.0, 95.0) if arch == "head_table_bc" else (-105.0, 105.0)
     j = jm.get(tid)
     if j is None:
         return lo, hi
@@ -491,7 +509,7 @@ def machine_c_limits_deg(
 ) -> tuple[float | None, float | None]:
     """Return C-axis soft limits in degrees, or ``(None, None)`` for slip-ring unlimited C."""
     jm = profile.joint_map if profile is not None else {}
-    j = jm.get("C")
+    j = jm.get("C") or jm.get("J6")
     if j is None:
         return -360.0, 360.0
     if j.soft_limit_min is None and j.soft_limit_max is None:
@@ -507,14 +525,17 @@ def machine_summary_tuple(
     """Extract editable machine parameters ``(arch, tx, ty, tz, diam, tilt_lo, tilt_hi, max_vel)``."""
     arch = infer_machine_architecture(profile)
     jm = profile.joint_map if profile is not None else {}
-    tx = _joint_max_or(jm, "X", 300.0)
-    ty = _joint_max_or(jm, "Y", 300.0)
-    tz = _joint_max_or(jm, "Z", 300.0)
+    surfaces = getattr(profile, "build_surfaces", ()) if profile is not None else ()
+    diam = float(getattr(surfaces[0], "diameter_mm", None) or 220.0) if surfaces else 220.0
+    if arch == "robotic_arm_6axis":
+        t_lo, t_hi = _tilt_limits_deg(jm, arch)
+        return arch, diam, diam, 350.0, diam, t_lo, t_hi, 250.0
+    tx = _joint_span_or(jm, "X", 300.0)
+    ty = _joint_span_or(jm, "Y", 300.0)
+    tz = _joint_span_or(jm, "Z", 300.0)
     t_lo, t_hi = _tilt_limits_deg(jm, arch)
     jx = jm.get("X")
     vel = float(jx.max_velocity or 180.0) if jx is not None else 180.0
-    surfaces = getattr(profile, "build_surfaces", ()) if profile is not None else ()
-    diam = float(getattr(surfaces[0], "diameter_mm", None) or 220.0) if surfaces else 220.0
     return arch, tx, ty, tz, diam, t_lo, t_hi, vel
 
 

@@ -729,6 +729,7 @@ def preview_from_generated_toolpath(
     toolpath: Any,
     *,
     source_from_build: Any | None = None,
+    trajectory: Any | None = None,
 ) -> GCodePreview:
     """Show a generated path in the same frame as its source CAD model.
 
@@ -740,7 +741,12 @@ def preview_from_generated_toolpath(
     raw_points = getattr(toolpath, "points", ())
     n_pts = len(raw_points)
     if n_pts > 2_000:
-        return cast(GCodePreview, fast_preview_from_generated_toolpath(toolpath, source_from_build))
+        pre = cast(GCodePreview, fast_preview_from_generated_toolpath(toolpath, source_from_build))
+        if trajectory is not None:
+            from .manufacturing.preview_multi_arch import apply_trajectory_rotary_to_preview
+
+            apply_trajectory_rotary_to_preview(pre, trajectory)
+        return pre
 
     segments = toolpath.to_preview_segments()
     if source_from_build is not None:
@@ -763,14 +769,12 @@ def preview_from_generated_toolpath(
                 seg.rotary_start = {"A": float(rot_s[idx, 0]), "C": float(rot_s[idx, 2])}
                 seg.rotary_end = {"A": float(rot_e[idx, 0]), "C": float(rot_e[idx, 2])}
     points = (point for segment in segments for point in (segment.start, segment.end))
-    low = [math.inf, math.inf, math.inf]
-    high = [-math.inf, -math.inf, -math.inf]
+    low, high = [math.inf] * 3, [-math.inf] * 3
     for point in points:
         for axis in range(3):
-            low[axis] = min(low[axis], point[axis])
-            high[axis] = max(high[axis], point[axis])
+            low[axis], high[axis] = min(low[axis], point[axis]), max(high[axis], point[axis])
     seg_layers = [segment.layer for segment in segments]
-    return GCodePreview(
+    pre = GCodePreview(
         source_path=Path(f"<generated:{toolpath.operation_id}>"),
         segments=segments,
         total_segment_count=len(segments),
@@ -784,6 +788,11 @@ def preview_from_generated_toolpath(
             "source" if source_from_build is not None else toolpath.coordinate_frame
         ),
     )
+    if trajectory is not None:
+        from .manufacturing.preview_multi_arch import apply_trajectory_rotary_to_preview
+
+        apply_trajectory_rotary_to_preview(pre, trajectory)
+    return pre
 
 
 def load_gcode(

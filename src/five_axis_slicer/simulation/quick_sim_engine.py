@@ -155,11 +155,36 @@ def _extract_motion_arrays(preview: GCodePreview) -> _MotionArrays:
     return _extract_from_sequence(preview.timeline if preview.timeline else preview.segments)
 
 
-def _part_nozzle_axes(a_deg: np.ndarray, c_deg: np.ndarray) -> np.ndarray:
-    """Compute unit upward tool axis ``up_part`` (tip -> hotend) via Rz(-C) @ Rx(-A) @ [0, 0, +1].
+def _part_nozzle_axes(
+    a_deg: np.ndarray,
+    c_deg: np.ndarray,
+    architecture: str = "corexy_ac",
+    b_deg: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute unit upward tool axis ``up_part`` (tip -> hotend) per machine architecture.
 
-    Matches ``fixed_machine_nozzle_axis = (0, 0, -1)``: when A=0°, C=0°, ``up_part = (0, 0, +1)``.
+    At vertical zero pose, ``up_part = (0, 0, +1)``.
+    - AC trunnion (``corexy_ac`` / ``i3_ac`` / ``own_ac``): ``Rz(-C) @ Rx(-A) @ [0, 0, 1]``
+    - BC head-table (``head_table_bc``): ``Rz(-C) @ Ry(B) @ [0, 0, 1]``
+    - 6-axis robot (``robotic_arm_6axis``): ZYX RPY ``Rz(C) @ Ry(B) @ Rx(A) @ [0, 0, 1]``
     """
+    if architecture == "head_table_bc":
+        br = np.deg2rad(a_deg)
+        cr = np.deg2rad(c_deg)
+        sb, cb = np.sin(br), np.cos(br)
+        sc, cc = np.sin(cr), np.cos(cr)
+        return np.ascontiguousarray(np.column_stack((sb * cc, -sb * sc, cb)), dtype=np.float64)
+    if architecture == "robotic_arm_6axis":
+        ar = np.deg2rad(a_deg)
+        br = np.deg2rad(b_deg if b_deg is not None else np.zeros_like(a_deg))
+        cr = np.deg2rad(c_deg)
+        ca, sa = np.cos(ar), np.sin(ar)
+        cb, sb = np.cos(br), np.sin(br)
+        cc, sc = np.cos(cr), np.sin(cr)
+        ux = cc * sb * ca + sc * sa
+        uy = sc * sb * ca - cc * sa
+        uz = cb * ca
+        return np.ascontiguousarray(np.column_stack((ux, uy, uz)), dtype=np.float64)
     ar = np.deg2rad(a_deg)
     cr = np.deg2rad(c_deg)
     sa, ca = np.sin(ar), np.cos(ar)
@@ -167,7 +192,7 @@ def _part_nozzle_axes(a_deg: np.ndarray, c_deg: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.column_stack((sa * sc, sa * cc, ca)), dtype=np.float64)
 
 
-def _check_singularities(m: _MotionArrays) -> tuple[list[SimIssue], set[int]]:
+def _check_singularities(m: _MotionArrays, architecture: str = "corexy_ac") -> tuple[list[SimIssue], set[int]]:
     issues: list[SimIssue] = []
     alerts: set[int] = set()
     if m.n < 2:
@@ -176,28 +201,41 @@ def _check_singularities(m: _MotionArrays) -> tuple[list[SimIssue], set[int]]:
     dc = np.abs(np.diff(m.c_deg))
     a_mid = 0.5 * (np.abs(m.a_deg[:-1]) + np.abs(m.a_deg[1:]))
     ds = np.linalg.norm(m.ends[1:] - m.starts[1:], axis=1)
-    active_move = (m.is_dep[1:] != 0) | (ds > 1.0e-4)
-    pole_flip = (a_mid <= 6.0) & (dc >= 30.0) & active_move
-    sing_mask = pole_flip | ((dc >= 45.0) & (ds > 1.0e-4)) | ((da >= 30.0) & (ds > 1.0e-4))
+    is_dep_move = m.is_dep[1:] != 0
+    # During deposition, pole flips & rotary jumps leave surface blemishes or stall axes.
+    pole_flip = (a_mid <= 6.0) & (dc >= 30.0) & is_dep_move
+    dep_jump = ((dc >= 45.0) | (da >= 30.0)) & is_dep_move & (ds > 1.0e-4)
+    # During air travel, only flag large unsubdivided single-chord rotary sweeps.
+    air_jump = (~is_dep_move) & ((dc >= 65.0) | (da >= 45.0)) & (ds > 1.0e-4)
+    sing_mask = pole_flip | dep_jump | air_jump
+    ax_lbl = "B" if architecture == "head_table_bc" else "A"
     last = -20
     for idx in np.flatnonzero(sing_mask):
         step = int(idx) + 1
         alerts.add(step)
-        if step - last < 8 and len(issues) >= 12:
+        if step - last < 8 and len(issues) >= 16:
             continue
         last = step
         is_pole = bool(pole_flip[idx])
+        is_air = bool(air_jump[idx])
+        if is_pole:
+            t_zh, t_en, sev = "奇异点 / C 轴翻转", "Pole Singularity / C-Flip", "error" if dc[idx] >= 70.0 else "warning"
+        elif is_air:
+            t_zh, t_en, sev = "空移旋转跨步过大", "Large Air-Travel Rotary Sweep", "warning"
+        else:
+            t_zh, t_en = "旋转姿态突变", "Rotary Attitude Jump"
+            sev = "error" if (dc[idx] >= 70.0 or da[idx] >= 45.0) else "warning"
         issues.append(
             SimIssue(
                 step_index=step,
                 line_number=int(m.lines[step]),
                 layer=int(m.layers[step]),
                 kind="singularity",
-                severity="error" if (dc[idx] >= 70.0 or da[idx] >= 45.0) else "warning",
-                title_zh="奇异点 / C 轴翻转" if is_pole else "旋转姿态突变",
-                title_en="Pole Singularity / C-Flip" if is_pole else "Rotary Attitude Jump",
-                detail_zh=f"A={m.a_deg[step]:.1f}°, ΔA={da[idx]:.1f}°, ΔC={dc[idx]:.1f}°",
-                detail_en=f"A={m.a_deg[step]:.1f}°, dA={da[idx]:.1f}°, dC={dc[idx]:.1f}°",
+                severity=sev,
+                title_zh=t_zh,
+                title_en=t_en,
+                detail_zh=f"{ax_lbl}={m.a_deg[step]:.1f}°, Δ{ax_lbl}={da[idx]:.1f}°, ΔC={dc[idx]:.1f}°",
+                detail_en=f"{ax_lbl}={m.a_deg[step]:.1f}°, d{ax_lbl}={da[idx]:.1f}°, dC={dc[idx]:.1f}°",
                 tcp_xyz=(float(m.ends[step, 0]), float(m.ends[step, 1]), float(m.ends[step, 2])),
                 a_deg=float(m.a_deg[step]),
                 c_deg=float(m.c_deg[step]),
@@ -300,8 +338,17 @@ def _check_singularities_and_limits(
     m: _MotionArrays,
     machine_profile: Any | None,
     architecture: str = "corexy_ac",
+    up_axes: np.ndarray | None = None,
+    nozzle_length_mm: float = 12.5,
 ) -> tuple[list[SimIssue], list[SimIssue], set[int]]:
-    sing_issues, a1 = _check_singularities(m)
+    if architecture == "robotic_arm_6axis" and up_axes is not None:
+        from .robot_arm_sim_check import check_robot_arm_motion
+
+        return check_robot_arm_motion(
+            m.ends, up_axes, m.is_dep, m.layers, m.lines,
+            machine_profile, SimIssue, tool_length_mm=nozzle_length_mm,
+        )
+    sing_issues, a1 = _check_singularities(m, architecture)
     limit_issues, a2 = _check_axis_limits(m, machine_profile, architecture)
     return sing_issues, limit_issues, a1 | a2
 
@@ -311,9 +358,12 @@ def _nozzle_profile_array(nozzle_profile: Any | None) -> np.ndarray:
     if not pts or len(pts) < 2:
         pts = _DEFAULT_NOZZLE_RZ
     z_min = min(float(z) for _, z in pts)
-    return np.ascontiguousarray(
-        [(max(0.0, float(r)), float(z) - z_min) for r, z in pts], dtype=np.float64
-    )
+    arr = [(max(0.0, float(r)), float(z) - z_min) for r, z in pts]
+    noz_top = max(z for _, z in arr)
+    # Include conservative heater-block clearance collar above nozzle cone.
+    arr.append((8.5, noz_top + 2.0))
+    arr.append((9.5, noz_top + 11.0))
+    return np.ascontiguousarray(arr, dtype=np.float64)
 
 
 def _check_table_collisions(
@@ -370,6 +420,25 @@ def _check_table_collisions(
     return issues, alerts
 
 
+def _select_ipw_indices(m: _MotionArrays) -> tuple[np.ndarray, float]:
+    """Select segment indices preserving all travel moves & layer transitions without secant chords."""
+    if m.n <= 250_000:
+        return np.arange(m.n, dtype=np.int64), 0.25
+    stride = max(1, m.n // 16_000)
+    keep = np.zeros(m.n, dtype=bool)
+    keep[::stride] = True
+    keep[0] = True
+    keep[-1] = True
+    keep |= m.is_dep == 0
+    layer_chg = np.flatnonzero(m.layers[1:] != m.layers[:-1])
+    keep[layer_chg] = True
+    keep[layer_chg + 1] = True
+    idx_arr = np.flatnonzero(keep)
+    if idx_arr.size > 40_000:
+        idx_arr = idx_arr[np.linspace(0, idx_arr.size - 1, 40_000, dtype=np.int64)]
+    return idx_arr, 0.5
+
+
 def _check_ipw_collisions(
     m: _MotionArrays, axes: np.ndarray, nozzle_rz: np.ndarray, is_cancelled: CancelFn | None
 ) -> tuple[list[SimIssue], set[int]]:
@@ -383,51 +452,39 @@ def _check_ipw_collisions(
         if is_cancelled is not None and is_cancelled():
             raise QuickSimCancelled("Simulation cancelled")
 
-    stride = max(1, m.n // 8_000)
-    sub_pos = np.ascontiguousarray(m.ends[::stride], dtype=np.float64)
-    sub_axes = np.ascontiguousarray(axes[::stride], dtype=np.float64)
-    sample_err = 0.6 if stride > 1 else 0.15
+    # Negate upward axes: native_ipw_collisions expects downward extrusion vector.
+    down_axes = np.ascontiguousarray(-axes, dtype=np.float64)
+    idx_arr, sample_err = _select_ipw_indices(m)
+    sub_starts = np.ascontiguousarray(m.starts[idx_arr], dtype=np.float64)
+    sub_ends = np.ascontiguousarray(m.ends[idx_arr], dtype=np.float64)
+    sub_axes = np.ascontiguousarray(down_axes[idx_arr], dtype=np.float64)
     native_out = native_ipw_collisions(
-        sub_pos,
-        sub_axes,
-        sub_pos,
-        sub_axes,
-        np.ascontiguousarray(m.is_dep[::stride], dtype=np.uint8),
-        np.ascontiguousarray(m.bead_rad[::stride], dtype=np.float64),
+        sub_starts, sub_axes, sub_ends, sub_axes,
+        np.ascontiguousarray(m.is_dep[idx_arr], dtype=np.uint8),
+        np.ascontiguousarray(m.bead_rad[idx_arr], dtype=np.float64),
         np.ascontiguousarray(upper, dtype=np.float64),
-        np.empty((0, 6), dtype=np.float64),
-        np.empty((0,), dtype=np.uint8),
-        sample_err,
-        True,
-        False,
-        _ckpt,
+        np.empty((0, 6), dtype=np.float64), np.empty((0,), dtype=np.uint8),
+        sample_err, True, False, _ckpt,
     )
     if native_out is None:
         return issues, alerts
     last_ipw = -20
     for _kind, right_idx, target_idx, _seg_idx in native_out[1]:
-        step = min(m.n - 1, int(right_idx) * stride)
+        step = int(idx_arr[min(int(right_idx), len(idx_arr) - 1)])
         alerts.add(step)
         if step - last_ipw < 12:
             continue
         last_ipw = step
-        hit_step = min(m.n - 1, int(target_idx) * stride)
-        issues.append(
-            SimIssue(
-                step_index=step,
-                line_number=int(m.lines[step]),
-                layer=int(m.layers[step]),
-                kind="collision",
-                severity="error",
-                title_zh="喷嘴与已沉积层干涉",
-                title_en="Nozzle-Material Collision",
-                detail_zh=f"喷嘴锥体撞击第 {int(m.layers[hit_step])} 层已打印料条",
-                detail_en=f"Nozzle cone interferes with deposited bead on layer {int(m.layers[hit_step])}",
-                tcp_xyz=(float(m.ends[step, 0]), float(m.ends[step, 1]), float(m.ends[step, 2])),
-                a_deg=float(m.a_deg[step]),
-                c_deg=float(m.c_deg[step]),
-            )
-        )
+        hit_step = int(idx_arr[min(int(target_idx), len(idx_arr) - 1)])
+        issues.append(SimIssue(
+            step_index=step, line_number=int(m.lines[step]), layer=int(m.layers[step]),
+            kind="collision", severity="error",
+            title_zh="喷嘴与已沉积层干涉", title_en="Nozzle-Material Collision",
+            detail_zh=f"喷嘴锥体撞击第 {int(m.layers[hit_step])} 层已打印料条",
+            detail_en=f"Nozzle cone interferes with deposited bead on layer {int(m.layers[hit_step])}",
+            tcp_xyz=(float(m.ends[step, 0]), float(m.ends[step, 1]), float(m.ends[step, 2])),
+            a_deg=float(m.a_deg[step]), c_deg=float(m.c_deg[step]),
+        ))
     return issues, alerts
 
 
@@ -452,7 +509,11 @@ def _make_sim_report(
     alerts: set[int],
     elapsed_s: float,
 ) -> QuickSimReport:
-    all_issues = sorted((*sing_issues, *limit_issues, *coll_issues), key=lambda it: it.step_index)
+    # Balanced per-category quota so early collisions never starve singularities or limits.
+    balanced = sorted(
+        (*coll_issues[:90], *sing_issues[:70], *limit_issues[:60]),
+        key=lambda it: it.step_index,
+    )
     has_err = bool(coll_issues or limit_issues or any(i.severity == "error" for i in sing_issues))
     status = "fail" if has_err else ("warning" if sing_issues else "pass")
     return QuickSimReport(
@@ -460,7 +521,7 @@ def _make_sim_report(
         singularity_count=len(sing_issues),
         limit_count=len(limit_issues),
         collision_count=len(coll_issues),
-        issues=tuple(all_issues[:200]),
+        issues=tuple(balanced),
         alert_steps=frozenset(alerts),
         elapsed_s=elapsed_s,
         status=status,
@@ -478,7 +539,7 @@ def run_quick_simulation(
     progress: ProgressFn | None = None,
     is_cancelled: CancelFn | None = None,
 ) -> QuickSimReport:
-    """Run full 5-axis singularity, limit, and nozzle collision checks on *preview*."""
+    """Run full 5-axis/6-axis singularity, limit, and nozzle collision checks on *preview*."""
     started = time.perf_counter()
 
     def _emit(pct: int, msg: str) -> None:
@@ -491,23 +552,20 @@ def run_quick_simulation(
     motion = _extract_motion_arrays(preview)
     if motion.n == 0:
         return QuickSimReport(
-            0,
-            0,
-            0,
-            0,
-            (),
-            frozenset(),
-            time.perf_counter() - started,
-            "pass",
-            (0.0, 0.0),
-            (0.0, 0.0),
+            0, 0, 0, 0, (), frozenset(), time.perf_counter() - started, "pass", (0.0, 0.0), (0.0, 0.0)
         )
+    b_col: np.ndarray | None = None
+    if architecture == "robotic_arm_6axis" and preview.timeline_arrays is not None:
+        rot = preview.timeline_arrays.rotary_ends
+        if rot.ndim == 2 and rot.shape[1] >= 2:
+            b_col = np.where(np.isfinite(rot[:, 1]), rot[:, 1], 0.0).astype(np.float64)
+    axes = _part_nozzle_axes(motion.a_deg, motion.c_deg, architecture=architecture, b_deg=b_col)
+    noz_len = float(getattr(nozzle_profile, "length_mm", None) or 12.5)
     _emit(38, "singularity")
     sing_issues, limit_issues, alerts1 = _check_singularities_and_limits(
-        motion, machine_profile, architecture
+        motion, machine_profile, architecture, up_axes=axes, nozzle_length_mm=noz_len
     )
     _emit(68, "collision")
-    axes = _part_nozzle_axes(motion.a_deg, motion.c_deg)
     nozzle_rz = _nozzle_profile_array(nozzle_profile)
     coll_issues, alerts2 = _check_table_and_ipw_collisions(motion, axes, nozzle_rz, is_cancelled)
     _emit(100, "done")

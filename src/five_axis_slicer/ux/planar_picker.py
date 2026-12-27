@@ -357,10 +357,7 @@ class PlanarGeometryPickerWidget(QGroupBox):
         # NX Planar Additive 策略简明说明
         self.strategy_hint_label = QLabel(self)
         self.strategy_hint_label.setWordWrap(True)
-        self.strategy_hint_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.strategy_hint_label.setStyleSheet(
-            "background:#F4F6F8;border:1px solid #D0D6DC;color:#2A3138;padding:4px 6px;font-size:11px;"
-        )
+        self.strategy_hint_label.hide()
         lay.addWidget(self.strategy_hint_label)
 
         # 实体下拉框

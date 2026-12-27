@@ -69,6 +69,7 @@ class MachineProfileValidationTests(unittest.TestCase):
                 "CoreXY + AC 双转台 / CoreXY AC Trunnion",
                 "i3 龙门 + AC 双转台 / i3 Gantry AC Trunnion",
                 "B 摆头 + C 转台 / B-Tilting Head + C-Table",
+                "六轴增材制造机械臂 / 6-Axis AM Robotic Arm",
                 "Cartesian Reference",
                 "Generic XYZAC Reference",
             ],

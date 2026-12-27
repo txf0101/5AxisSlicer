@@ -252,4 +252,142 @@ def test_generated_toolpath_5axis_preview_and_step5_handoff_no_disk_write(monkey
     assert loaded.get("gcode_path") is None
     assert loaded.get("shared_prusa") is fake_prusa
     assert loaded.get("preview") is prev1
+    assert loaded.get("auto_play") is True
     app.processEvents()
+
+
+@pytest.mark.skipif(not OPENGL_AVAILABLE, reason="PyOpenGL not available")
+def test_step5_defaults_to_empty_plate_and_progressive_growth_playback() -> None:
+    app = QApplication.instance() or QApplication([])
+    page = Step5SimulationPage()
+    try:
+        assert page.progressive_check.isChecked() is True
+        assert page.speed_combo.currentText() == "1×"
+        assert "&&" in page.machine_check.text()
+
+        preview = parse_gcode_lines(_build_5axis_gcode())
+        page.load_simulation_input(preview=preview, source_label="Freeform", auto_run=False, auto_play=True)
+        app.processEvents()
+
+        # Must start at step 0 (empty build plate: global_step_cap == -1) and auto-start playback.
+        assert page.step_slider.value() == 0
+        assert page.viewer.preview_settings.show_upcoming is False
+        assert page.viewer._prusa.global_step_cap == -1
+        assert page._play_timer.isActive() is True
+        assert page.play_btn.text() == "⏸"
+
+        # Advance several ticks and confirm monotonic growth from 0 upward.
+        for _ in range(5):
+            page._advance_playback()
+        mid = page.step_slider.value()
+        assert 0 < mid < page._step_count - 1
+        assert page.viewer._prusa.global_step_cap == mid
+
+        # Jump to end (100%) and back to start (0% empty plate).
+        page.end_btn.click()
+        assert page.step_slider.value() == page._step_count - 1
+        assert page.viewer._prusa.global_step_cap == page._step_count - 1
+        assert page._play_timer.isActive() is False
+
+        page.reset_btn.click()
+        assert page.step_slider.value() == 0
+        assert page.viewer._prusa.global_step_cap == -1
+
+        # Unchecking Progressive Deposition restores full-model preview immediately.
+        page.progressive_check.setChecked(False)
+        assert page.viewer.preview_settings.show_upcoming is True
+        assert page.viewer._prusa.global_step_cap is None
+
+        # Re-checking restores partial growth cap at current slider position.
+        page.progressive_check.setChecked(True)
+        assert page.viewer.preview_settings.show_upcoming is False
+        assert page.viewer._prusa.global_step_cap == -1
+    finally:
+        page.shutdown()
+        page.close()
+        app.processEvents()
+
+
+def test_ux_checklist_inline_dialogs_calm_badges_placeholder_and_full_row_clicks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QMessageBox
+
+    from five_axis_slicer.ux.glossary import _GlossaryPopup
+    from five_axis_slicer.ux.hardware_customizer import (
+        FilamentPresetDialog,
+        MachinePresetDialog,
+        NozzlePresetDialog,
+    )
+    from five_axis_slicer.ux.hub_blades_picker import HubBladesPickerWidget
+    from five_axis_slicer.ux.stepper_widget import _build_step_snapshots
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("nested QMessageBox must not appear")),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "exec_",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("nested QMessageBox must not appear")),
+    )
+
+    # 1. Single-level inline validation & unusual-dimension confirmation in Step 2 dialogs.
+    for cls in (FilamentPresetDialog, NozzlePresetDialog, MachinePresetDialog):
+        dlg = cls(None, None, "en")
+        try:
+            dlg.name_edit.setText("")
+            dlg._save()
+            assert not dlg.warn_label.isHidden()
+        finally:
+            dlg.close()
+
+    mdlg = MachinePresetDialog(None, None, "en")
+    try:
+        mdlg.name_edit.setText("Extreme Rig")
+        mdlg.tx_spin.setValue(2000.0)
+        assert not mdlg.warn_label.isHidden()
+        assert not mdlg.confirm_unusual_chk.isHidden()
+        mdlg._save()
+        assert mdlg.saved_profile is None
+    finally:
+        mdlg.close()
+
+    # 2. Fixed GIF placeholder prevents popup layout jumps.
+    popup = _GlossaryPopup.shared()
+    assert popup._gif_label.width() == 224
+    assert popup._gif_label.height() == 120
+
+    # 3. Calm Win2000 stepper badges: only missing/error items keep word badges.
+    snaps = {s.key: s for s in _build_step_snapshots(True, True, True, True, True, True, None)}
+    assert snaps["hardware"].badge_en == "✓"
+    assert snaps["coords"].badge_zh == "✓"
+    assert snaps["slice"].badge_en == "✓"
+    snaps_idle = {s.key: s for s in _build_step_snapshots(False, False, False, False, False, False, None)}
+    assert snaps_idle["slice"].badge_en == ""
+    assert snaps_idle["export"].badge_zh == ""
+    assert "✕" in snaps_idle["model"].badge_en
+
+    # 4. Full-row click toggles checkable items outside the small checkbox rect.
+    picker = HubBladesPickerWidget(None, on_payload_changed=lambda _s: None)
+    try:
+        picker.resize(300, 260)
+        picker.show()
+        body_a = SimpleNamespace(body_id="b1", name="Blade 1")
+        body_b = SimpleNamespace(body_id="b2", name="Blade 2")
+        picker.set_model(SimpleNamespace(bodies=[body_a, body_b]), auto_populate=False)
+        app.processEvents()
+        item = picker.blade_list.item(0)
+        assert item.checkState() == Qt.Checked
+        rect = picker.blade_list.visualItemRect(item)
+        click_pt = QPoint(rect.left() + max(40, rect.width() // 2), rect.center().y())
+        QTest.mouseClick(picker.blade_list.viewport(), Qt.LeftButton, Qt.NoModifier, click_pt)
+        app.processEvents()
+        assert item.checkState() == Qt.Unchecked
+    finally:
+        picker.close()
+        app.processEvents()

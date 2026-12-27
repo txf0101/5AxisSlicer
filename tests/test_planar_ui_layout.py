@@ -65,8 +65,12 @@ def test_long_product_diagnostics_preserve_every_form_control_height(size, langu
         required = max(widget.sizeHint().height(), widget.minimumSizeHint().height())
         assert widget.height() >= required, (type(widget).__name__, widget.height(), required)
         assert widget.geometry().right() < page.editor_scroll.widget().width()
+    from PyQt5.QtCore import QPoint, QRect
+
     for left, right in combinations(controls, 2):
-        assert not left.geometry().intersects(right.geometry()), (left.geometry(), right.geometry())
+        left_rect = QRect(left.mapTo(page, QPoint(0, 0)), left.size())
+        right_rect = QRect(right.mapTo(page, QPoint(0, 0)), right.size())
+        assert not left_rect.intersects(right_rect), (left_rect, right_rect)
     assert page.title_label.width() >= page.title_label.sizeHint().width()
     assert page.title_label.height() >= page.title_label.sizeHint().height()
     assert page.editor_scroll.horizontalScrollBar().maximum() == 0

@@ -1075,7 +1075,12 @@ def generic_xyzac_reference_profile() -> MachineProfile:
 
 
 def builtin_machine_profiles() -> tuple[MachineProfile, ...]:
-    from .machine_catalog import corexy_ac_profile, head_table_bc_profile, i3_ac_profile
+    from .machine_catalog import (
+        corexy_ac_profile,
+        head_table_bc_profile,
+        i3_ac_profile,
+        robotic_arm_6axis_profile,
+    )
     from .own_printer import own_ac_profile
 
     return (
@@ -1083,6 +1088,7 @@ def builtin_machine_profiles() -> tuple[MachineProfile, ...]:
         corexy_ac_profile(),
         i3_ac_profile(),
         head_table_bc_profile(),
+        robotic_arm_6axis_profile(),
         CARTESIAN_REFERENCE,
         GENERIC_XYZAC_REFERENCE,
     )

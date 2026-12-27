@@ -38,7 +38,7 @@ _STARTUP_IMPORT_STAGES: tuple[tuple[int, str, tuple[str, ...]], ...] = (
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="5AxisSclicer V3.0 workbench and NC preview")
+    parser = argparse.ArgumentParser(description="5AxisSclicer V3.1 workbench and NC preview")
     parser.add_argument("--model", help="STEP/STP file to open on startup")
     parser.add_argument("--gcode", help="NC/G-code file to open on startup")
     parser.add_argument(

@@ -222,7 +222,7 @@ class Step1ModelPage(QWidget):
             )
         )
         for b in model.bodies:
-            item = QListWidgetItem(f"✓ {b.body_id}  ({b.name or 'Solid'})")
+            item = QListWidgetItem(f"{b.body_id}  ({b.name or 'Solid'})")
             item.setData(256, b.body_id)  # Qt.UserRole == 256
             self.body_list.addItem(item)
         self.next_btn.setEnabled(True)
@@ -585,8 +585,7 @@ class SlicingModeBar(QFrame):
             btn = self._buttons.get(wb.key)
             if btn is None:
                 continue
-            star = " ★" if rec_key == wb.key else ""
-            btn.setText(f"{wb.title_en if is_en else wb.title_zh}{star}")
+            btn.setText(wb.title_en if is_en else wb.title_zh)
             btn.setChecked(wb.key == active_key)
         self.craft_btn.setText(
             "FDM Craft Settings (Fan / Skirt / Z-hop / Flow)..."
@@ -670,7 +669,7 @@ class PrintCraftPanel(QWidget):
         self.save_preset_btn.clicked.connect(self._save_user_preset_dialog)
 
         self.delete_preset_btn = QPushButton(
-            "🗑 删除" if self._language != "en" else "🗑 Delete", self
+            "🗑 删除预设" if self._language != "en" else "🗑 Delete Preset", self
         )
         self.delete_preset_btn.setStyleSheet("padding:3px 7px;")
         self.delete_preset_btn.setEnabled(False)
@@ -754,7 +753,7 @@ class PrintCraftPanel(QWidget):
         self._preset_label.setText("Process Preset:" if is_en else "工艺预设:")
         self.modified_badge.setText("* Modified" if is_en else "* 已修改")
         self.save_preset_btn.setText("💾 Save Preset..." if is_en else "💾 保存预设...")
-        self.delete_preset_btn.setText("🗑 Delete" if is_en else "🗑 删除")
+        self.delete_preset_btn.setText("🗑 Delete Preset" if is_en else "🗑 删除预设")
         self.reset_btn.setText("↺ Reset Default" if is_en else "↺ 重置默认")
         self.reset_btn.setToolTip(
             "Reset all craft parameters to system defaults (0.20 mm Standard PLA)"
@@ -992,7 +991,7 @@ class PrintCraftPanel(QWidget):
                 zh, en = BUILTIN_PRESET_LABELS[key]
                 self.preset_combo.addItem(en if self._language == "en" else zh, key)
             for name in sorted(self._user_presets):
-                self.preset_combo.addItem(f"★ {name}", f"{USER_PRESET_PREFIX}{name}")
+                self.preset_combo.addItem(name, f"{USER_PRESET_PREFIX}{name}")
             idx = self.preset_combo.findData(selected_key)
             self.preset_combo.setCurrentIndex(idx if idx >= 0 else 0)
         finally:

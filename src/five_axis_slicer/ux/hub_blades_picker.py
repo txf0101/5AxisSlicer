@@ -12,7 +12,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, QObject, Qt
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -108,6 +108,31 @@ def detect_hub_and_blades_payload(
     return payload
 
 
+class _FullRowCheckFilter(QObject):
+    """Toggle checkable QListWidgetItem when clicking the row text outside the checkbox box."""
+
+    def __init__(self, list_widget: QListWidget) -> None:
+        super().__init__(list_widget)
+        self._list = list_widget
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+            pos = event.pos()
+            item = self._list.itemAt(pos)
+            if item is not None and bool(item.flags() & Qt.ItemIsUserCheckable):
+                rect = self._list.visualItemRect(item)
+                if pos.x() > rect.left() + 24:
+                    item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
+        return super().eventFilter(obj, event)
+
+
+def install_full_row_check_toggle(list_widget: QListWidget) -> None:
+    """Allow clicking anywhere on a checkable row (not just its small checkbox) to toggle it."""
+    flt = _FullRowCheckFilter(list_widget)
+    list_widget.viewport().installEventFilter(flt)
+    list_widget._full_row_check_filter = flt  # type: ignore[attr-defined]
+
+
 class HubBladesPickerWidget(QGroupBox):
     """Compact visual selector for central hub + surrounding blades (zero manual JSON).
     中心轮毂 + 四周围叶片可视化选区控件，彻底替代手写 JSON。
@@ -162,6 +187,7 @@ class HubBladesPickerWidget(QGroupBox):
         self.blade_list.currentItemChanged.connect(self._highlight_blade_item)
         self.blade_list.itemClicked.connect(self._highlight_blade_item)
         self.blade_list.itemEntered.connect(self._highlight_blade_item)
+        install_full_row_check_toggle(self.blade_list)
         lay.addWidget(self.blade_list)
 
         self.status_label = QLabel("导入多体模型后点上方【自动识别】即可完成选区。", self)

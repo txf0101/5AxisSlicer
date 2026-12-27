@@ -68,7 +68,7 @@ _STAGE_TEXTS: dict[str, dict[str, str]] = {
 def _short_version() -> str:
     """Return a clean major.minor display version without dev/git suffixes."""
     match = re.match(r"^(\d+\.\d+)", str(__version__).strip())
-    return f"V{match.group(1)}" if match else "V3.0"
+    return f"V{match.group(1)}" if match else "V3.1"
 
 
 def splash_text(language: str, key: str) -> str:

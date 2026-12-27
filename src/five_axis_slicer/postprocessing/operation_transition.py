@@ -45,6 +45,12 @@ class OperationTransitionError(ValueError):
         super().__init__(f"{self.code}:{point_id}:{reason}")
 
 
+def _transition_groups_for_machine(machine: MachineProfile, points: tuple[ToolpathPoint, ...]):
+    from .transition_multi_arch import has_xyz_linear_axes
+
+    return () if not has_xyz_linear_axes(machine) else _transition_groups(points)
+
+
 def plan_machine_operation_transitions(
     toolpath: GeneratedToolpath,
     trajectory: MachineAxisTrajectory,
@@ -71,7 +77,7 @@ def plan_machine_operation_transitions(
     if not math.isfinite(sample_step_mm) or sample_step_mm <= 0:
         raise ValueError("sample_step_mm must be finite and positive")
     points = toolpath.points
-    groups = _transition_groups(points)
+    groups = _transition_groups_for_machine(machine, points)
     if not groups:
         return toolpath, trajectory
     sections = _nozzle_sections(
@@ -197,6 +203,19 @@ def plan_machine_operation_transitions(
     return revised_path, revised_trajectory
 
 
+def _has_same_op_air_moves(machine: MachineProfile, points: tuple[ToolpathPoint, ...]) -> bool:
+    from .transition_multi_arch import has_xyz_linear_axes
+
+    if not has_xyz_linear_axes(machine):
+        return False
+    return any(
+        points[i].point_type != "deposition"
+        and points[i - 1].stage_id != "operation-transition"
+        and points[i].stage_id != "operation-transition"
+        for i in range(1, len(points))
+    )
+
+
 def plan_machine_non_deposition_travels(
     toolpath: GeneratedToolpath,
     trajectory: MachineAxisTrajectory,
@@ -225,12 +244,7 @@ def plan_machine_non_deposition_travels(
     if sample_step_mm <= 0 or not math.isfinite(sample_step_mm):
         raise ValueError("sample_step_mm must be finite and positive")
     points = toolpath.points
-    if not any(
-        points[index].point_type != "deposition"
-        and points[index - 1].stage_id != "operation-transition"
-        and points[index].stage_id != "operation-transition"
-        for index in range(1, len(points))
-    ):
+    if not _has_same_op_air_moves(machine, points):
         return toolpath, trajectory
     profile = nozzle.outer_profile_rz_mm or ((nozzle.orifice_diameter_mm / 2.0, 0.0),)
     sections = _nozzle_sections(profile)
@@ -475,53 +489,11 @@ def _conservative_clearance_z(
     toolpath, sequence, machine, nozzle, tool_length, before, after,
     clearance, max_radius,
 ):
-    assert machine.workpiece_link_id is not None
-    center_z = -math.inf
-    for index in range(33):
-        fraction = index / 32
-        rotations = {
-            name: before[name] + fraction * (after[name] - before[name])
-            for name in ("A", "C")
-        }
-        center_z = max(
-            center_z,
-            machine.link_transform(machine.workpiece_link_id, rotations).translation[2],
-        )
-    # The continuous rotary sweep can amplify offset-link translations even
-    # when they cancel at zero pose. Bound each calibrated link separately;
-    # using only the zero-pose table origin would miss that movement.
-    parents = {joint.child_link_id: joint for joint in machine.joints}
-    workpiece_link = machine.workpiece_link_id
-    continuous_bound = 0.0
-    while workpiece_link != machine.root_link_id:
-        joint = parents[workpiece_link]
-        assert joint.T_parent_from_child_zero is not None
-        continuous_bound += math.sqrt(sum(
-            value * value for value in joint.T_parent_from_child_zero.translation
-        ))
-        if joint.joint_type == "rotary":
-            continuous_bound += 2.0 * math.sqrt(sum(
-                value * value for value in joint.rotation_center_mm
-            ))
-        workpiece_link = joint.parent_link_id
-    center_z = max(center_z, continuous_bound)
-    nozzle_height = max((section[1] for section in nozzle.outer_profile_rz_mm), default=0.0)
-    nozzle_radius = max((section[0] for section in nozzle.outer_profile_rz_mm), default=nozzle.orifice_diameter_mm / 2)
-    safe_z = max(
-        before["Z"] + clearance,
-        after["Z"] + clearance,
-        center_z + max_radius + nozzle_height + nozzle_radius + tool_length + clearance,
+    from .transition_multi_arch import conservative_clearance_z_multi
+    return conservative_clearance_z_multi(
+        toolpath, sequence, machine, nozzle, tool_length, before, after,
+        clearance, max_radius, OperationTransitionError,
     )
-    z_axis = machine.joint_map["Z"]
-    try:
-        z_axis.effective_position(safe_z)
-    except ValueError as exc:
-        raise OperationTransitionError(
-            toolpath.points[sequence].point_id, "rotary-sweep clearance exceeds Z limit",
-            context={"required_machine_z_mm": safe_z,
-                     "z_soft_limit_max_mm": z_axis.soft_limit_max},
-        ) from exc
-    return safe_z
 
 
 def _find_route(
@@ -657,63 +629,16 @@ def _find_route(
 
 
 def _candidate_route(before, after, safe_z, offset, depart_mode, approach_mode):
-    old = {axis: before[axis] for axis in ("A", "C")}
-    new = {axis: after[axis] for axis in ("A", "C")}
-
-    def side(mode, x, y):
-        if mode == "direct":
-            return x, y
-        axis, direction = mode.split("_")
-        amount = offset if direction == "plus" else -offset
-        return (x + amount, y) if axis == "x" else (x, y + amount)
-
-    departure_xy = side(depart_mode, before["X"], before["Y"])
-    arrival_xy = side(approach_mode, after["X"], after["Y"])
-    release_height = min(0.8, max(0.4, safe_z - before["Z"]))
-    route = [("release", {"X": before["X"], "Y": before["Y"],
-                          "Z": before["Z"] + release_height, **old})]
-    if depart_mode != "direct":
-        route.append(("depart_side", {"X": departure_xy[0], "Y": departure_xy[1],
-                                      "Z": before["Z"] + release_height, **old}))
-    route.append(("depart", {"X": departure_xy[0], "Y": departure_xy[1],
-                             "Z": safe_z, **old}))
-    route.append(("traverse", {"X": arrival_xy[0], "Y": arrival_xy[1],
-                               "Z": safe_z, **old}))
-    route.append(("orient", {"X": arrival_xy[0], "Y": arrival_xy[1],
-                             "Z": safe_z, **new}))
-    if approach_mode != "direct":
-        route.append(("approach_side", {"X": arrival_xy[0], "Y": arrival_xy[1],
-                                     "Z": after["Z"], **new}))
-    route.append(("arrival", dict(after)))
-    return tuple(route)
+    from .transition_multi_arch import candidate_route_multi
+    rot_axes = ("B", "C") if ("B" in before and "C" in before) else ("A", "C")
+    return candidate_route_multi(
+        before, after, safe_z, offset, depart_mode, approach_mode, rot_axes,
+    )
 
 
 def _point_from_machine(template, label, joints, machine, tool_length, transform):
-    assert machine.tool_link_id is not None and machine.workpiece_link_id is not None
-    transforms = machine.forward_kinematics(joints)
-    tool_mount = transforms[machine.tool_link_id].translation
-    tip = (tool_mount[0], tool_mount[1], tool_mount[2] - tool_length)
-    workpiece_inverse = transforms[machine.workpiece_link_id].inverse()
-    position = workpiece_inverse.transform_point(tip)
-    nozzle_axis = workpiece_inverse.transform_vector((0.0, 0.0, -1.0))
-    if transform is not None:
-        inverse = transform.inverse()
-        position = inverse.transform_point(position)
-        nozzle_axis = inverse.transform_vector(nozzle_axis)
-    return replace(
-        template,
-        point_id=f"{template.point_id}-{label}",
-        position=position,
-        nozzle_axis=nozzle_axis,
-        surface_normal=None,
-        point_type=(
-            "depart" if label in {"release", "depart", "depart_side"}
-            else "approach" if label == "arrival" else "travel"
-        ),
-        extrusion_role="none", bead_width_mm=None, layer_height_mm=None,
-        material_volume_mm3=0.0, material_id=None, channel_id=None,
-        issue_ids=(),
-    )
+    from .transition_multi_arch import point_from_machine_multi
+    return point_from_machine_multi(template, label, joints, machine, tool_length, transform)
 
 
 def _append_sample(
@@ -721,36 +646,13 @@ def _append_sample(
     fk_position_error=0.0, fk_orientation_error=0.0,
     tool_tip_machine_mm=None,
 ):
-    duration = 0.0
-    if samples:
-        previous = samples[-1].joint_positions
-        distance = math.dist(
-            tuple(previous[axis] for axis in ("X", "Y", "Z")),
-            tuple(joints[axis] for axis in ("X", "Y", "Z")),
-        )
-        angular = sum(abs(joints[axis] - previous[axis]) for axis in ("A", "C"))
-        workpiece_radius = max(1.0, math.sqrt(sum(value * value for value in point.position)))
-        duration = max(
-            1.0e-6,
-            60.0 * (distance + angular * workpiece_radius)
-            / (point.feedrate_mm_min or 60.0),
-        )
-        for axis in ("A", "C"):
-            velocity = machine.joint_map[axis].max_velocity
-            if velocity is not None:
-                duration = max(duration, abs(joints[axis] - previous[axis]) / velocity)
-    if tool_tip_machine_mm is None:
-        transforms = machine.forward_kinematics(joints)
-        assert machine.tool_link_id is not None
-        mount = transforms[machine.tool_link_id].translation
-        tool_tip_machine_mm = (mount[0], mount[1], mount[2] - tool_length)
-    samples.append(MachineAxisSample(
-        point.point_id,
-        (samples[-1].time_s if samples else 0.0) + duration,
-        joints,
-        tool_tip_machine_mm,
-        fk_position_error, fk_orientation_error, singular,
-    ))
+    from .transition_multi_arch import append_sample_multi
+    append_sample_multi(
+        samples, point, joints, machine, tool_length, MachineAxisSample,
+        singular=singular, fk_position_error=fk_position_error,
+        fk_orientation_error=fk_orientation_error,
+        tool_tip_machine_mm=tool_tip_machine_mm,
+    )
 
 
 __all__ = [

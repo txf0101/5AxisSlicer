@@ -324,6 +324,12 @@ def _plan_region(
             )
     if not internal:
         feature_type = "thin_wall"
+        if not walls:
+            from .thin_wall_fill import thin_wall_centerline_segments
+
+            segments.extend(
+                thin_wall_centerline_segments(region, parameters.bead_width_mm, layer.z_mm)
+            )
     elif fraction <= 0.0:
         feature_type = "shell_only"
     elif fraction >= 1.0:

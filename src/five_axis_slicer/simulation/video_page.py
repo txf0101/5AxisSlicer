@@ -150,7 +150,7 @@ class SimulationVideoPanel(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.preview = QLabel(self)
-        self.preview.setMinimumHeight(100)
+        self.preview.setMinimumSize(320, 180)
         layout.addWidget(self.preview)
 
     def _speed_changed(self) -> None:

@@ -21,6 +21,7 @@ from .opengl_machine_geometries import (
     build_corexy_ac_parts,
     build_head_table_bc_parts,
     build_i3_ac_parts,
+    build_robot_arm_rig,
     compute_machine_layout,
 )
 
@@ -253,7 +254,9 @@ def _build_or_fetch_rig(
     if cached is not None:
         _RIG_CACHE.move_to_end(cache_key)
         return cached
-    if arch == "head_table_bc":
+    if arch == "robotic_arm_6axis":
+        raw = build_robot_arm_rig(layout, rz)
+    elif arch == "head_table_bc":
         raw = build_head_table_bc_parts(
             table_r, pivot_z, 0.0, 0.0, rz, pivot_arm, part_h=part_h, layout=layout
         )
@@ -300,8 +303,11 @@ class MachineOverlayRenderer:
         self._workpiece_xf = np.eye(4, dtype=np.float32)
         self._cradle_xf = np.eye(4, dtype=np.float32)
         self._z_stage_xf = np.eye(4, dtype=np.float32)
+        self._x_carriage_xf = np.eye(4, dtype=np.float32)
         self._head_xf = np.eye(4, dtype=np.float32)
+        self._nozzle_xf = np.eye(4, dtype=np.float32)
         self._gantry_xf = np.eye(4, dtype=np.float32)
+        self._robot_geom: Any = None
         self._alert_rgb = np.array([0.85, 0.18, 0.13], dtype=np.float32)
         self._rebuild_geometry(None)
 
@@ -311,13 +317,18 @@ class MachineOverlayRenderer:
 
     @property
     def workpiece_matrix(self) -> np.ndarray:
-        return self._workpiece_xf if self.enabled else np.eye(4, dtype=np.float32)
+        if not self.enabled or self.architecture == "robotic_arm_6axis":
+            return np.eye(4, dtype=np.float32)
+        return self._workpiece_xf
 
     @property
     def tcp_machine(self) -> tuple[float, float, float]:
-        return (float(self._head_xf[0, 3]), float(self._head_xf[1, 3]), float(self._head_xf[2, 3]))
+        xf = self._nozzle_xf if self.architecture == "robotic_arm_6axis" else self._head_xf
+        return (float(xf[0, 3]), float(xf[1, 3]), float(xf[2, 3]))
 
     def scene_focus_center(self) -> tuple[float, float, float]:
+        if self.architecture == "robotic_arm_6axis":
+            return (-160.0, 0.0, 210.0)
         lay = self._layout
         return (0.0, 0.0, 0.5 * (lay.stage_top_z + lay.top_z))
 
@@ -325,19 +336,23 @@ class MachineOverlayRenderer:
         """Return scene radius covering the machine enclosure so near/far planes never clip it."""
         if not self.enabled:
             return 0.0
+        if self.architecture == "robotic_arm_6axis":
+            return 520.0
         lay = self._layout
         hz = 0.5 * (lay.top_z - lay.base_z)
         return float(math.sqrt(lay.half_x**2 + lay.half_y**2 + hz**2) + 20.0)
 
     def link_transform(self, slot: str) -> np.ndarray:
+        noz_xf = self._nozzle_xf if self.architecture == "robotic_arm_6axis" else self._head_xf
         mapping = {
             "frame": np.eye(4, dtype=np.float32),
             "gantry": self._gantry_xf,
+            "x_carriage": self._x_carriage_xf,
             "z_stage": self._z_stage_xf,
             "a_cradle": self._cradle_xf,
             "c_table": self._workpiece_xf,
             "head": self._head_xf,
-            "nozzle": self._head_xf,
+            "nozzle": noz_xf,
         }
         return mapping.get(slot, np.eye(4, dtype=np.float32))
 
@@ -373,6 +388,10 @@ class MachineOverlayRenderer:
             self._table_diameter_mm = pd if table_diameter_mm is None else table_diameter_mm
             self._travel_xyz_mm = pt if travel_xyz_mm is None else travel_xyz_mm
             self._has_slip_ring = sr
+            if self.architecture == "robotic_arm_6axis":
+                from .kinematics.robot_arm import extract_robot_geometry
+
+                self._robot_geom = extract_robot_geometry(machine_profile)
         else:
             self._table_diameter_mm = (
                 self._table_diameter_mm if table_diameter_mm is None else table_diameter_mm
@@ -400,14 +419,47 @@ class MachineOverlayRenderer:
         self._a_deg, self._c_deg, self._alert = float(a_deg), float(c_deg), bool(alert)
         t_to, t_from = _translate(0.0, 0.0, self._pivot_z), _translate(0.0, 0.0, -self._pivot_z)
         p_hom = np.array([*self._tcp_part, 1.0], dtype=np.float32)
-        if self.architecture == "head_table_bc":
+        if self.architecture == "robotic_arm_6axis":
+            self._set_pose_robotic_arm()
+        elif self.architecture == "head_table_bc":
             self._set_pose_head_table_bc(t_to, t_from, p_hom)
         elif self.architecture == "i3_ac":
             self._set_pose_i3_ac(t_to, t_from, p_hom)
         else:
             self._set_pose_corexy_ac(t_to, t_from, p_hom)
 
+    def _set_pose_robotic_arm(self) -> None:
+        from .kinematics.robot_arm import (
+            extract_robot_geometry,
+            robot_arm_fk_matrices,
+            solve_robot_arm_pose,
+        )
+
+        if self._robot_geom is None:
+            self._robot_geom = extract_robot_geometry(None)
+        geom = self._robot_geom
+        tilt_r = math.radians(self._a_deg)
+        az_r = math.radians(self._c_deg)
+        # Convert preview (tilt, azim) sliders into downward nozzle axis.
+        down = (
+            -math.sin(tilt_r) * math.cos(az_r),
+            -math.sin(tilt_r) * math.sin(az_r),
+            -math.cos(tilt_r),
+        )
+        tip = (float(self._tcp_part[0]), float(self._tcp_part[1]), float(self._tcp_part[2]))
+        eff_noz = float(self._layout.noz_top)
+        joints, _sing, _oor = solve_robot_arm_pose(tip, down, geom, tool_length_mm=eff_noz)
+        fk = robot_arm_fk_matrices(joints, geom)
+        self._workpiece_xf = fk["j1_link"].astype(np.float32)
+        self._gantry_xf = fk["j2_link"].astype(np.float32)
+        self._x_carriage_xf = fk["j3_link"].astype(np.float32)
+        self._z_stage_xf = fk["j4_link"].astype(np.float32)
+        self._cradle_xf = fk["j5_link"].astype(np.float32)
+        self._head_xf = fk["tool_flange"].astype(np.float32)
+        self._nozzle_xf = self._head_xf @ _translate(0.0, 0.0, -eff_noz)
+
     def _set_pose_corexy_ac(self, t_to: np.ndarray, t_from: np.ndarray, p_hom: np.ndarray) -> None:
+        self._x_carriage_xf = np.eye(4, dtype=np.float32)
         rot_a = t_to @ _rot_x(self._a_deg) @ t_from
         rot_ac = t_to @ _rot_x(self._a_deg) @ _rot_z(self._c_deg) @ t_from
         p_rot = rot_ac @ p_hom
@@ -425,6 +477,7 @@ class MachineOverlayRenderer:
         self._gantry_xf = _translate(0.0, float(p_rot[1]), 0.0)
 
     def _set_pose_i3_ac(self, t_to: np.ndarray, t_from: np.ndarray, p_hom: np.ndarray) -> None:
+        self._x_carriage_xf = np.eye(4, dtype=np.float32)
         rot_a = t_to @ _rot_x(self._a_deg) @ t_from
         rot_ac = t_to @ _rot_x(self._a_deg) @ _rot_z(self._c_deg) @ t_from
         p_rot = rot_ac @ p_hom
@@ -437,13 +490,14 @@ class MachineOverlayRenderer:
         self, t_to: np.ndarray, t_from: np.ndarray, p_hom: np.ndarray
     ) -> None:
         self._cradle_xf = np.eye(4, dtype=np.float32)
-        c_eff = self._c_deg - 90.0 if abs(self._a_deg) > 1.0e-4 else self._c_deg
-        self._workpiece_xf = t_to @ _rot_z(c_eff) @ t_from
+        # Smooth continuous C rotation (removed broken -90° jump at B=0°!).
+        self._workpiece_xf = t_to @ _rot_z(self._c_deg) @ t_from
         p_rot = self._workpiece_xf @ p_hom
         rb = _rot_y(self._a_deg)
         pin = p_rot[:3] + (rb @ np.array([0.0, 0.0, self._layout.pivot_arm, 0.0], np.float32))[:3]
         self._head_xf = _translate(float(p_rot[0]), float(p_rot[1]), float(p_rot[2])) @ rb
         self._z_stage_xf = _translate(float(pin[0]), float(pin[1]), float(pin[2]))
+        self._x_carriage_xf = _translate(float(pin[0]), float(pin[1]), 0.0)
         self._gantry_xf = _translate(0.0, float(pin[1]), 0.0)
 
     def _rebuild_geometry(self, nozzle_profile: Any | None) -> None:
@@ -529,14 +583,16 @@ class MachineOverlayRenderer:
         if not self.enabled or not _GL_OK or self._prog == 0:
             return 0
         cam = np.asarray(_DEFAULT_CAM_POS if cam_pos is None else cam_pos, dtype=np.float32)
+        noz_xf = self._nozzle_xf if self.architecture == "robotic_arm_6axis" else self._head_xf
         items = (
             ("frame", np.eye(4, dtype=np.float32), False),
             ("gantry", self._gantry_xf, False),
+            ("x_carriage", self._x_carriage_xf, False),
             ("z_stage", self._z_stage_xf, False),
             ("a_cradle", self._cradle_xf, False),
             ("c_table", self._workpiece_xf, False),
             ("head", self._head_xf, False),
-            ("nozzle", self._head_xf, self._alert),
+            ("nozzle", noz_xf, self._alert),
         )
         active = [(p, m, h) for k, m, h in items if (p := self._parts.get(k)) and p.count > 0]
         gl.glEnable(gl.GL_DEPTH_TEST)

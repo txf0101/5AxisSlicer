@@ -96,16 +96,66 @@ def confirm_plausibility_issues(
 
 
 def _finish_dialog(
-    dialog: QDialog, form: QFormLayout, on_save: Any, warn_label: QLabel | None = None
+    dialog: QDialog,
+    form: QFormLayout,
+    on_save: Any,
+    warn_label: QLabel | None = None,
+    confirm_chk: QCheckBox | None = None,
 ) -> None:
     lay = QVBoxLayout(dialog)
     lay.addLayout(form)
     if warn_label is not None:
         lay.addWidget(warn_label)
+    if confirm_chk is not None:
+        lay.addWidget(confirm_chk)
     buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel, dialog)
     buttons.accepted.connect(on_save)
     buttons.rejected.connect(dialog.reject)
     lay.addWidget(buttons)
+
+
+def _make_confirm_chk(parent: QWidget, is_en: bool) -> QCheckBox:
+    chk = QCheckBox(
+        "Confirm unusual dimensions above" if is_en else "确认使用上述非常规尺寸",
+        parent,
+    )
+    chk.hide()
+    return chk
+
+
+def _show_inline_error(lbl: QLabel, msg: str) -> None:
+    lbl.setStyleSheet(
+        "background:#FFE8E8;border:1px solid #C84B31;padding:6px;font-size:11px;color:#7A2312;"
+    )
+    lbl.setText(msg)
+    lbl.show()
+
+
+def _refresh_inline_plausibility(
+    lbl: QLabel, chk: QCheckBox, issues: tuple[PlausibilityIssue, ...], is_en: bool
+) -> None:
+    lbl.setStyleSheet(
+        "background:#FFF8E6;border:1px solid #D6A848;padding:6px;font-size:11px;color:#5A3E00;"
+    )
+    _update_warn_label(lbl, issues, is_en)
+    chk.setChecked(False)
+    chk.setVisible(bool(issues))
+
+
+def _check_inline_save_ready(
+    name: str,
+    lbl: QLabel,
+    chk: QCheckBox | None,
+    issues: tuple[PlausibilityIssue, ...],
+    is_en: bool,
+) -> bool:
+    if not name:
+        _show_inline_error(lbl, "Please enter a preset name." if is_en else "请先输入预设名称。")
+        return False
+    if issues and chk is not None and not chk.isChecked():
+        _refresh_inline_plausibility(lbl, chk, issues, is_en)
+        return False
+    return True
 
 
 class FilamentPresetDialog(QDialog):
@@ -124,7 +174,9 @@ class FilamentPresetDialog(QDialog):
         self.saved_profile: Any | None = None
         self.setWindowTitle("Custom Filament Preset" if is_en else "自定义耗材预设")
         self.setMinimumWidth(380)
-        _finish_dialog(self, self._build_filament_form(is_en), self._save)
+        self._is_en = is_en
+        self.warn_label = _make_warn_label(self)
+        _finish_dialog(self, self._build_filament_form(is_en), self._save, self.warn_label)
         install_glossary_tooltips(self, self._locale)
         if self._locale not in {"zh", "en"}:
             apply_i18n_to_window(self, self._locale)
@@ -159,8 +211,7 @@ class FilamentPresetDialog(QDialog):
 
     def _save(self) -> None:
         name = self.name_edit.text().strip()
-        if not name:
-            QMessageBox.warning(self, "Invalid Name", "Please enter a filament name.")
+        if not _check_inline_save_ready(name, self.warn_label, None, (), self._is_en):
             return
         try:
             existing = getattr(self._base, "resource_id", None) if self._base is not None else None
@@ -177,7 +228,7 @@ class FilamentPresetDialog(QDialog):
             )
             self.accept()
         except Exception as exc:
-            QMessageBox.warning(self, "Save Failed", str(exc))
+            _show_inline_error(self.warn_label, str(exc))
 
 
 class NozzlePresetDialog(QDialog):
@@ -198,7 +249,11 @@ class NozzlePresetDialog(QDialog):
         self.setWindowTitle("Custom Nozzle Preset" if self._is_en else "自定义喷嘴参数")
         self.setMinimumWidth(390)
         self.warn_label = _make_warn_label(self)
-        _finish_dialog(self, self._build_nozzle_form(self._is_en), self._save, self.warn_label)
+        self.confirm_unusual_chk = _make_confirm_chk(self, self._is_en)
+        _finish_dialog(
+            self, self._build_nozzle_form(self._is_en), self._save,
+            self.warn_label, self.confirm_unusual_chk,
+        )
         self._connect_nozzle_checks()
         self._refresh_nozzle_warnings()
         install_glossary_tooltips(self, self._locale)
@@ -269,14 +324,16 @@ class NozzlePresetDialog(QDialog):
             sp.valueChanged.connect(self._refresh_nozzle_warnings)
 
     def _refresh_nozzle_warnings(self) -> None:
-        _update_warn_label(self.warn_label, self._nozzle_issues(), self._is_en)
+        _refresh_inline_plausibility(
+            self.warn_label, self.confirm_unusual_chk, self._nozzle_issues(), self._is_en
+        )
 
     def _save(self) -> None:
         name = self.name_edit.text().strip()
-        if not name:
-            QMessageBox.warning(self, "Invalid Name", "Please enter a nozzle name.")
-            return
-        if not confirm_plausibility_issues(self, self._nozzle_issues(), self._language):
+        issues = self._nozzle_issues()
+        if not _check_inline_save_ready(
+            name, self.warn_label, self.confirm_unusual_chk, issues, self._is_en
+        ):
             return
         try:
             existing = getattr(self._base, "resource_id", None) if self._base is not None else None
@@ -292,7 +349,7 @@ class NozzlePresetDialog(QDialog):
             )
             self.accept()
         except Exception as exc:
-            QMessageBox.warning(self, "Save Failed", str(exc))
+            _show_inline_error(self.warn_label, str(exc))
 
 
 class MachinePresetDialog(QDialog):
@@ -313,7 +370,11 @@ class MachinePresetDialog(QDialog):
         self.setWindowTitle("Custom 5-Axis Machine" if self._is_en else "自定义五轴机床参数")
         self.setMinimumWidth(420)
         self.warn_label = _make_warn_label(self)
-        _finish_dialog(self, self._build_machine_form(self._is_en), self._save, self.warn_label)
+        self.confirm_unusual_chk = _make_confirm_chk(self, self._is_en)
+        _finish_dialog(
+            self, self._build_machine_form(self._is_en), self._save,
+            self.warn_label, self.confirm_unusual_chk,
+        )
         self._connect_machine_checks()
         self._refresh_machine_warnings()
         install_glossary_tooltips(self, self._locale)
@@ -361,6 +422,7 @@ class MachinePresetDialog(QDialog):
         self.arch_combo.addItem("CoreXY + AC" if is_en else "CoreXY + AC 双转台", "corexy_ac")
         self.arch_combo.addItem("i3 Gantry + AC" if is_en else "i3 龙门 + AC 双转台", "i3_ac")
         self.arch_combo.addItem("B-Head + C-Table" if is_en else "B 摆头 + C 转台", "head_table_bc")
+        self.arch_combo.addItem("6-Axis AM Robot Arm" if is_en else "六轴增材制造机械臂", "robotic_arm_6axis")
         if (a_idx := self.arch_combo.findData(arch)) >= 0:
             self.arch_combo.setCurrentIndex(a_idx)
         self.tx_spin = _dspin(40.0, 2000.0, 10.0, tx, 0, " mm")
@@ -438,14 +500,16 @@ class MachinePresetDialog(QDialog):
             sp.valueChanged.connect(self._refresh_machine_warnings)
 
     def _refresh_machine_warnings(self) -> None:
-        _update_warn_label(self.warn_label, self._machine_issues(), self._is_en)
+        _refresh_inline_plausibility(
+            self.warn_label, self.confirm_unusual_chk, self._machine_issues(), self._is_en
+        )
 
     def _save(self) -> None:
         name = self.name_edit.text().strip()
-        if not name:
-            QMessageBox.warning(self, "Invalid Name", "Please enter a machine name.")
-            return
-        if not confirm_plausibility_issues(self, self._machine_issues(), self._language):
+        issues = self._machine_issues()
+        if not _check_inline_save_ready(
+            name, self.warn_label, self.confirm_unusual_chk, issues, self._is_en
+        ):
             return
         try:
             existing = getattr(self._base, "profile_id", None) if self._base is not None else None
@@ -467,7 +531,7 @@ class MachinePresetDialog(QDialog):
             )
             self.accept()
         except Exception as exc:
-            QMessageBox.warning(self, "Save Failed", str(exc))
+            _show_inline_error(self.warn_label, str(exc))
 
 
 __all__ = [

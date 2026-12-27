@@ -332,9 +332,16 @@ def _finalize_growth_paths(operation_prefix, results, growth_order):
 
 
 def _interleave_growth_layers(operation_id, body_paths):
-    """Merge per-body growth paths so layer k of every body precedes layer k+1."""
+    """Merge per-body growth paths in serpentine order to avoid monotonic ±360° C winding."""
 
-    chunks = sorted(_collect_growth_chunks(body_paths), key=lambda item: (item[0], item[1]))
+    raw = _collect_growth_chunks(body_paths)
+    chunks = sorted(
+        raw,
+        key=lambda item: (
+            item[0],
+            -item[1] if int(item[2].points[item[3]].layer_id.rsplit("-", 1)[1]) % 2 else item[1],
+        ),
+    )
     points: list[ToolpathPoint] = []
     events: list[ToolpathEvent] = []
     for _distance, body_index, path, start, end, chunk_events in chunks:

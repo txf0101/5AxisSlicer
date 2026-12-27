@@ -509,6 +509,14 @@ def _sample_move(
     before, after, machine, tool_length, sections, T_workpiece_from_build,
     sample_step, *, label, exempt_recent,
 ):
+    from .transition_multi_arch import has_xyz_linear_axes, sample_move_general
+
+    if not has_xyz_linear_axes(machine) or "A" not in before or "C" not in before:
+        return sample_move_general(
+            before, after, machine, tool_length, sections,
+            T_workpiece_from_build, sample_step,
+            label=label, exempt_recent=exempt_recent,
+        )
     delta_xyz = math.dist((before["X"], before["Y"], before["Z"]), (after["X"], after["Y"], after["Z"]))
     reach = max(math.hypot(radius, height) for radius, height, _lower, _upper in sections)
     delta_a, delta_c = abs(after["A"] - before["A"]), abs(after["C"] - before["C"])
@@ -587,49 +595,11 @@ def _sample_move(
                 ))
         return samples
 
-    def tool_pose(joints):
-        transforms = machine.forward_kinematics(joints)
-        assert machine.workpiece_link_id is not None and machine.tool_link_id is not None
-        to_workpiece = transforms[machine.workpiece_link_id].inverse()
-        mount = transforms[machine.tool_link_id].translation
-        tip = (mount[0], mount[1], mount[2] - tool_length)
-        origin = to_workpiece.transform_point(tip)
-        levers = (math.sqrt(sum(v * v for v in origin)), math.hypot(origin[0], origin[1]))
-        axial = to_workpiece.transform_point((tip[0], tip[1], tip[2] + 1.0))
-        if wb_inv is not None:
-            origin = wb_inv.transform_point(origin)
-            axial = wb_inv.transform_point(axial)
-        return origin, tuple(axial[index] - origin[index] for index in range(3)), levers
-
-    first_origin, first_axis, first_levers = tool_pose(before)
-    last_origin, last_axis, last_levers = tool_pose(after)
-    rotary_arc = _rotary_sweep_bound(machine, delta_a, delta_c, first_levers, last_levers, reach)
-    count = max(1, math.ceil((delta_xyz + rotary_arc) / sample_step))
-    for sample_index in range(1, count + 1):
-        fraction = sample_index / count
-        if fixed_rotary:
-            origin = tuple(
-                first_origin[index] + (last_origin[index] - first_origin[index]) * fraction
-                for index in range(3)
-            )
-            axis = tuple(
-                first_axis[index] + (last_axis[index] - first_axis[index]) * fraction
-                for index in range(3)
-            )
-        else:
-            joints = {
-                axis: before[axis] + (after[axis] - before[axis]) * fraction
-                for axis in ("X", "Y", "Z", "A", "C")
-            }
-            origin, axis, _lever = tool_pose(joints)
-        for radius, height, lower_step, upper_step in sections:
-            center = tuple(origin[index] + axis[index] * height for index in range(3))
-            samples.append((
-                center, radius, axis, lower_step, upper_step, label,
-                exempt_recent and sample_index == 1,
-                height, delta_xyz * (1.0 - fraction),
-            ))
-    return samples
+    return sample_move_general(
+        before, after, machine, tool_length, sections,
+        T_workpiece_from_build, sample_step,
+        label=label, exempt_recent=exempt_recent,
+    )
 
 
 def _rotary_sweep_bound(machine, delta_a, delta_c, first_levers, last_levers, reach) -> float:

@@ -232,7 +232,7 @@ class CurveGeometryPickerWidget(QGroupBox):
 
         self.hint_label = QLabel(self)
         self.hint_label.setWordWrap(True)
-        self.hint_label.setStyleSheet("color: #4a5a60; font-size: 11px;")
+        self.hint_label.hide()
         lay.addWidget(self.hint_label)
 
         self.edge_list_label = QLabel(self)
@@ -548,7 +548,7 @@ class CurveGeometryPickerWidget(QGroupBox):
         )
         added: set[str] = set()
         for f in adj_faces:
-            tag = "★ 邻面" if zh else "★ Adjacent"
+            tag = "邻面" if zh else "Adjacent"
             self.face_combo.addItem(
                 f"{tag} {f.face_id} ({f.surface_type}, {f.area:.0f} mm²)",
                 f.face_id,

@@ -23,7 +23,6 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSlider,
@@ -126,6 +125,14 @@ class CustomMachineImportDialog(QDialog):
         row.addWidget(browse)
         lay.addLayout(row)
 
+        self.step_error_label = QLabel("", w)
+        self.step_error_label.setWordWrap(True)
+        self.step_error_label.setStyleSheet(
+            "background:#FFE8E8;border:1px solid #C84B31;color:#7A2312;padding:5px;font-size:11px;"
+        )
+        self.step_error_label.setVisible(False)
+        lay.addWidget(self.step_error_label)
+
         self.body_table = QTableWidget(0, 3, w)
         self.body_table.setHorizontalHeaderLabels(
             ["Body ID", "Name / Tris", "Assigned Link Slot"]
@@ -146,11 +153,11 @@ class CustomMachineImportDialog(QDialog):
         for slot in MACHINE_LINK_SLOTS:
             row = QHBoxLayout()
             edit = QLineEdit(existing.get(slot, ""), w)
-            btn = QPushButton("..." if is_en else "浏览", w)
-            btn.setFixedWidth(48)
+            btn = QPushButton("Select..." if is_en else "选择...", w)
+            btn.setFixedWidth(62)
             btn.clicked.connect(lambda _c=False, e=edit: self._browse_stl(e))
-            clr = QPushButton("×", w)
-            clr.setFixedWidth(28)
+            clr = QPushButton("Clear" if is_en else "清除", w)
+            clr.setFixedWidth(46)
             clr.clicked.connect(edit.clear)
             row.addWidget(edit, 1)
             row.addWidget(btn)
@@ -177,8 +184,12 @@ class CustomMachineImportDialog(QDialog):
         is_en = self._language == "en"
         try:
             rows = inspect_step_bodies(path_str)
+            self.step_error_label.setVisible(False)
+            self.step_error_label.setText("")
         except Exception as exc:
-            QMessageBox.warning(self, "STEP Error", str(exc))
+            self.body_table.setRowCount(0)
+            self.step_error_label.setText(str(exc))
+            self.step_error_label.setVisible(True)
             return
         labels = LINK_LABELS_EN if is_en else LINK_LABELS_ZH
         self.body_table.setRowCount(len(rows))
@@ -262,8 +273,8 @@ class Step2MachinePreviewCard(QGroupBox):
         self.rot_slider.setValue(0)
         self.rot_slider.valueChanged.connect(self._update_pose)
 
-        self.zero_btn = QPushButton("零位", self)
-        self.zero_btn.setFixedWidth(48)
+        self.zero_btn = QPushButton("回零位", self)
+        self.zero_btn.setFixedWidth(64)
         self.zero_btn.clicked.connect(self._reset_pose)
         ctrl.addWidget(self.tilt_label)
         ctrl.addWidget(self.tilt_slider, 1)
@@ -279,7 +290,7 @@ class Step2MachinePreviewCard(QGroupBox):
         self._locale = normalize_language_code(language)
         is_en = base_ui_language(self._locale) == "en"
         self.setTitle("Machine Preview" if is_en else "设备模型预览")
-        self.zero_btn.setText("Zero" if is_en else "零位")
+        self.zero_btn.setText("Reset 0°" if is_en else "回零位")
         self._update_labels()
         if self._locale not in {"zh", "en"}:
             apply_i18n_to_window(self, self._locale)
@@ -339,10 +350,16 @@ class Step2MachinePreviewCard(QGroupBox):
         m_sig: tuple[Any, ...],
         c_sig: tuple[float | None, float | None],
     ) -> None:
+        if self._arch == "robotic_arm_6axis":
+            self.tilt_slider.setRange(-65, 65)
+            self.tilt_slider.setToolTip("Tilt: [-65°, 65°]")
+            self.rot_slider.setRange(-180, 180)
+            self.rot_slider.setToolTip("Azimuth: [-180°, 180°]")
+            return
         if len(m_sig) >= 7:
             t_lo, t_hi = int(round(float(m_sig[5]))), int(round(float(m_sig[6])))
         else:
-            t_lo, t_hi = (-60, 60) if self._arch == "head_table_bc" else (-95, 95)
+            t_lo, t_hi = (-95, 95)
         self.tilt_slider.setRange(t_lo, max(t_lo + 1, t_hi))
         axis_word = "B" if self._arch == "head_table_bc" else "A"
         self.tilt_slider.setToolTip(f"{axis_word}: [{t_lo}°, {t_hi}°]")
@@ -373,6 +390,10 @@ class Step2MachinePreviewCard(QGroupBox):
         self.rot_slider.setValue(0)
 
     def _update_labels(self) -> None:
+        if self._arch == "robotic_arm_6axis":
+            self.tilt_label.setText(f"Tilt {self.tilt_slider.value()}°")
+            self.rot_label.setText(f"Az {self.rot_slider.value()}°")
+            return
         axis_word = "B" if self._arch == "head_table_bc" else "A"
         self.tilt_label.setText(f"{axis_word} {self.tilt_slider.value()}°")
         self.rot_label.setText(f"C {self.rot_slider.value()}°")

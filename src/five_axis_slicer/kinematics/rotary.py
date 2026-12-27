@@ -34,6 +34,40 @@ from .xyzac import (
 )
 
 
+def _validate_and_dispatch_rotary(
+    toolpath: GeneratedToolpath,
+    profile: MachineProfile,
+    prescribed_angles_rad: Mapping[str, float],
+    angular_velocity_rad_s: float,
+    tool_length_mm: float,
+    fixed_machine_nozzle_axis: Vector3,
+    T_workpiece_from_build: RigidTransform | None,
+) -> tuple[dict[str, float], MachineAxisTrajectory | None]:
+    if not math.isfinite(angular_velocity_rad_s) or angular_velocity_rad_s <= 0.0:
+        raise ValueError("rotary.angular_velocity_rad_s_invalid")
+    if not math.isfinite(tool_length_mm) or tool_length_mm < 0.0:
+        raise ValueError("tool_length_mm must be finite and non-negative")
+    point_ids = {point.point_id for point in toolpath.points}
+    missing = point_ids - set(prescribed_angles_rad)
+    extra = set(prescribed_angles_rad) - point_ids
+    if missing or extra:
+        raise ValueError(
+            f"rotary.prescribed_phase_mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
+        )
+    angles = {key: float(value) for key, value in prescribed_angles_rad.items()}
+    if any(not math.isfinite(value) for value in angles.values()):
+        raise ValueError("rotary.period_non_finite")
+    from .general_5axis import dispatch_non_standard_trajectory
+
+    alt = dispatch_non_standard_trajectory(
+        toolpath, profile, tool_length_mm=tool_length_mm,
+        fixed_machine_nozzle_axis=fixed_machine_nozzle_axis,
+        T_workpiece_from_build=T_workpiece_from_build,
+        prescribed_angles_rad=angles, angular_velocity_rad_s=angular_velocity_rad_s,
+    )
+    return angles, alt
+
+
 def solve_prescribed_rotary_trajectory(
     toolpath: GeneratedToolpath,
     profile: MachineProfile,
@@ -54,22 +88,12 @@ def solve_prescribed_rotary_trajectory(
     crossing or complete turn cannot silently collapse to a shorter branch.
     The accepted A/C values are checked by FK for every point.
     """
-
-    if not math.isfinite(angular_velocity_rad_s) or angular_velocity_rad_s <= 0.0:
-        raise ValueError("rotary.angular_velocity_rad_s_invalid")
-    if not math.isfinite(tool_length_mm) or tool_length_mm < 0.0:
-        raise ValueError("tool_length_mm must be finite and non-negative")
-    point_ids = {point.point_id for point in toolpath.points}
-    missing = point_ids - set(prescribed_angles_rad)
-    extra = set(prescribed_angles_rad) - point_ids
-    if missing or extra:
-        raise ValueError(
-            f"rotary.prescribed_phase_mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
-        )
-    angles = {key: float(value) for key, value in prescribed_angles_rad.items()}
-    if any(not math.isfinite(value) for value in angles.values()):
-        raise ValueError("rotary.period_non_finite")
-
+    angles, alt = _validate_and_dispatch_rotary(
+        toolpath, profile, prescribed_angles_rad, angular_velocity_rad_s,
+        tool_length_mm, fixed_machine_nozzle_axis, T_workpiece_from_build,
+    )
+    if alt is not None:
+        return alt
     axes = _xyzac_axes(profile)
     fixed_axis = _unit(fixed_machine_nozzle_axis)
     samples: list[MachineAxisSample] = []

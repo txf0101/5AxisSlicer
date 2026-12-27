@@ -209,10 +209,15 @@ def _prepare_blade(
 def _build_radial_builders(blades, operation_prefix, parameters, cancelled, *, progress=None):
     if parameters.blade_order == "layer_synchronous":
         builder = _RadialPathBuilder(f"{operation_prefix}-blades", parameters)
-        jobs = sorted(
+        raw_jobs = sorted(
             (layer.z_mm, blade_index, layer_index)
             for blade_index, (_, layers, *_rest) in enumerate(blades)
             for layer_index, layer in enumerate(layers)
+        )
+        # Serpentine (boustrophedon) blade order prevents monotonic ±360° C winding!
+        jobs = sorted(
+            raw_jobs,
+            key=lambda item: (item[0], item[2], -item[1] if item[2] % 2 else item[1]),
         )
         total_jobs = len(jobs)
         step_report = max(1, total_jobs // 24)
@@ -353,10 +358,15 @@ def _manufacturing_layers(model, selection, parameters, *, cancelled=None, layer
         parameters.bead_width_mm / 2,
         cancelled=cancelled,
     )
-    count = math.ceil(
-        (outer_max + parameters.layer_height_mm / 2 - support_radius) / parameters.layer_height_mm
+    start_radius = support_radius + min(
+        0.45 * parameters.layer_height_mm,
+        0.35 * parameters.bead_width_mm,
+        0.12,
     )
-    radii = tuple(support_radius + index * parameters.layer_height_mm for index in range(count + 1))
+    count = math.ceil(
+        (outer_max + parameters.layer_height_mm / 2 - start_radius) / parameters.layer_height_mm
+    )
+    radii = tuple(start_radius + index * parameters.layer_height_mm for index in range(count + 1))
     layers = []
     bridge_count = 0
     total_r = len(radii)

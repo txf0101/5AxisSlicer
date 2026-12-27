@@ -6,12 +6,15 @@ from pathlib import Path
 from typing import Any
 
 def _bundled_controller_setup(source_path: Path) -> tuple[str | None, float]:
-    """Recognize only the bundled NC profile's explicit machine declaration."""
+    """Recognize explicit machine/architecture declarations in imported NC headers."""
 
     from .manufacturing.own_printer import OWN_AC_ID
     from .manufacturing.preview_kinematics import OWN_AC_PREVIEW_SEMANTICS
 
-    profile_id, machine_id, axis_map, tool_length = _read_header(source_path)
+    profile_id, machine_id, axis_map, tool_length, arch = _read_header(source_path)
+    if arch in {"corexy_ac", "i3_ac", "head_table_bc", "robotic_arm_6axis"}:
+        eff_len = 12.5 if tool_length is None else tool_length
+        return f"arch.{arch}.v1", eff_len
     if profile_id is None and machine_id == OWN_AC_ID:
         if axis_map != {axis: axis for axis in "XYZAC"}:
             return None, 0.0
@@ -24,44 +27,56 @@ def _bundled_controller_setup(source_path: Path) -> tuple[str | None, float]:
         return None, 0.0
     return OWN_AC_PREVIEW_SEMANTICS, tool_length
 
+def _parse_json_field(raw: bytes, key: str | None = None) -> tuple[bool, Any]:
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return False, None
+    if key is None:
+        return True, data
+    return True, (data.get(key) if isinstance(data, dict) else None)
+
+
+def _apply_header_line(line: bytes, state: dict[str, Any]) -> bool:
+    for prefix, field, key in (
+        (b"; CONTROLLER_PROFILE ", "profile_id", "machine_profile_id"),
+        (b"; MACHINE_PROFILE ", "machine_id", "id"),
+        (b"; CONTROLLER_AXIS_MAP ", "axis_map", None),
+    ):
+        if line.startswith(prefix):
+            ok, val = _parse_json_field(line[len(prefix) :], key)
+            if not ok:
+                return False
+            if val is not None or key is None:
+                state[field] = val
+            return True
+    if line.startswith(b"; TOOL_LENGTH_MM "):
+        try:
+            value = float(line[17:])
+            if math.isfinite(value) and value >= 0.0:
+                state["tool_length"] = value
+        except ValueError:
+            pass
+    elif line.startswith(b"; MACHINE_ARCHITECTURE "):
+        text = line[23:].decode("utf-8", errors="ignore").strip().lower()
+        if text:
+            state["arch"] = text
+    return True
+
+
 def _read_header(source_path: Path):
-    prefix = b"; CONTROLLER_PROFILE "
-    machine_prefix = b"; MACHINE_PROFILE "
-    axis_prefix = b"; CONTROLLER_AXIS_MAP "
-    tool_prefix = b"; TOOL_LENGTH_MM "
-    profile_id: str | None = None
-    machine_id: str | None = None
-    axis_map: Any = None
-    tool_length: float | None = None
+    state: dict[str, Any] = {
+        "profile_id": None, "machine_id": None, "axis_map": None,
+        "tool_length": None, "arch": None,
+    }
     with source_path.open("rb") as stream:
         for line in stream.read(32768).splitlines():
-            if line.startswith(prefix):
-                try:
-                    profile = json.loads(line[len(prefix) :])
-                except (ValueError, UnicodeDecodeError):
-                    return None, None, None, None
-                if isinstance(profile, dict):
-                    profile_id = profile.get("machine_profile_id")
-            elif line.startswith(machine_prefix):
-                try:
-                    profile = json.loads(line[len(machine_prefix) :])
-                except (ValueError, UnicodeDecodeError):
-                    return None, None, None, None
-                if isinstance(profile, dict):
-                    machine_id = profile.get("id")
-            elif line.startswith(axis_prefix):
-                try:
-                    axis_map = json.loads(line[len(axis_prefix) :])
-                except (ValueError, UnicodeDecodeError):
-                    return None, None, None, None
-            elif line.startswith(tool_prefix):
-                try:
-                    value = float(line[len(tool_prefix) :])
-                except ValueError:
-                    continue
-                if math.isfinite(value) and value >= 0.0:
-                    tool_length = value
-    return profile_id, machine_id, axis_map, tool_length
+            if not _apply_header_line(line, state):
+                return None, None, None, None, None
+    return (
+        state["profile_id"], state["machine_id"], state["axis_map"],
+        state["tool_length"], state["arch"],
+    )
 
 
 def _manifest_tool_length(source_path: Path, profile_id: str) -> float | None:

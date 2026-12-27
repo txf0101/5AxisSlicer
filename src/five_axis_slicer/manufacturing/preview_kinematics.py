@@ -212,6 +212,19 @@ class PreviewTransformCache:
         return transform
 
 
+def _try_multi_arch_motion(
+    machine_start, machine_end, rotary_start, rotary_end, semantics_id, tool_length_mm
+):
+    if semantics_id is None or not semantics_id.startswith("arch."):
+        return None
+    from .preview_multi_arch import reconstruct_multi_arch_motion
+
+    return reconstruct_multi_arch_motion(
+        machine_start, machine_end, rotary_start, rotary_end,
+        semantics_id, tool_length_mm, PreviewMotionReconstruction,
+    )
+
+
 def reconstruct_preview_motion(
     machine_start: tuple[float, float, float],
     machine_end: tuple[float, float, float],
@@ -225,9 +238,13 @@ def reconstruct_preview_motion(
     transform_cache: PreviewTransformCache | None = None,
 ) -> PreviewMotionReconstruction:
     """Reconstruct a complete motion atomically or preserve both machine points."""
-
-    start = _vector3(machine_start, "machine_start")
-    end = _vector3(machine_end, "machine_end")
+    multi = _try_multi_arch_motion(
+        machine_start, machine_end, rotary_start, rotary_end,
+        controller_semantics, tool_length_mm,
+    )
+    if multi is not None:
+        return multi
+    start, end = _vector3(machine_start, "machine_start"), _vector3(machine_end, "machine_end")
     if not math.isfinite(tool_length_mm) or tool_length_mm < 0.0:
         raise ValueError("tool_length_mm must be finite and non-negative")
     nozzle_axis = _unit_vector3(fixed_machine_nozzle_axis, "fixed_machine_nozzle_axis")
@@ -237,15 +254,9 @@ def reconstruct_preview_motion(
         return _raw_motion(start, end, nozzle_axis, _unique_issues(start_issue, end_issue))
 
     present_words = set(start_values) | set(end_values)
-    active_words = {
-        word
-        for word, value in (*start_values.items(), *end_values.items())
-        if abs(value) > _ZERO_TOLERANCE
-    }
+    active_words = {w for w, v in (*start_values.items(), *end_values.items()) if abs(v) > _ZERO_TOLERANCE}
     semantics_required_words = active_words | (present_words & {"U", "V", "W"})
-    if not semantics_required_words and not (
-        controller_semantics == OWN_AC_PREVIEW_SEMANTICS and tool_length_mm
-    ):
+    if not semantics_required_words and not (controller_semantics == OWN_AC_PREVIEW_SEMANTICS and tool_length_mm):
         return _raw_motion(start, end, nozzle_axis)
 
     semantics = registry.get(controller_semantics)

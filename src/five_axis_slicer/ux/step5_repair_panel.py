@@ -483,10 +483,107 @@ def update_pose_readout(
     )
 
 
+def frame_sim_machine_view(viewer: Any) -> None:
+    import math
+
+    import numpy as np
+
+    mach = viewer._prusa.machine
+    cx, cy, cz = mach.scene_focus_center()
+    viewer._yaw = math.radians(38.0)
+    viewer._pitch = math.radians(50.0)
+    viewer._view_up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    viewer._center = np.array([cx, cy, cz], dtype=np.float32)
+    viewer._pan = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    rad = max(mach.bounding_radius(), 80.0)
+    viewer._radius = rad
+    viewer._distance = rad * 2.25
+    viewer.update()
+
+
+def _active_step_segment(preview: Any, step_idx: int) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    from ..gcode_preview import TIMELINE_FLAG_HAS_SPATIAL_LENGTH
+
+    if preview is None:
+        return None
+    ta = getattr(preview, "timeline_arrays", None)
+    if ta is not None and ta.count > 0:
+        i = max(0, min(ta.count - 1, int(step_idx)))
+        if int(ta.flags[i]) & TIMELINE_FLAG_HAS_SPATIAL_LENGTH:
+            s, e = ta.starts[i], ta.ends[i]
+            return (float(s[0]), float(s[1]), float(s[2])), (float(e[0]), float(e[1]), float(e[2]))
+        return None
+    seq = preview.timeline if preview.timeline else preview.segments
+    if not seq:
+        return None
+    seg = seq[max(0, min(len(seq) - 1, int(step_idx)))]
+    return (seg.start, seg.end) if getattr(seg, "has_spatial_length", True) else None
+
+
+def apply_viewer_step_growth(
+    viewer: Any,
+    preview: Any,
+    step_idx: int,
+    step_count: int,
+    *,
+    progressive: bool,
+) -> None:
+    """Update GPU step-progress cap and active nozzle bead in O(1) without rebuilding VBOs."""
+    from ..opengl_viewer import CURRENT_COLOR
+
+    try:
+        from OpenGL.GL import GL_LINES
+    except Exception:  # pragma: no cover - headless fallback
+        GL_LINES = 1
+
+    idx = int(step_idx)
+    empty_start = progressive and idx <= 0 and step_count > 1
+    viewer.preview_settings.show_upcoming = not progressive
+    viewer.preview_settings.progress_index = idx
+    viewer._prusa.global_step_cap = None if not progressive else (-1 if empty_start else idx)
+    if hasattr(viewer, "_set_buffer"):
+        pts = None if (not progressive or empty_start) else _active_step_segment(preview, idx)
+        if pts is None:
+            viewer._set_buffer("current", [], [], GL_LINES)
+        else:
+            viewer._set_buffer("current", [pts[0], pts[1]], [CURRENT_COLOR, CURRENT_COLOR], GL_LINES)
+    viewer.update()
+
+
+def apply_step5_button_copy(page: Any, is_en: bool) -> None:
+    page.fit_btn.setText("Fit View" if is_en else "适屏")
+    page.iso_btn.setText("Iso View" if is_en else "等轴测")
+    page.reset_btn.setToolTip("Reset to empty plate (Home)" if is_en else "回到空底板起点（Home）")
+    page.prev_btn.setToolTip("Previous step" if is_en else "单步后退")
+    page.play_btn.setToolTip("Play / Pause (Space)" if is_en else "播放 / 暂停（空格）")
+    page.next_btn.setToolTip("Next step" if is_en else "单步前进")
+    page.end_btn.setToolTip("Jump to finished part (End)" if is_en else "跳至成品终点（End）")
+
+
+def handle_step5_key(page: Any, event: Any) -> bool:
+    from PyQt5.QtCore import Qt
+
+    key = event.key()
+    if key == Qt.Key_Space:
+        page.toggle_playback()
+        return True
+    if key == Qt.Key_Home:
+        page._jump_to_step(0)
+        return True
+    if key == Qt.Key_End:
+        page._jump_to_step(max(0, page._step_count - 1))
+        return True
+    return False
+
+
 __all__ = [
     "SimLimitRepairCard",
+    "apply_step5_button_copy",
+    "apply_viewer_step_growth",
     "check_and_confirm_export_safety",
     "execute_page_repair",
+    "frame_sim_machine_view",
+    "handle_step5_key",
     "resolve_export_gcode_source",
     "run_export_job",
     "update_pose_readout",

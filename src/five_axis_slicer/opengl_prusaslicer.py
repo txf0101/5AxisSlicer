@@ -379,13 +379,8 @@ class PrusaSlicerGpuRenderer:
         self.color_scheme: str = "role"
         self.section_cut_mode: str = "z_plane"
         self.section_cut_fraction: float = 1.0
-        self.special_visible: dict[str, bool] = {
-            "travel": False,
-            "retract": False,
-            "prime": False,
-            "wipe": False,
-            "seam": False,
-        }
+        self.global_step_cap: int | None = None
+        self.special_visible: dict[str, bool] = {"travel": False, "retract": False, "prime": False, "wipe": False, "seam": False}
         self.palette_array = np.asarray(
             [ROLE_COLORS[name] for name in ROLE_NAMES], dtype=np.float32
         )
@@ -411,6 +406,7 @@ class PrusaSlicerGpuRenderer:
         self.stats = None
         self._dirty = False
         self._nbytes = 0
+        self.global_step_cap = None
         for k in SPECIAL_KEYS:
             self._special_counts[k] = 0
 
@@ -431,6 +427,7 @@ class PrusaSlicerGpuRenderer:
         self._packed = source._packed
         self.stats = source.stats
         self._nbytes = source._nbytes
+        self.global_step_cap = None
         self._dirty = self._packed is not None
         return self.stats
 
@@ -445,6 +442,7 @@ class PrusaSlicerGpuRenderer:
         if packed is None:
             packed = _build_python_fallback(arrs)
         self._packed = packed
+        self.global_step_cap = None
         self._dirty = True
         orbit_v = packed.get("orbit_solid_verts")
         orbit_i = packed.get("orbit_solid_indices")
@@ -953,10 +951,10 @@ def draw_viewer_path_layer(viewer: Any, scene_mvp: np.ndarray, line_scale: float
     )
     interactive_orbit = bool(getattr(viewer, "_interaction_preview", False))
     if use_prusa:
+        raw_cap = viewer._prusa.global_step_cap
         step_cap = (
-            None
-            if viewer.preview_settings.show_upcoming
-            else int(viewer.preview_settings.progress_index)
+            None if viewer.preview_settings.show_upcoming
+            else int(viewer.preview_settings.progress_index if raw_cap is None else raw_cap)
         )
         draws = viewer._prusa.draw(
             part_mvp,

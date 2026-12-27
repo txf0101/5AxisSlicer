@@ -284,8 +284,8 @@ def generate(page: Any) -> None:
                 and build is not None
             ):
                 pre = preview_from_generated_toolpath(
-                    result.toolpath,
-                    source_from_build=build.T_target_from_source.inverse(),
+                    result.toolpath, source_from_build=build.T_target_from_source.inverse(),
+                    trajectory=getattr(result, "trajectory", None),
                 )
             return payload_res, pre
 
@@ -337,7 +337,11 @@ def preview(page: Any) -> None:
             raise ValueError(page._t("generation_preview_unavailable"))
         inv_tf = build.T_target_from_source.inverse()
         path_preview = run_in_background_thread(
-            lambda: preview_from_generated_toolpath(result.toolpath, source_from_build=inv_tf),
+            lambda: preview_from_generated_toolpath(
+                result.toolpath,
+                source_from_build=inv_tf,
+                trajectory=getattr(result, "trajectory", None),
+            ),
             parent=page,
         )
         if hasattr(page.viewer, "load_gcode_preview"):

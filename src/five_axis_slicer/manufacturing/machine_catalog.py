@@ -15,11 +15,18 @@ from typing import Any
 
 from .machine import BuildSurface, JointSpec, MachineProfile, MountDatum, PostAxisMap
 
-ARCHITECTURE_KINDS: tuple[str, ...] = ("corexy_ac", "i3_ac", "head_table_bc", "cartesian")
+ARCHITECTURE_KINDS: tuple[str, ...] = (
+    "corexy_ac",
+    "i3_ac",
+    "head_table_bc",
+    "robotic_arm_6axis",
+    "cartesian",
+)
 FIRMWARE_DIALECT_KEYS: tuple[str, ...] = (
     "klipper_5axis",
     "rrf_duet_5axis",
     "marlin_5axis",
+    "robot_6axis_am",
     "own_ac_reference",
 )
 _SETTINGS_ORG = "5AxisSclicer"
@@ -78,6 +85,18 @@ FIRMWARE_SPECS: dict[str, FirmwareDialectSpec] = {
         pa_command="M900",
         default_pa_value=0.06,
     ),
+    "robot_6axis_am": FirmwareDialectSpec(
+        key="robot_6axis_am",
+        title_zh="六轴机械臂增材方言 (Robot 6-Axis AM)",
+        title_en="Robot 6-Axis AM G-code",
+        summary_zh="$BASE/$TOOL 坐标系 / TCP+RPY (X Y Z A B C) + 关节角注释 (; JOINTS_DEG)",
+        summary_en="$BASE/$TOOL frames / TCP+RPY (X Y Z A B C) + joint telemetry (; JOINTS_DEG)",
+        default_rotary_words=("A", "C"),
+        default_extrusion_mode="relative",
+        fan_scale=255.0,
+        pa_command="",
+        default_pa_value=0.0,
+    ),
     "own_ac_reference": FirmwareDialectSpec(
         key="own_ac_reference",
         title_zh="标准离线核验方言 (Own-AC)",
@@ -96,12 +115,14 @@ ARCHITECTURE_LABELS_ZH: dict[str, str] = {
     "corexy_ac": "CoreXY + AC 双转台（箱体框架）",
     "i3_ac": "i3 龙门 + AC 双转台（Y 移床）",
     "head_table_bc": "B 摆头 + C 转台（喷头倾转）",
+    "robotic_arm_6axis": "六轴增材制造机械臂（6R + 固定热床台）",
     "cartesian": "三轴笛卡尔基准",
 }
 ARCHITECTURE_LABELS_EN: dict[str, str] = {
     "corexy_ac": "CoreXY + AC Dual-Rotary Table",
     "i3_ac": "i3 Gantry + AC Table (Moving Y Bed)",
     "head_table_bc": "B-Tilting Head + C Rotary Table",
+    "robotic_arm_6axis": "6-Axis AM Robotic Arm (6R + Fixed Pedestal)",
     "cartesian": "3-Axis Cartesian Reference",
 }
 ROTARY_PAIR_PRESETS: tuple[tuple[str, str], ...] = (
@@ -308,9 +329,9 @@ def corexy_ac_profile() -> MachineProfile:
         model="CoreXY-AC 5-Axis FDM",
         source_uri="builtin://machine/corexy-ac/v1",
         joints=(
-            _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), hi=300.0, vel=180.0, acc=3000.0),
-            _lin_joint("Y", "x_carriage", "y_carriage", (0.0, 1.0, 0.0), hi=300.0, vel=180.0, acc=3000.0),
-            _lin_joint("Z", "y_carriage", "tool", (0.0, 0.0, 1.0), hi=300.0, vel=20.0, acc=500.0),
+            _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), lo=-150.0, hi=150.0, vel=180.0, acc=3000.0),
+            _lin_joint("Y", "x_carriage", "y_carriage", (0.0, 1.0, 0.0), lo=-150.0, hi=150.0, vel=180.0, acc=3000.0),
+            _lin_joint("Z", "y_carriage", "tool", (0.0, 0.0, 1.0), lo=-40.0, hi=300.0, vel=20.0, acc=500.0),
             _rot_joint("A", "machine", "a_cradle", (1.0, 0.0, 0.0), motion_side="workpiece", lo_deg=-105.0, hi_deg=105.0),
             _rot_joint("C", "a_cradle", "c_table", (0.0, 0.0, 1.0), motion_side="workpiece", lo_deg=-360.0, hi_deg=360.0, vel_deg=120.0),
         ),
@@ -334,9 +355,9 @@ def i3_ac_profile() -> MachineProfile:
         model="i3-AC 5-Axis FDM",
         source_uri="builtin://machine/i3-ac/v1",
         joints=(
-            _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), hi=250.0, vel=120.0, acc=1800.0),
-            _lin_joint("Z", "x_carriage", "tool", (0.0, 0.0, 1.0), hi=250.0, vel=15.0, acc=300.0),
-            _lin_joint("Y", "machine", "y_bed", (0.0, 1.0, 0.0), motion_side="workpiece", hi=250.0, vel=100.0, acc=1200.0),
+            _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), lo=-125.0, hi=125.0, vel=120.0, acc=1800.0),
+            _lin_joint("Z", "x_carriage", "tool", (0.0, 0.0, 1.0), lo=-40.0, hi=250.0, vel=15.0, acc=300.0),
+            _lin_joint("Y", "machine", "y_bed", (0.0, 1.0, 0.0), motion_side="workpiece", lo=-125.0, hi=125.0, vel=100.0, acc=1200.0),
             _rot_joint("A", "y_bed", "a_cradle", (1.0, 0.0, 0.0), motion_side="workpiece", lo_deg=-95.0, hi_deg=95.0, vel_deg=60.0),
             _rot_joint("C", "a_cradle", "c_table", (0.0, 0.0, 1.0), motion_side="workpiece", lo_deg=-360.0, hi_deg=360.0, vel_deg=100.0),
         ),
@@ -360,9 +381,9 @@ def head_table_bc_profile() -> MachineProfile:
         model="BC Head-Table 5-Axis FDM",
         source_uri="builtin://machine/head-table-bc/v1",
         joints=(
-            _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), hi=300.0, vel=150.0, acc=2500.0),
-            _lin_joint("Y", "x_carriage", "y_carriage", (0.0, 1.0, 0.0), hi=300.0, vel=150.0, acc=2500.0),
-            _lin_joint("Z", "y_carriage", "z_head", (0.0, 0.0, 1.0), hi=280.0, vel=20.0, acc=400.0),
+            _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), lo=-150.0, hi=150.0, vel=150.0, acc=2500.0),
+            _lin_joint("Y", "x_carriage", "y_carriage", (0.0, 1.0, 0.0), lo=-150.0, hi=150.0, vel=150.0, acc=2500.0),
+            _lin_joint("Z", "y_carriage", "z_head", (0.0, 0.0, 1.0), lo=-40.0, hi=280.0, vel=20.0, acc=400.0),
             _rot_joint("B", "z_head", "tool", (0.0, 1.0, 0.0), motion_side="tool", lo_deg=-60.0, hi_deg=60.0, vel_deg=60.0),
             _rot_joint("C", "machine", "c_table", (0.0, 0.0, 1.0), motion_side="workpiece", lo_deg=-360.0, hi_deg=360.0, vel_deg=120.0),
         ),
@@ -371,10 +392,105 @@ def head_table_bc_profile() -> MachineProfile:
     ).validate()
 
 
+def _trans_4(tx: float, ty: float, tz: float, src: str, dst: str) -> Any:
+    from .coordinates import RigidTransform
+
+    mat = (
+        (1.0, 0.0, 0.0, float(tx)),
+        (0.0, 1.0, 0.0, float(ty)),
+        (0.0, 0.0, 1.0, float(tz)),
+        (0.0, 0.0, 0.0, 1.0),
+    )
+    return RigidTransform(mat, source_frame=src, target_frame=dst)
+
+
+def _robot_joint(
+    jid: str,
+    word: str,
+    parent: str,
+    child: str,
+    axis: tuple[float, float, float],
+    t_zero: tuple[float, float, float],
+    lo_deg: float,
+    hi_deg: float,
+    vel_deg: float,
+    acc_deg: float,
+) -> JointSpec:
+    return JointSpec(
+        joint_id=jid,
+        name=f"{jid} robot revolute axis",
+        parent_link_id=parent,
+        child_link_id=child,
+        joint_type="rotary",
+        motion_side="tool",
+        axis_direction=axis,
+        rotation_center_mm=t_zero,
+        soft_limit_min=math.radians(lo_deg),
+        soft_limit_max=math.radians(hi_deg),
+        max_velocity=math.radians(vel_deg),
+        max_acceleration=math.radians(acc_deg),
+        T_parent_from_child_zero=_trans_4(t_zero[0], t_zero[1], t_zero[2], child, parent),
+        post_axis_map=PostAxisMap(word, "deg"),
+    )
+
+
+def robotic_arm_6axis_profile(
+    *,
+    profile_id: str = "builtin.machine.robotic_arm_6axis.v1",
+    name: str = "六轴增材制造机械臂 / 6-Axis AM Robotic Arm",
+    bed_diameter_mm: float = 320.0,
+    base_x_mm: float = -420.0,
+    base_z_mm: float = 220.0,
+    a1_mm: float = 60.0,
+    l2_mm: float = 360.0,
+    d4_mm: float = 340.0,
+    flange_len_mm: float = 65.0,
+) -> MachineProfile:
+    """Built-in 6R spherical-wrist industrial AM robotic arm + fixed heated pedestal."""
+    plate = BuildSurface(
+        "robotic_arm_pedestal_plate",
+        "Stationary heated AM pedestal",
+        "circle",
+        diameter_mm=float(bed_diameter_mm),
+        thickness_mm=12.0,
+    )
+    return MachineProfile(
+        profile_id=profile_id,
+        name=name,
+        version=1,
+        root_link_id="machine",
+        tool_link_id="tool_flange",
+        workpiece_link_id="machine",
+        reference_only=False,
+        manufacturer="5AxisSclicer",
+        model="AM-6R-700 Robotic Cell",
+        source_uri="builtin://machine/robotic-arm-6axis/v1",
+        joints=(
+            _robot_joint("J1", "U", "machine", "j1_link", (0.0, 0.0, 1.0), (base_x_mm, 0.0, base_z_mm), -180.0, 180.0, 120.0, 240.0),
+            _robot_joint("J2", "V", "j1_link", "j2_link", (0.0, 1.0, 0.0), (a1_mm, 0.0, 0.0), -110.0, 130.0, 100.0, 200.0),
+            _robot_joint("J3", "W", "j2_link", "j3_link", (0.0, 1.0, 0.0), (0.0, 0.0, l2_mm), -150.0, 150.0, 120.0, 240.0),
+            _robot_joint("J4", "A", "j3_link", "j4_link", (1.0, 0.0, 0.0), (d4_mm, 0.0, 0.0), -200.0, 200.0, 180.0, 360.0),
+            _robot_joint("J5", "B", "j4_link", "j5_link", (0.0, 1.0, 0.0), (0.0, 0.0, 0.0), -135.0, 135.0, 180.0, 360.0),
+            _robot_joint("J6", "C", "j5_link", "tool_flange", (0.0, 0.0, 1.0), (0.0, 0.0, -flange_len_mm), -360.0, 360.0, 220.0, 440.0),
+        ),
+        mount_datums=(
+            MountDatum(
+                "build_plate_mount",
+                "Pedestal center",
+                "machine",
+                build_surface_id=plate.surface_id,
+            ),
+        ),
+        build_surfaces=(plate,),
+    ).validate()
+
+
 def _infer_from_joints(joints: Any) -> str:
     rotaries = [j for j in joints if getattr(j, "joint_type", "") == "rotary"]
     if not rotaries:
         return "cartesian"
+    if len(rotaries) >= 6:
+        return "robotic_arm_6axis"
     if any(getattr(j, "motion_side", "") == "tool" for j in rotaries):
         return "head_table_bc"
     if any(getattr(j, "joint_id", "") == "Y" and getattr(j, "motion_side", "") == "workpiece" for j in joints):
@@ -392,6 +508,8 @@ def infer_machine_architecture(
     if machine_profile is None:
         return "corexy_ac"
     pid = str(getattr(machine_profile, "profile_id", "") or "").lower()
+    if "robot" in pid or "6axis" in pid or "6r" in pid:
+        return "robotic_arm_6axis"
     if "head_table" in pid or "bc" in pid:
         return "head_table_bc"
     if "i3" in pid:
@@ -413,5 +531,6 @@ __all__ = [
     "i3_ac_profile",
     "infer_machine_architecture",
     "load_hardware_output_config",
+    "robotic_arm_6axis_profile",
     "save_hardware_output_config",
 ]

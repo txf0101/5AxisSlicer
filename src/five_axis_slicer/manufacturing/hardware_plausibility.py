@@ -23,7 +23,7 @@ def _check_table_and_travels(
     diam: float,
 ) -> None:
     xy_min = min(tx, ty)
-    ratio = 1.15 if architecture == "head_table_bc" else 0.90
+    ratio = 1.15 if architecture in ("head_table_bc", "robotic_arm_6axis") else 0.90
     if diam > xy_min * ratio:
         issues.append(
             PlausibilityIssue(
@@ -32,17 +32,18 @@ def _check_table_and_travels(
                 f"Rotary table Ø{diam:.0f} mm crowds/exceeds XY travel ({tx:.0f}×{ty:.0f} mm).",
             )
         )
-    max_d = 450.0 if architecture == "head_table_bc" else 320.0
+    max_d = 1200.0 if architecture == "robotic_arm_6axis" else (450.0 if architecture == "head_table_bc" else 320.0)
     if diam > max_d or diam < 70.0:
         issues.append(
             PlausibilityIssue(
                 "table_extreme_size",
-                f"转台直径 Ø{diam:.0f} mm 超出常规桌面五轴范围（70–{max_d:.0f} mm），转动惯量或装夹空间异常。",
+                f"转台直径 Ø{diam:.0f} mm 超出常规范围（70–{max_d:.0f} mm），转动惯量或装夹空间异常。",
                 f"Table diameter Ø{diam:.0f} mm is outside typical 70–{max_d:.0f} mm range.",
             )
         )
-    max_y = 420.0 if architecture == "i3_ac" else 600.0
-    if tx > 600.0 or ty > max_y or tz > 600.0:
+    max_xy = 1400.0 if architecture == "robotic_arm_6axis" else 600.0
+    max_y = 420.0 if architecture == "i3_ac" else max_xy
+    if tx > max_xy or ty > max_y or tz > max_xy:
         issues.append(
             PlausibilityIssue(
                 "travel_extreme_large",
@@ -81,7 +82,11 @@ def _check_ratio_limits_speed(
                 f"Extreme gantry aspect ratio ({tx:.0f}×{ty:.0f}×{tz:.0f} mm, ratio > 3.5).",
             )
         )
-    tilt_lim = 75.0 if architecture == "head_table_bc" else 115.0
+    tilt_lim = (
+        140.0
+        if architecture == "robotic_arm_6axis"
+        else (75.0 if architecture == "head_table_bc" else 115.0)
+    )
     if not skip_tilt_check and (tilt_min_deg < -tilt_lim or tilt_max_deg > tilt_lim):
         issues.append(
             PlausibilityIssue(

@@ -471,7 +471,14 @@ class FreeformController:
         ):
             raise ValueError("CAD source changed on disk")
         if self._controller_profile.machine_profile_id != self.machine_profile().profile_id:
-            raise ValueError("controller profile does not match selected machine")
+            if self._controller_profile.profile_id.startswith("builtin.controller."):
+                from .postprocessing.transition_multi_arch import controller_profile_for_machine
+
+                self._controller_profile = controller_profile_for_machine(
+                    self.machine_profile(), self._controller_profile
+                )
+            else:
+                raise ValueError("controller profile does not match selected machine")
 
     def _input_fingerprint(self, operation):
         source = Path(self._cad_model.source_path) if self._cad_model is not None else None

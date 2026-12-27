@@ -1,4 +1,4 @@
-<h1 align="center">5AxisSlicer V3.0</h1>
+<h1 align="center">5AxisSlicer V3.1</h1>
 
 <p align="center"><strong>Native-STEP 5-Axis Additive Manufacturing Slicer &amp; Motion Simulation Workbench</strong></p>
 
@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-V3.0-1C7383?style=flat-square" alt="Version V3.0">
+  <img src="https://img.shields.io/badge/Version-V3.1-1C7383?style=flat-square" alt="Version V3.1">
   <img src="https://img.shields.io/badge/Python-3.10%20--%203.12-3776AB?style=flat-square" alt="Python 3.10-3.12">
   <img src="https://img.shields.io/badge/UI-PyQt5%20%7C%20OpenGL%20%7C%20VTK-0F8B6C?style=flat-square" alt="PyQt5 OpenGL VTK">
   <img src="https://img.shields.io/badge/Languages-10%20Locales-4E555E?style=flat-square" alt="10 Languages">
@@ -21,17 +21,26 @@
 **5AxisSlicer** is a desktop 5-axis slicing workbench built for polymer/resin 5-axis additive manufacturing. Unlike mesh-only slicers that approximate curved surfaces with triangles, 5AxisSlicer operates directly on native **CAD B-Rep solids (`.STEP` / `.STP`)** to preserve exact surface normals and topology—enabling support-free printing of curved tubes, blisks, twisted fan blades, freeform shells, and rotary mandrels—while also supporting quick slicing of `.STL` / `.OBJ` / `.3MF` meshes.
 
 - **5-Step Guided Workflow** &nbsp;Industrial startup splash card and linear top stepper (`1. Import Model` → `2. Hardware` → `3. Coordinates` → `4. Slicing` → `5. Simulation & Export`) with one-click geometry auto-detection—no manual JSON editing required.
-- **Multi-Architecture & Multi-Firmware Post-Processing (Zero Re-Slicing)** &nbsp;Built-in parametric 3D CAD rigs (`CoreXY + AC Trunnion`, `i3 Gantry + AC Trunnion`, `B-Tilting Head + C-Table`, `Own AC FDM`, plus custom multi-part STEP/STL machine import), parametric travel/turntable/nozzle/rotary-limit sizing with plausibility checks, and instant dialect output for **Klipper 5-Axis**, **RepRapFirmware (Duet) 5-Axis**, **Marlin 2.1+ 5-Axis**, and **Own-AC Reference**.
+- **Multi-Architecture & Multi-Firmware Post-Processing (Zero Re-Slicing)** &nbsp;Built-in parametric 3D CAD rigs (`CoreXY + AC Trunnion`, `i3 Gantry + AC Trunnion`, `B-Tilting Head + C-Table`, `Own AC FDM`, `6-Axis AM Robotic Arm`, plus custom multi-part STEP/STL machine import), parametric travel/turntable/nozzle/rotary-limit sizing with plausibility checks, and instant dialect output for **Klipper 5-Axis**, **RepRapFirmware (Duet) 5-Axis**, **Marlin 2.1+ 5-Axis**, **Own-AC Reference**, and **Robot 6-Axis AM**.
 - **PrusaSlicer-Grade 60 FPS 3D Volumetric Preview & Section Cut** &nbsp;GPU-instanced 3D bead rendering handles 2M+ segments smoothly without point-cloud degradation, paired with a floating per-feature time/filament HUD, 5-axis sparse infill (`Grid`, `Gyroid`, `Triangles`, `Concentric`, `Lines`), and `Z-Plane` / `Cylindrical` / `Spherical` section cuts.
-- **Full-Machine Collision Simulation & Closed-Loop Limit Recovery** &nbsp;Vectorized attitude singularity, nozzle/IPW/machine collision, and heated-bed cable-twist limit checking, plus one-click `C`-axis zero-offset shift, safe lift & smooth `C` unwind, TCP-preserving `A/B` tilt clamping, and pre-export risk interception.
+- **Full-Machine Collision Simulation & Closed-Loop Limit Recovery** &nbsp;Vectorized attitude singularity, nozzle/IPW/machine collision, and heated-bed cable-twist / 6R reach & wrist-singularity checking, root-cause diagnosis & adjustment prescription cards, plus one-click `C`-axis zero-offset shift, rotary-jump subdivision, safe lift & smooth `C` unwind, TCP-preserving `A/B` tilt clamping, and pre-export risk interception.
 - **Interactive Animated Parameter Glossary** &nbsp;Hover any key parameter label for concise explanations paired with 16 animated GIFs localized across all 10 UI languages.
+
+---
+
+## 🆕 What's New in V3.1
+
+- **6-Axis AM Robotic Arm (`robotic_arm_6axis`) & `robot_6axis_am` Post-Processor** &nbsp;Built-in 8-link PBR 3D articulated industrial robot arm with a stationary heated PEI pedestal, closed-form Pieper spherical-wrist 6R inverse/forward kinematics across all 5 workbenches, `$BASE` / `$TOOL` + Cartesian TCP/RPY (`X Y Z A B C`) + `; JOINTS_DEG J1..J6` NC output and readback, live Step 2 Tilt/Azimuth pose preview, and Step 5 reach, `J1..J6` joint-limit, and `J5` wrist-singularity verification.
+- **Actionable Step 5 Root-Cause Diagnosis & Adjustment Prescriptions** &nbsp;Groups raw issue entries by root cause (deposited-layer interference, table/chuck collision, pole/wrist singularity, cable twist / reach limits) into prescription cards with concrete guidance across **Print Process (Step 4)**, **Hardware (Step 2)**, **Placement (Step 3)**, and **CAD Geometry**, complete with category filter buttons, one-click Step 2/3/4 jump buttons, and one-click rotary-jump subdivision repair.
+- **Rebuilt Zero-Clipping `B-Tilting Head + C-Table` Rig & 5×5 Matrix Verification** &nbsp;Re-engineered 3D gantry geometry with a raised X-bridge clearing Y-rails, dedicated vertical Z-axis dual-rail/ballscrew guide column with sliding Z-ram, continuous C-table kinematics without zero-tilt phase jumps, and end-to-end slicing, IK/FK, G-code readback, and simulation verified across all **5 built-in machine architectures × 5 workbenches (25/25 combinations)**.
+- **Serpentine Multi-Blade Path Ordering & Accurate Nozzle-Cone Collision Engine** &nbsp;Boustrophedon multi-blade traversal eliminating monotonic `±360°` C-axis windup jumps, single-bead medial centerline fallback for thin blade trailing edges, and corrected downward nozzle-cone + heater-block C++17 IPW collision geometry with travel/layer-preserving segment sampling.
 
 ---
 
 ## ✨ 3D Volumetric Slicing & Internal Inspection
 
 <p align="center">
-  <img src="docs/guides/assets/readme_v3/freeform_slicing_bead_preview.jpg" width="100%" alt="5AxisSlicer V3.0 Step 4 Freeform 3D volumetric bead preview with floating Slicing Result HUD and Section Cut control">
+  <img src="docs/guides/assets/readme_v3/freeform_slicing_bead_preview.jpg" width="100%" alt="5AxisSlicer V3.1 Step 4 Freeform 3D volumetric bead preview with floating Slicing Result HUD and Section Cut control">
 </p>
 
 - **Smooth 2M+ Segment Bead Preview**: Monolithic hub + 3 twisted fan blades (`2,118,482` segments, `38.00 m · 113.34 g`, est. `7h31m`) rendered in real-time **Bead width** mode via GPU instancing without stalling orbit or zoom.
@@ -43,19 +52,19 @@
 ## 🛡️ 5-Axis Attitude, Collision & Limit Simulation
 
 <p align="center">
-  <img src="docs/guides/assets/readme_v3/step5_machine_collision_simulation.jpg" width="100%" alt="5AxisSlicer V3.0 Step 5 CoreXY + AC full-machine collision and singularity simulation view with detected issues and playback scrubber">
+  <img src="docs/guides/assets/readme_v3/step5_machine_collision_simulation.jpg" width="100%" alt="5AxisSlicer V3.1 Step 5 CoreXY + AC full-machine collision and singularity simulation view with detected issues and playback scrubber">
 </p>
 
 - **Live Full-Machine Verification**: Evaluates `2,157,836` steps directly on the active parametric 3D rig (here `CoreXY + AC · Klipper 5-Axis`) in **12.57 s**, seamlessly handed off from Step 4 or loaded from external `.gcode` + `.step` files.
-- **Actionable Diagnostics & Replay**: Real-time **Attitude & Collision Check** reports **Singularities**, **Collisions** (nozzle/cone vs. deposited IPW & table), and **Axis Limits** (including heated-bed cable twist vs. slip-ring). Click any entry in **Detected Issues** to jump the 3D machine and nozzle straight to that pose (e.g., `A -90.0° C 136.6° | L655 · Perimeter`), and replay progressive deposition at `1×–100×`.
-- **Closed-Loop Limit Repair & Export Guardrail**: When rotary limits are exceeded, Step 5 offers one-click **C-axis zero-offset shift**, **travel-first / mid-extrusion safe lift & smooth 20°-step C unwind**, and **TCP-preserving A/B tilt clamping** (recomputing machine `XYZ` in `Own-AC` / `head_table_bc` G-code). Both Step 4 and Step 5 intercept unresolved risks before export and prioritize the repaired toolpath.
+- **Actionable Diagnostics, Prescriptions & Replay**: Real-time **Attitude & Collision Check** reports **Singularities**, **Collisions** (nozzle/cone vs. deposited IPW & table), and **Axis Limits** (including heated-bed cable twist vs. slip-ring, plus 6R arm reach/`J1..J6` limits/`J5` wrist singularities). Root-cause prescription cards translate detected clusters into Step 2/3/4/CAD adjustments with category filters and jump links. Click any entry in **Detected Issues** to jump the 3D machine and nozzle straight to that pose (e.g., `A -90.0° C 136.6° | L655 · Perimeter`), and replay progressive deposition at `1×–100×`.
+- **Closed-Loop Limit Repair & Export Guardrail**: When rotary limits or sudden angular jumps are detected, Step 5 offers one-click **C-axis zero-offset shift**, **rotary-jump subdivision**, **travel-first / mid-extrusion safe lift & smooth 20°-step C unwind**, and **TCP-preserving A/B tilt clamping** (recomputing machine `XYZ` in `Own-AC` / `head_table_bc` G-code). Both Step 4 and Step 5 intercept unresolved risks before export and prioritize the repaired toolpath.
 
 ---
 
 ## 🧩 Five-Axis Workbenches
 
 <p align="center">
-  <img src="example/benchmarks/benchmarks_preview.png" width="100%" alt="5AxisSlicer V3.0 Benchmark Models Preview">
+  <img src="example/benchmarks/benchmarks_preview.png" width="100%" alt="5AxisSlicer V3.1 Benchmark Models Preview">
 </p>
 
 | Workbench | Best For | Auto-Detection & Core Capabilities | Benchmark Model |
@@ -74,8 +83,8 @@ Hardware kinematics and controller dialects are decoupled from geometry slicing�
 
 | Layer | Supported Options | Key Capabilities |
 | :--- | :--- | :--- |
-| **Machine Architecture** | `Own AC FDM`, `CoreXY + AC Trunnion`, `i3 Gantry + AC Trunnion`, `B-Tilting Head + C-Table`, Custom multi-part `.STEP`/`.STL` | Parametric travel envelope, turntable diameter, nozzle stick-out, `A/B/C` angle limits (cable-limited vs. slip-ring), and hardware plausibility warnings |
-| **Firmware Dialect** | `Klipper 5-Axis`, `RepRapFirmware (Duet) 5-Axis`, `Marlin 2.1+ 5-Axis`, `Own-AC Reference` | Pressure/Linear Advance (`SET_PRESSURE_ADVANCE`, `M572`, `M900`), fan scaling (`S0–255` / `S0–1`), rotary axis letters, relative/absolute extrusion, and strict offline readback |
+| **Machine Architecture** | `Own AC FDM`, `CoreXY + AC Trunnion`, `i3 Gantry + AC Trunnion`, `B-Tilting Head + C-Table`, `6-Axis AM Robotic Arm (6R + Fixed Pedestal)`, Custom multi-part `.STEP`/`.STL` | Parametric travel envelope, turntable diameter, nozzle stick-out, `A/B/C` & `J1..J6` joint limits (cable-limited vs. slip-ring), and hardware plausibility warnings |
+| **Firmware Dialect** | `Klipper 5-Axis`, `RepRapFirmware (Duet) 5-Axis`, `Marlin 2.1+ 5-Axis`, `Own-AC Reference`, `Robot 6-Axis AM` | Pressure/Linear Advance (`SET_PRESSURE_ADVANCE`, `M572`, `M900`), fan scaling (`S0–255` / `S0–1`), rotary axis letters, `$BASE`/`$TOOL` + `; JOINTS_DEG`, relative/absolute extrusion, and strict offline readback |
 
 ---
 
@@ -97,12 +106,12 @@ python -m pip install -e .
 python run_app.py
 ```
 
-On Windows, you can also launch silently via `start_slicer.vbs` (no console window) or double-click `start_slicer.bat`. Both display the V3.0 startup splash card while loading.
+On Windows, you can also launch silently via `start_slicer.vbs` (no console window) or double-click `start_slicer.bat`. Both display the V3.1 startup splash card while loading.
 
 ### 3. Slice & Verify in 5 Steps
 
 1. **Import Model**: Click **Import STEP Solid Model** (`.step` / `.stp`) or try a built-in sample (also supports quick-slicing `.stl` / `.obj` / `.3mf` meshes).
-2. **Hardware**: Pick your machine architecture (`CoreXY + AC`, `i3 + AC`, `B-Head + C-Table`, `Own AC FDM`, or custom rig), nozzle, rotary limits, filament, and firmware dialect.
+2. **Hardware**: Pick your machine architecture (`CoreXY + AC`, `i3 + AC`, `B-Head + C-Table`, `Own AC FDM`, `6-Axis AM Robotic Arm`, or custom rig), nozzle, rotary/joint limits, filament, and firmware dialect.
 3. **Coordinates**: Keep the CAD origin (recommended) or center on the bounding-box bottom; adjust table placement if needed.
 4. **Slicing**: Pick the recommended workbench, click **⚡ Auto-Detect** under `① Geometry`, tune layer height, shells, sparse infill, speed, and cooling under `② Print Process`, and click **▶ Slice Now**.
 5. **Simulation & Export**: Inspect volumetric beads and internal section cuts, jump into Step 5 to check singularities, collisions, and rotary limits (apply closed-loop repair if flagged), then click **↓ Export G-code...**.

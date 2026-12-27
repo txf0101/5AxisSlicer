@@ -22,6 +22,7 @@ import numpy as np
 from .machine_cad_primitives import append_revolved_profile
 from .machine_rig_corexy import build_corexy_ac_rig
 from .machine_rig_i3_bc import build_head_table_bc_rig, build_i3_ac_rig
+from .machine_rig_robot_arm import build_robot_arm_rig
 
 _CARRIAGE_Z = 54.0
 
@@ -246,5 +247,6 @@ __all__ = [
     "build_corexy_ac_parts",
     "build_head_table_bc_parts",
     "build_i3_ac_parts",
+    "build_robot_arm_rig",
     "compute_machine_layout",
 ]

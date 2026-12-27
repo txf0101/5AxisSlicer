@@ -180,30 +180,27 @@ def solve_xyzac_trajectory(
     singularity_mitigation: Any | None = None,
 ) -> MachineAxisTrajectory:
     """Solve XYZAC samples and report motion-limit violations."""
-
+    from .general_5axis import dispatch_non_standard_trajectory
+    if (alt := dispatch_non_standard_trajectory(
+        toolpath, profile, tool_length_mm=tool_length_mm,
+        fixed_machine_nozzle_axis=fixed_machine_nozzle_axis,
+        T_workpiece_from_build=T_workpiece_from_build, checkpoint=checkpoint,
+    )) is not None:
+        return alt
     axes = _xyzac_axes(profile)
     if preferred_joint_positions is not None and len(preferred_joint_positions) != len(toolpath.points):
         raise ValueError("preferred joint count differs from toolpath points")
     fixed_axis = _unit(fixed_machine_nozzle_axis)
-    if (
-        len(toolpath.points) >= 64
-        and math.dist(fixed_axis, (0.0, 0.0, -1.0)) <= 1.0e-9
-    ):
+    if len(toolpath.points) >= 64 and math.dist(fixed_axis, (0.0, 0.0, -1.0)) <= 1.0e-9:
         fast_result = _try_solve_xyzac_vectorized(
-            toolpath,
-            profile,
-            axes,
-            tool_length_mm=float(tool_length_mm),
-            fixed_axis=fixed_axis,
-            T_workpiece_from_build=T_workpiece_from_build,
-            checkpoint=checkpoint,
+            toolpath, profile, axes, tool_length_mm=float(tool_length_mm), fixed_axis=fixed_axis,
+            T_workpiece_from_build=T_workpiece_from_build, checkpoint=checkpoint,
             preferred_joint_positions=preferred_joint_positions,
         )
         if fast_result is not None:
             return _maybe_mitigate(
                 toolpath, fast_result, profile, singularity_mitigation,
-                tool_length_mm, fixed_axis, T_workpiece_from_build,
-            )
+                tool_length_mm, fixed_axis, T_workpiece_from_build)
     samples: list[MachineAxisSample] = []
     issues: list[ValidationIssue] = []
     previous: Mapping[str, float] | None = None

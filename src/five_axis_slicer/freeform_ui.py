@@ -497,12 +497,12 @@ class FreeformPage(CurvePage):
             label.setVisible(is_solid)
             field.setVisible(is_solid)
         self.solid_geometry_summary.setVisible(is_solid)
-        is_surface_solid = (
-            is_solid and self._selected_operation() is not None
-            and self._selected_operation().operation_type == "surface_solid_fill"
-        )
-        self.surface_growth_label.setVisible(is_surface_solid)
-        self.surface_growth_combo.setVisible(is_surface_solid)
+        is_surf = is_solid and self._selected_operation() is not None and self._selected_operation().operation_type == "surface_solid_fill"
+        self.surface_growth_label.setVisible(is_surf)
+        self.surface_growth_combo.setVisible(is_surf)
+        for attr, flag in (("pick_kind_label", not is_solid), ("pick_kind_combo", not is_solid)):
+            if hasattr(self, attr):
+                getattr(self, attr).setVisible(flag)
 
     def _update_solid_geometry_summary(self) -> None:
         zh = self.language == "zh"

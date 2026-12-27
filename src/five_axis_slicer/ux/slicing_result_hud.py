@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, QObject, Qt
 from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPaintEvent, QPen
 from PyQt5.QtWidgets import (
     QCheckBox,
@@ -36,7 +36,6 @@ from ..opengl_prusaslicer import (
     SPECIAL_COLORS,
     SlicingPathStats,
 )
-from ..theme import LIGHT_THEME
 
 _CUT_LABELS_ZH: dict[str, str] = {
     "z_plane": "Z 平面剖切（默认）",
@@ -170,6 +169,34 @@ class _ScalarColorbar(QWidget):
         painter.drawText(max(0, w - max_w), 22, self._max_text)
 
 
+class _RowToggleFilter(QObject):
+    """Toggle a checkbox when clicking anywhere on its row labels/container."""
+
+    def __init__(self, target: QCheckBox, parent: QObject | None = None) -> None:
+        super().__init__(parent or target)
+        self._target = target
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+            self._target.toggle()
+            return True
+        return super().eventFilter(obj, event)
+
+
+class _HeaderToggleFilter(QObject):
+    """Toggle all extrusion roles on/off when clicking the Show header cell."""
+
+    def __init__(self, callback: Callable[[], None], parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._callback = callback
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+            self._callback()
+            return True
+        return super().eventFilter(obj, event)
+
+
 class SlicingResultHUD(QFrame):
     """Floating top-right PrusaSlicer-style legend, color scheme & visibility HUD."""
 
@@ -226,11 +253,6 @@ class SlicingResultHUD(QFrame):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        accent = QFrame(self)
-        accent.setFixedHeight(3)
-        accent.setStyleSheet(f"background-color: {LIGHT_THEME.primary}; border: 0;")
-        root.addWidget(accent)
         root.addWidget(self._build_header())
 
         self._body = QWidget(self)
@@ -447,6 +469,11 @@ class SlicingResultHUD(QFrame):
         for col, text in enumerate(headers):
             lbl = QLabel(text, self._table_host)
             lbl.setStyleSheet("color: #4E555E; font-weight: 700; font-size: 10px;")
+            if col == 4:
+                lbl.setCursor(Qt.PointingHandCursor)
+                lbl.setToolTip("Toggle all line types" if is_en else "一键全选/隐藏所有走线类型")
+                flt = _HeaderToggleFilter(self._toggle_all_roles, lbl)
+                lbl.installEventFilter(flt)
             align = Qt.AlignRight if col in (1, 2, 3) else (Qt.AlignCenter if col == 4 else Qt.AlignLeft)
             self._table_grid.addWidget(lbl, 0, col, align)
         row_idx = self._add_role_rows(stats, is_en, start_row=1)
@@ -503,6 +530,13 @@ class SlicingResultHUD(QFrame):
             self.summary_fil_label.setText(f"总耗材丝: {stats.total_filament_m:.2f} m · {stats.total_filament_g:.2f} g")
             self.summary_time_label.setText(f"预计时间: {format_duration_compact(stats.total_time_s)}  |  {stats.extrude_count:,} 段")
 
+    def _toggle_all_roles(self) -> None:
+        if not self._role_checks:
+            return
+        target_state = not all(chk.isChecked() for chk in self._role_checks.values())
+        for chk in self._role_checks.values():
+            chk.setChecked(target_state)
+
     def _add_row(
         self,
         row_idx: int,
@@ -528,10 +562,12 @@ class SlicingResultHUD(QFrame):
         nl.addWidget(lbl, 1)
         self._table_grid.addWidget(name_wrap, row_idx, 0)
 
+        metric_labels: list[QLabel] = []
         for col, txt in ((1, time_text), (2, pct_text), (3, fil_text)):
             val = QLabel(txt, self._table_host)
             val.setStyleSheet("font-family: Consolas, monospace; font-size: 10px; color: #363C44;")
             self._table_grid.addWidget(val, row_idx, col, Qt.AlignRight)
+            metric_labels.append(val)
 
         chk = QCheckBox(self._table_host)
         chk.setChecked(checked)
@@ -541,6 +577,9 @@ class SlicingResultHUD(QFrame):
         else:
             self._special_checks[key] = chk
             chk.toggled.connect(lambda state, k=key: self._handle_special_toggle(k, state))
+        for cell in (name_wrap, lbl, *metric_labels):
+            cell.setCursor(Qt.PointingHandCursor)
+            cell.installEventFilter(_RowToggleFilter(chk, cell))
         self._table_grid.addWidget(chk, row_idx, 4, Qt.AlignCenter)
 
     def _toggle_collapse(self) -> None:

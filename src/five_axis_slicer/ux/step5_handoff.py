@@ -421,6 +421,7 @@ def _apply_step5_handoff(
         machine_profile=machine_profile,
         nozzle_profile=nozzle_profile,
         auto_run=False,
+        auto_play=True,
         shared_prusa=shared_prusa,
         hardware_config=hw_cfg,
         gcode_text=payload.gcode_text if payload is not None else None,

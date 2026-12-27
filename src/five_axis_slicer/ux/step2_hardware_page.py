@@ -127,14 +127,14 @@ class Step2HardwarePage(QWidget):
     def _build_top_rows(self, form: QFormLayout) -> None:
         self.machine_combo = QComboBox(self.card)
         self.machine_combo.currentIndexChanged.connect(self._on_machine_combo_changed)
-        self.machine_edit_btn = QPushButton("自定义", self.card)
-        self.machine_edit_btn.setFixedWidth(58)
+        self.machine_edit_btn = QPushButton("改参数...", self.card)
+        self.machine_edit_btn.setFixedWidth(78)
         self.machine_edit_btn.clicked.connect(self._edit_machine_preset)
 
         self.nozzle_combo = QComboBox(self.card)
         self.nozzle_combo.currentIndexChanged.connect(self._on_nozzle_combo_changed)
-        self.nozzle_edit_btn = QPushButton("自定义", self.card)
-        self.nozzle_edit_btn.setFixedWidth(58)
+        self.nozzle_edit_btn = QPushButton("改参数...", self.card)
+        self.nozzle_edit_btn.setFixedWidth(78)
         self.nozzle_edit_btn.clicked.connect(self._edit_nozzle_preset)
 
         self.nozzle_len_spin = _dspin(3.0, 120.0, 0.5, 12.5)
@@ -143,8 +143,8 @@ class Step2HardwarePage(QWidget):
 
         self.material_combo = QComboBox(self.card)
         self.material_combo.currentIndexChanged.connect(self._on_material_combo_changed)
-        self.material_edit_btn = QPushButton("自定义", self.card)
-        self.material_edit_btn.setFixedWidth(58)
+        self.material_edit_btn = QPushButton("改参数...", self.card)
+        self.material_edit_btn.setFixedWidth(78)
         self.material_edit_btn.clicked.connect(self._edit_material_preset)
 
         temp_row = QHBoxLayout()
@@ -154,7 +154,7 @@ class Step2HardwarePage(QWidget):
         self.bed_temp_spin = _dspin(0.0, 140.0, 5.0, 60.0, 0)
         self.bed_temp_spin.setSuffix(" °C")
         self.bed_temp_spin.valueChanged.connect(self._on_temp_changed)
-        self._lbl_temp_sep = QLabel("床:", self.card)
+        self._lbl_temp_sep = QLabel("/", self.card)
         temp_row.addWidget(self.noz_temp_spin, 1)
         temp_row.addWidget(self._lbl_temp_sep)
         temp_row.addWidget(self.bed_temp_spin, 1)
@@ -195,6 +195,18 @@ class Step2HardwarePage(QWidget):
 
     def _on_machine_combo_changed(self) -> None:
         if not self._syncing_combos and hasattr(self, "hw_ext"):
+            from ..manufacturing.machine_catalog import infer_machine_architecture
+
+            arch = infer_machine_architecture(self._selected_machine_profile())
+            cur_fw = str(self.hw_ext.fw_combo.currentData() or "")
+            if arch == "robotic_arm_6axis" and cur_fw != "robot_6axis_am":
+                idx = self.hw_ext.fw_combo.findData("robot_6axis_am")
+                if idx >= 0:
+                    self.hw_ext.fw_combo.setCurrentIndex(idx)
+            elif arch != "robotic_arm_6axis" and cur_fw == "robot_6axis_am":
+                idx = self.hw_ext.fw_combo.findData("klipper_5axis")
+                if idx >= 0:
+                    self.hw_ext.fw_combo.setCurrentIndex(idx)
             self.hw_ext.refresh_preview()
 
     def _on_nozzle_combo_changed(self) -> None:
@@ -264,9 +276,9 @@ class Step2HardwarePage(QWidget):
         self._lbl_nozzle_len.setText("Nozzle Length:" if is_en else "喷嘴伸出总长:")
         self._lbl_material.setText("Filament:" if is_en else "打印耗材:")
         self._lbl_temps.setText("Nozzle / Bed:" if is_en else "喷嘴 / 热床:")
-        self._lbl_temp_sep.setText("Bed:" if is_en else "床:")
+        self._lbl_temp_sep.setText("/")
         self._lbl_status.setText("Status:" if is_en else "校验状态:")
-        edit_txt = "Edit..." if is_en else "自定义"
+        edit_txt = "Customize..." if is_en else "改参数..."
         for btn in (self.machine_edit_btn, self.nozzle_edit_btn, self.material_edit_btn):
             btn.setText(edit_txt)
         self.apply_next_btn.setText("Apply && Next: 3. Coordinates →" if is_en else "应用硬件并下一步：3. 坐标系装夹 →")

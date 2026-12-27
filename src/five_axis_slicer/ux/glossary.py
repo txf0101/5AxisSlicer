@@ -66,6 +66,7 @@ class _GlossaryPopup(QFrame):
 
         self._gif_label = QLabel(self)
         self._gif_label.setAlignment(Qt.AlignCenter)
+        self._gif_label.setFixedSize(224, 120)
         self._gif_label.setStyleSheet("background: #FFFFFF; border: 1px solid #808080;")
         self._gif_label.setVisible(False)
         self._movie: QMovie | None = None
