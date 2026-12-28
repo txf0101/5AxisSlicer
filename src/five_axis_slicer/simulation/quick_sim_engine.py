@@ -472,15 +472,15 @@ def _build_ipw_vertex_stream(
     an off-by-one shift that extruded solid spikes along preceding ``G0`` travel moves.
     """
     n = m.n
-    pos = np.empty((n + 1, 3), dtype=np.float64)
+    pos: np.ndarray = np.empty((n + 1, 3), dtype=np.float64)
     pos[0], pos[1:] = m.starts[0], m.ends
-    ax = np.empty((n + 1, 3), dtype=np.float64)
+    ax: np.ndarray = np.empty((n + 1, 3), dtype=np.float64)
     ax[0], ax[1:] = down_axes[0], down_axes
-    dep_v = np.zeros(n + 1, dtype=np.uint8)
+    dep_v: np.ndarray = np.zeros(n + 1, dtype=np.uint8)
     dep_v[1:] = m.is_dep
-    rad_v = np.empty(n + 1, dtype=np.float64)
+    rad_v: np.ndarray = np.empty(n + 1, dtype=np.float64)
     rad_v[0], rad_v[1:] = m.bead_rad[0], m.bead_rad
-    step_map = np.empty(n + 1, dtype=np.int64)
+    step_map: np.ndarray = np.empty(n + 1, dtype=np.int64)
     step_map[0], step_map[1:] = 0, np.arange(n, dtype=np.int64)
     gap_idx = np.flatnonzero(np.any(np.abs(m.starts[1:] - m.ends[:-1]) > 1.0e-6, axis=1)) + 1
     if gap_idx.size > 0:
