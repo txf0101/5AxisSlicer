@@ -3,8 +3,8 @@
 Returns 8 PBR float32 ``(N, 11)`` link arrays:
 - ``frame``: Cast T-slot baseplate, C-turret housing, 4 upright columns, overhead Y-beams & Y-rails
 - ``gantry``: Y-carriages + raised CNC end-risers + X-bridge beam (strictly ABOVE Y-rails!)
-- ``x_carriage``: X-carriages + fixed-Z vertical Z-axis dual-rail column & top Z-stepper motor
-- ``z_stage``: Vertically sliding Z-ram + MGN12H Z-carriages + B-axis harmonic drive & clevis fork
+- ``x_carriage``: X-carriages + fixed-Z CNC guide housing, fixed Z-carriages, Z-drive nut & rear-offset belt-driven Z-stepper
+- ``z_stage``: Telescoping vertical Z-ram with twin MGN12 Z-rails, T8 Z-leadscrew + B-axis harmonic drive & clevis fork
 - ``a_cradle``: empty (unused on BC architecture)
 - ``c_table``: Rotary C-axis platter
 - ``head``: B-axis swivel extruder (strictly inside ±18 mm fork gap)
@@ -64,18 +64,20 @@ def _empty_mesh() -> np.ndarray:
 
 
 def _bc_c_gearbox(fr: list[np.ndarray], lay: MachineLayout, bz: float, r_tur: float) -> None:
-    mx, mot_z = r_tur * 0.7, bz + 22.0
+    """Mount C-axis gearbox & NEMA17 strictly below c_table (Z <= pivot_z - 20) & inside rear frame."""
+    mx, mot_z = 0.0, bz + 21.0
+    y_flange = min(lay.chuck_r * 0.92, lay.half_y - 54.0)
     append_chamfered_box(
-        fr, (mx, lay.chuck_r * 0.58, bz + 15.0), (28.0, lay.chuck_r * 0.90, 30.0), MAT_ALU_DARK, chamfer=1.4
+        fr, (mx, y_flange * 0.55, bz + 17.0), (28.0, max(24.0, y_flange * 0.85), 34.0), MAT_ALU_DARK, chamfer=1.4
     )
     append_chamfered_box(
-        fr, (mx, lay.chuck_r + 12.0, bz + 21.0), (44.0, 6.0, 42.0), MAT_ALU_DARK, chamfer=1.0
+        fr, (mx, y_flange, mot_z), (44.0, 6.0, 42.0), MAT_ALU_DARK, chamfer=1.0
     )
     append_cylinder_axis(
-        fr, (mx, lay.chuck_r * 0.18, mot_z), (mx, lay.chuck_r + 12.0, mot_z), 10.5, 10.5, MAT_ALU_CNC, sides=24
+        fr, (mx, r_tur * 0.35, mot_z), (mx, y_flange, mot_z), 9.5, 9.5, MAT_ALU_CNC, sides=24
     )
     append_nema17_motor(
-        fr, (mx, lay.chuck_r + 15.0, mot_z), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0),
+        fr, (mx, y_flange + 3.0, mot_z), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0),
         body_len=34.0, shaft_len=12.0, pulley_r=0.0,
     )
 
@@ -174,13 +176,9 @@ def _bc_gantry_bridge(lay: MachineLayout) -> np.ndarray:
 
 
 def _bc_x_carriage_z_column(lay: MachineLayout) -> np.ndarray:
-    """X-axis moving saddle carrying a fixed-Z vertical dual-rail Z-axis column & top Z-stepper."""
+    """X-axis saddle carrying a fixed-Z guide housing, fixed Z-carriages, nut & top belt-drive Z-stepper."""
     tz = lay.top_z
     bz_mid = tz + _BC_BRIDGE_Z_OFFSET
-    col_bot = max(lay.pivot_z + 24.0, tz - 96.0)
-    col_top = tz + 96.0
-    col_h = col_top - col_bot
-    col_mid = 0.5 * (col_bot + col_top)
     xc: list[np.ndarray] = []
     # 4 MGN12H X-carriages riding front X-rails + brass leadscrew nut.
     for sx in (-12.0, 12.0):
@@ -189,49 +187,56 @@ def _bc_x_carriage_z_column(lay: MachineLayout) -> np.ndarray:
     screw_y = _BC_X_RAIL_Y - 5.5
     append_cylinder_axis(xc, (-6.0, screw_y, bz_mid), (6.0, screw_y, bz_mid), 5.0, 5.0, MAT_BRASS, sides=20)
     append_cylinder_axis(xc, (-1.8, screw_y, bz_mid), (1.8, screw_y, bz_mid), 10.2, 10.2, MAT_BRASS, sides=24)
-    # Saddle backing plate bridging X-carriages cleanly to the vertical Z-column.
+    # Saddle backing plate bridging X-carriages cleanly into the fixed-Z guide housing.
     append_chamfered_box(xc, (0.0, 11.5, bz_mid), (48.0, 6.0, 38.0), MAT_ALU_DARK, chamfer=1.0)
-    # Full vertical Z-axis CNC column backplate (Y ∈ [3, 9]).
-    append_chamfered_box(xc, (0.0, _BC_Z_COL_Y, col_mid), (42.0, 6.0, col_h), MAT_ALU_CNC, chamfer=1.2)
-    append_box_mat(xc, (0.0, _BC_Z_COL_Y + 3.1, col_mid), (8.0, 0.8, col_h * 0.88), MAT_TEAL_ANODIZED)
-    # Dual vertical MGN12 Z-linear rails + central vertical T8 Z-leadscrew.
+    # Rigid fixed-Z CNC guide housing plate (Y ∈ [3.5, 9.5], Z ∈ [tz + 8, tz + 78]).
+    append_chamfered_box(xc, (0.0, 6.5, tz + 43.0), (48.0, 6.0, 70.0), MAT_ALU_CNC, chamfer=1.2)
+    append_box_mat(xc, (0.0, 9.6, tz + 43.0), (10.0, 0.8, 56.0), MAT_TEAL_ANODIZED)
+    # 4 fixed MGN12H Z-carriages mounted flush on Y = +3.5 facing -Y (gripping telescoping ram rails).
     for sx in (-14.0, 14.0):
-        append_mgn12_rail(xc, (sx, 3.0, col_bot + 4.0), (sx, 3.0, col_top - 4.0), (0.0, -1.0, 0.0))
-    append_t8_leadscrew(xc, (0.0, -3.5, col_bot + 6.0), (0.0, -3.5, col_top + 10.0))
-    # Top Z-motor bracket, plum coupler & vertical Nema17 Z-stepper motor.
-    append_chamfered_box(xc, (0.0, 1.0, col_top + 3.0), (46.0, 26.0, 6.0), MAT_ALU_DARK, chamfer=1.0)
-    append_plum_coupler(xc, (0.0, -3.5, col_top + 14.0), (0.0, 0.0, 1.0))
+        for cz in (tz + 22.0, tz + 58.0):
+            append_mgn12h_carriage(xc, (sx, -9.0, cz), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+    # Fixed flanged brass Z-drive nut & bracket into housing.
+    append_chamfered_box(xc, (0.0, 1.0, tz + 40.0), (18.0, 6.0, 18.0), MAT_ALU_DARK, chamfer=0.6)
+    append_cylinder_axis(xc, (0.0, -2.5, tz + 34.0), (0.0, -2.5, tz + 46.0), 5.0, 5.0, MAT_BRASS, sides=20)
+    append_cylinder_axis(xc, (0.0, -2.5, tz + 38.5), (0.0, -2.5, tz + 41.5), 10.0, 10.0, MAT_BRASS, sides=24)
+    # Top rear-offset Z-motor shelf (strictly behind Y = +3.5, clear of ram & X-bridge).
+    append_chamfered_box(xc, (0.0, 24.75, tz + 77.0), (46.0, 42.5, 6.0), MAT_ALU_DARK, chamfer=1.0)
+    append_chamfered_box(xc, (0.0, 1.5, tz + 76.0), (16.0, 4.0, 6.0), MAT_ALU_DARK, chamfer=0.5)
     append_nema17_motor(
-        xc, (0.0, -3.5, col_top + 28.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0),
+        xc, (0.0, 26.0, tz + 80.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0),
         body_len=34.0, shaft_len=14.0, pulley_r=0.0,
     )
+    p_mot, p_nut = (0.0, 26.0, tz + 70.0), (0.0, -2.5, tz + 70.0)
+    append_gt2_pulley(xc, p_mot, (0.0, 0.0, 1.0), radius=4.6, width=7.0, mat=MAT_ALU_CNC)
+    append_gt2_pulley(xc, p_nut, (0.0, 0.0, 1.0), radius=4.6, width=7.0, mat=MAT_ALU_CNC)
+    append_timing_belt_loop(xc, p_mot, 4.6, p_nut, 4.6, (0.0, 0.0, 1.0), width=5.5)
     return pack_parts(xc)
 
 
 def _bc_z_ram_and_fork(lay: MachineLayout) -> np.ndarray:
-    """Vertically sliding Z-ram (origin at B-pivot center!) with Z-carriages & B-axis clevis fork."""
+    """Telescoping Z-ram (origin at B-pivot center!) with vertical rails, T8 screw & clevis fork."""
     zs: list[np.ndarray] = []
-    # Span upward far enough to stay engaged on x_carriage's vertical Z-rails across full stroke.
-    ram_top = max(130.0, lay.top_z - lay.z_nozzle - lay.pivot_arm + 68.0)
-    append_chamfered_box(zs, (0.0, -8.5, 24.0 + (ram_top - 24.0) * 0.5), (36.0, 5.5, ram_top - 24.0), MAT_ALU_DARK, chamfer=1.0)
-    # 4 MGN12H Z-carriages + flanged brass Z-nut riding on x_carriage's vertical Z-rails.
+    # Extend upward past fixed Z-carriages (Z <= tz + 58) even when TCP Z = 0.
+    ram_top = max(160.0, lay.top_z + 84.0 - 0.5 * lay.pivot_arm)
+    append_chamfered_box(zs, (0.0, -12.0, 24.0 + (ram_top - 24.0) * 0.5), (40.0, 6.0, ram_top - 24.0), MAT_ALU_DARK, chamfer=1.0)
     for sx in (-14.0, 14.0):
-        for cz in (42.0, min(ram_top - 12.0, 96.0)):
-            append_mgn12h_carriage(zs, (sx, 3.0, cz), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
-    append_cylinder_axis(zs, (0.0, -3.5, 58.0), (0.0, -3.5, 70.0), 5.0, 5.0, MAT_BRASS, sides=20)
-    append_cylinder_axis(zs, (0.0, -3.5, 62.5), (0.0, -3.5, 65.5), 10.0, 10.0, MAT_BRASS, sides=24)
-    # Compact B-axis harmonic-drive drum + Ø36 mm pancake stepper actuator.
-    append_cylinder_axis(zs, (0.0, 10.0, 20.0), (0.0, 26.0, 20.0), 12.5, 12.5, MAT_ALU_DARK, sides=28)
-    append_cylinder_axis(zs, (0.0, 12.0, 20.0), (0.0, 15.0, 20.0), 13.2, 13.2, MAT_TEAL_ANODIZED, sides=28)
-    append_pancake_stepper_36(zs, (0.0, 26.0, 20.0), (0.0, -1.0, 0.0), body_len=16.5)
-    # Symmetric CNC clevis fork yoke gripping head's B-pivot bosses coaxially at (0, ±18, 0).
-    append_chamfered_box(zs, (0.0, 0.0, 24.0), (24.0, 42.0, 9.0), MAT_ALU_CNC, chamfer=1.2)
-    for sy in (-18.0, 18.0):
+        append_mgn12_rail(zs, (sx, -9.0, 28.0), (sx, -9.0, ram_top - 4.0), (0.0, 1.0, 0.0))
+    append_t8_leadscrew(zs, (0.0, -2.5, 28.0), (0.0, -2.5, ram_top - 4.0))
+    for cap_z in (28.0, ram_top - 3.0):
+        append_chamfered_box(zs, (0.0, -7.0, cap_z), (40.0, 16.0, 6.0), MAT_ALU_DARK, chamfer=0.8)
+    # Coaxial outboard B-axis harmonic-drive drum + Ø36 mm pancake stepper on +Y fork arm.
+    append_cylinder_axis(zs, (0.0, 30.0, 0.0), (0.0, 42.0, 0.0), 12.5, 12.5, MAT_ALU_DARK, sides=28)
+    append_cylinder_axis(zs, (0.0, 32.0, 0.0), (0.0, 35.0, 0.0), 13.2, 13.2, MAT_TEAL_ANODIZED, sides=28)
+    append_pancake_stepper_36(zs, (0.0, 42.0, 0.0), (0.0, -1.0, 0.0), body_len=16.5)
+    # Widened CNC clevis fork yoke (inner gap Y ∈ [-24, +24]) clearing head at all B ∈ [-60°, +60°].
+    append_chamfered_box(zs, (0.0, 0.0, 24.0), (24.0, 60.0, 9.0), MAT_ALU_CNC, chamfer=1.2)
+    for sy in (-27.0, 27.0):
         sgn = 1.0 if sy > 0 else -1.0
-        append_chamfered_box(zs, (0.0, sy, 8.0), (20.0, 7.0, 34.0), MAT_ALU_CNC, chamfer=1.2)
-        append_cylinder_axis(zs, (0.0, sy + sgn * 3.0, 0.0), (0.0, sy + sgn * 5.8, 0.0), 8.2, 7.8, MAT_ALU_DARK)
-        append_cylinder_axis(zs, (0.0, sy + sgn * 5.6, 0.0), (0.0, sy + sgn * 6.4, 0.0), 8.5, 8.5, MAT_TEAL_ANODIZED)
-    append_cylinder_axis(zs, (0.0, -24.5, 0.0), (0.0, 24.5, 0.0), 5.5, 5.5, MAT_CHROME_ROD, sides=24)
+        append_chamfered_box(zs, (0.0, sy, 8.0), (20.0, 6.0, 34.0), MAT_ALU_CNC, chamfer=1.2)
+        append_cylinder_axis(zs, (0.0, sy + sgn * 2.6, 0.0), (0.0, sy + sgn * 5.2, 0.0), 8.2, 7.8, MAT_ALU_DARK)
+        append_cylinder_axis(zs, (0.0, sy + sgn * 5.0, 0.0), (0.0, sy + sgn * 5.8, 0.0), 8.5, 8.5, MAT_TEAL_ANODIZED)
+    append_cylinder_axis(zs, (0.0, -33.5, 0.0), (0.0, 33.5, 0.0), 5.5, 5.5, MAT_CHROME_ROD, sides=24)
     return pack_parts(zs)
 
 

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .quick_sim_engine import QuickSimReport, SimIssue
+from .quick_sim_engine import QuickSimCancelled, QuickSimReport, SimIssue
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,15 +69,26 @@ def _ipw_prescription(
             "printed beads (tight cavity, blade root, or low Z-hop travel)."
         ),
         param_fix_zh=(
-            f"① 第 2 步【喷嘴伸出总长】由 {nozzle_len:.1f} mm 增至 ≥ {rec_noz:.0f} mm（或改用细长五轴喷嘴）；"
-            f"② 第 4 步【安全抬刀净空】调至 ≥ {rec_zhop:.0f} mm，优先开启【分层同步生长】。"
+            f"① 需先在硬件上更换更长/更细长的实体喷嘴（不能仅改软件参数），更换后再到【2. 硬件与耗材 → 左侧「2. 硬件与耗材参数」→ 喷嘴伸出总长】"
+            f"由 {nozzle_len:.1f} mm 同步改为 ≥ {rec_noz:.0f} mm（或点「喷嘴口径」旁【改参数...】按实测外锥尺寸更新）；"
+            f"②【4. 切片与参数 → 左侧「② 打印工艺」→「速度」选项卡 → 空移抬刀 Z-hop (mm)】调至 ≥ {rec_zhop:.0f} mm"
+            "（回转工作台另可在「① 几何选区」调大「安全连接间隙 (mm)」）。"
         ),
         param_fix_en=(
-            f"1) Step 2 Nozzle Length: {nozzle_len:.1f} -> >= {rec_noz:.0f} mm (slender 5-axis nozzle); "
-            f"2) Step 4 Safe Clearance/Z-hop >= {rec_zhop:.0f} mm and enable Layer Synchronous."
+            f"1) Physically install a longer/slimmer nozzle on the hardware first (do not only edit software values), "
+            f"then sync [2. Hardware & Material -> Left \"2. Printer, Nozzle & Material\" -> Nozzle Length] "
+            f"from {nozzle_len:.1f} to >= {rec_noz:.0f} mm (or click Customize... next to Nozzle Orifice to enter the measured cone); "
+            f"2) [4. Slice & Parameters -> Left \"② Print Process\" -> \"Speed\" tab -> Travel Z-hop (mm)]: "
+            f"set >= {rec_zhop:.0f} mm (or raise Safe Transition Clearance in \"① Geometry\" on Rotary)."
         ),
-        placement_fix_zh="第 3 步检查零件是否居中于转台原点，若大倾角引发侧面干涉可尝试绕 X/Y 预偏置 5°–12°。",
-        placement_fix_en="Step 3: Center part on rotary origin; optional 5°–12° Rx/Ry pre-tilt reduces overhang reach.",
+        placement_fix_zh=(
+            "【3. 坐标系装夹 → 「3. 坐标系与转台装夹」】：确认「转台装夹偏置 ΔX/ΔY/ΔZ (mm)」居中于转台原点；"
+            "若需改变倾角避让，点下方【高级：在 3D 视图中拾取面/边定义坐标轴与查看机床装夹...】重选基准面。"
+        ),
+        placement_fix_en=(
+            "[3. Coordinates -> \"3. Coordinate System & Placement\"]: verify Table Placement Offset ΔX/ΔY/ΔZ is centered; "
+            "to tilt the part away from collisions, click Advanced: Pick Faces/Edges in 3D View... below."
+        ),
         model_fix_zh="若凹槽或叶片间隙半角 < 喷嘴半锥角（约 32°），即使加长喷嘴仍会干涉，需在 CAD 中加大槽宽/叶距或倒圆角。",
         model_fix_en="If groove/blade channel half-angle < nozzle half-cone (~32°), widen spacing or add fillets in CAD.",
         recommended_step=2,
@@ -103,13 +115,58 @@ def _table_prescription(
         headline_en=f"Nozzle-Chuck / Bed Collision ({total_count}, {span})",
         diagnosis_zh=f"最大低于转台面 {pen:.2f} mm（{span}），通常因零件装夹过低或底层大倾角导致喷嘴外缘触盘。",
         diagnosis_en=f"Max penetration {pen:.2f} mm below chuck plane ({span}); part sits too low for steep tilt.",
-        param_fix_zh=f"第 2 步适当增加【喷嘴伸出总长】（当前 {nozzle_len:.1f} mm → 建议 ≥ {nozzle_len + 4.0:.0f} mm），或在第 4 步限制最大倾角。",
-        param_fix_en=f"Step 2: Increase Nozzle Length ({nozzle_len:.1f} -> >= {nozzle_len + 4.0:.0f} mm) or limit max tilt in Step 4.",
-        placement_fix_zh=f"第 3 步将【装夹偏置 Z】抬高 +{raise_z} mm（实际打印须加装对应高度垫块/底座工装）。",
-        placement_fix_en=f"Step 3: Raise Placement Z offset by +{raise_z} mm (use physical riser block/fixture).",
+        param_fix_zh=(
+            f"需先在硬件上更换更长的实体喷嘴（不能仅改软件参数），更换后再到【2. 硬件与耗材 → 左侧「2. 硬件与耗材参数」→ 喷嘴伸出总长】"
+            f"由 {nozzle_len:.1f} mm 同步改为 ≥ {nozzle_len + 4.0:.0f} mm；或在「五轴机床」旁点【改参数...】核对「A/B 倾斜下限 / 上限」。"
+        ),
+        param_fix_en=(
+            f"Physically swap to a longer nozzle on the hardware first (do not only edit software values), "
+            f"then sync [2. Hardware & Material -> Left \"2. Printer, Nozzle & Material\" -> Nozzle Length] "
+            f"from {nozzle_len:.1f} to >= {nozzle_len + 4.0:.0f} mm; or click Customize... next to 5-Axis Machine to review Tilt Min/Max (A/B)."
+        ),
+        placement_fix_zh=(
+            f"【3. 坐标系装夹 → 「3. 坐标系与转台装夹」→ 转台装夹偏置 ΔX/ΔY/ΔZ (mm)】将 ΔZ 抬高 +{raise_z} mm"
+            "（实际打印须在转台加装对应高度垫块/底座工装）。"
+        ),
+        placement_fix_en=(
+            f"[3. Coordinates -> \"3. Coordinate System & Placement\" -> Table Placement Offset ΔX/ΔY/ΔZ (mm)]: "
+            f"raise ΔZ by +{raise_z} mm (mount a physical riser block/fixture on the table)."
+        ),
         model_fix_zh="可在 CAD 底部增加可剥离工艺支撑垫座，使低层悬垂离开卡盘平面。",
         model_fix_en="Add a sacrificial spacer base under the model in CAD to lift steep root features clear.",
         recommended_step=3,
+    )
+
+
+def _robot_singularity_prescription(span: str, total_count: int) -> PathPrescription:
+    return PathPrescription(
+        category="singularity",
+        severity="warning",
+        count=total_count,
+        headline_zh=f"机械臂腕部奇异 J5≈0°（{total_count} 处，{span}）",
+        headline_en=f"Robot Wrist Singularity J5≈0° ({total_count}, {span})",
+        diagnosis_zh=f"{span} 附近 J4 与 J6 近似共线，引发腕部瞬时高速翻转。",
+        diagnosis_en=f"J4 and J6 become nearly collinear near {span}, causing rapid wrist rotation.",
+        param_fix_zh=(
+            "①【4. 切片与参数 → 左侧「① 几何选区」】减小「弧长采样步长 (mm)」或「角度采样步长 (deg)」；"
+            "② 或直接点本栏底部【一键细分旋转跨步】自动插值重验。"
+        ),
+        param_fix_en=(
+            "1) [4. Slice & Parameters -> Left \"① Geometry\"]: reduce arc/angle sampling step; "
+            "2) or click Auto Subdivide Rotary Jumps at the bottom of this column."
+        ),
+        placement_fix_zh=(
+            "【3. 坐标系装夹 → 「3. 坐标系与转台装夹」】：调整「转台绕 Z 旋转角 Rz (°)」旋转约 20°，"
+            "或点下方【高级：在 3D 视图中拾取面/边定义坐标轴...】微调工件姿态以避开 |J5| < 5° 奇异锥。"
+        ),
+        placement_fix_en=(
+            "[3. Coordinates -> \"3. Coordinate System & Placement\"]: adjust Table Rotation Rz (°) by ~20°, "
+            "or click Advanced: Pick Faces/Edges in 3D View... to tilt clear of |J5| < 5°."
+        ),
+        model_fix_zh="无需修改模型，仅调整装夹姿态即可消除。",
+        model_fix_en="No CAD modification needed; re-orienting placement eliminates this.",
+        recommended_step=3,
+        auto_repair_kind="subdivide_rotary",
     )
 
 
@@ -119,25 +176,8 @@ def _singularity_prescription(
     total_count: int,
 ) -> PathPrescription:
     span = _layer_span_text(items)
-    is_robot = architecture == "robotic_arm_6axis"
-    if is_robot:
-        return PathPrescription(
-            category="singularity",
-            severity="warning",
-            count=total_count,
-            headline_zh=f"机械臂腕部奇异 J5≈0°（{total_count} 处，{span}）",
-            headline_en=f"Robot Wrist Singularity J5≈0° ({total_count}, {span})",
-            diagnosis_zh=f"{span} 附近 J4 与 J6 近似共线，引发腕部瞬时高速翻转。",
-            diagnosis_en=f"J4 and J6 become nearly collinear near {span}, causing rapid wrist rotation.",
-            param_fix_zh="第 4 步减小刀路角度变化步长，或在下方点击【⚡ 自动细分旋转跨步】平滑过渡。",
-            param_fix_en="Step 4: Reduce angular step size or click Auto Subdivide Rotary Jumps below.",
-            placement_fix_zh="第 3 步将工件绕 X/Y 预倾转 8°–15° 或绕 Z 旋转 20°，使工具轴避开 |J5| < 5° 奇异锥。",
-            placement_fix_en="Step 3: Pre-tilt part 8°–15° in Rx/Ry or rotate Rz 20° to stay outside |J5| < 5°.",
-            model_fix_zh="无需修改模型，仅调整装夹姿态即可消除。",
-            model_fix_en="No CAD modification needed; re-orienting placement eliminates this.",
-            recommended_step=3,
-            auto_repair_kind="subdivide_rotary",
-        )
+    if architecture == "robotic_arm_6axis":
+        return _robot_singularity_prescription(span, total_count)
     ax_lbl = "B" if architecture == "head_table_bc" else "A"
     return PathPrescription(
         category="singularity",
@@ -147,10 +187,24 @@ def _singularity_prescription(
         headline_en=f"Pole Singularity / Attitude Jump ({total_count}, {span})",
         diagnosis_zh=f"{span} 区间在 {ax_lbl}≈0° 极点附近或空移跨步处出现大角度 C 轴跳变。",
         diagnosis_en=f"Large C/rotary jump near {ax_lbl}≈0° pole or unsubdivided air move ({span}).",
-        param_fix_zh="第 4 步开启【分层同步生长】（蛇形往复可消除整圈绕线），并增大法向平滑。",
-        param_fix_en="Step 4: Enable Layer Synchronous (serpentine order avoids 360° windup) and smooth normals.",
-        placement_fix_zh=f"第 3 步可将零件绕 X/Y 预偏置 6°–12°，避开 {ax_lbl}=0° 极点翻转区。",
-        placement_fix_en=f"Step 3: Pre-tilt part 6°–12° in Rx/Ry to move tool normals off the {ax_lbl}=0° pole.",
+        param_fix_zh=(
+            "① 直接点本栏底部【一键细分旋转跨步】自动平滑大跨步并重验；"
+            "② 或到【4. 切片与参数 → 左侧「① 几何选区」】缩小「弧长采样步长 (mm)」/「角度采样步长 (deg)」，"
+            "并检查「② 打印工艺 → 速度 → 空移抬刀 Z-hop (mm)」。"
+        ),
+        param_fix_en=(
+            "1) Click Auto Subdivide Rotary Jumps at the bottom of this column; "
+            "2) or in [4. Slice & Parameters -> Left \"① Geometry\"] reduce arc/angle sampling step "
+            "and check [② Print Process -> Speed -> Travel Z-hop (mm)]."
+        ),
+        placement_fix_zh=(
+            "【3. 坐标系装夹 → 「3. 坐标系与转台装夹」】：点击【高级：在 3D 视图中拾取面/边定义坐标轴...】"
+            f"将基准倾转 6°–12°（或调整「转台绕 Z 旋转角 Rz (°)」），避开 {ax_lbl}=0° 极点翻转区。"
+        ),
+        placement_fix_en=(
+            "[3. Coordinates -> \"3. Coordinate System & Placement\"]: click Advanced: Pick Faces/Edges in 3D View... "
+            f"to tilt the datum 6°–12° (or adjust Table Rotation Rz) off the {ax_lbl}=0° pole."
+        ),
         model_fix_zh="若为对称叶片/回转件，尽量避免法向严格穿过回转中心轴线。",
         model_fix_en="Avoid blade/surface normals sweeping directly through the rotary pole axis.",
         recommended_step=4,
@@ -172,10 +226,10 @@ def _limit_prescription(
             f"Robot Reach / Joint Limit Exceeded ({total_count}, {span})",
             f"{span} 区间目标点超出机械臂有效球面工作包络或 J1–J6 软限位。",
             f"Target poses in {span} exceed robot reach sphere or J1–J6 soft limits.",
-            "第 2 步增大机械臂机型尺寸，或第 4 步减小最大倾斜角。",
-            "Step 2: Select a larger reach robotic cell, or reduce max tilt angle in Step 4.",
-            "第 3 步将零件平移至热床甜点区（距底座水平 280–580 mm，底面高 Z=0）。",
-            "Step 3: Shift part to pedestal sweet spot (280–580 mm from robot base).",
+            "【2. 硬件与耗材 → 左侧「2. 硬件与耗材参数」→ 五轴机床】切换更大臂展机型，或点旁侧【改参数...】核对工作行程与倾角上下限。",
+            "[2. Hardware & Material -> Left \"2. Printer, Nozzle & Material\" -> 5-Axis Machine]: choose a larger-reach robot or click Customize... to check travel/tilt limits.",
+            "【3. 坐标系装夹 → 「3. 坐标系与转台装夹」】：点【设为 CAD 原始原点 (0, 0, 0)】并微调「转台装夹偏置 ΔX/ΔY/ΔZ (mm)」，使零件落在热床有效工作区（距机械臂底座 280–580 mm，底面贴 Z=0）。",
+            "[3. Coordinates -> \"3. Coordinate System & Placement\"]: click Use CAD Origin (0, 0, 0) and adjust Table Placement Offset ΔX/ΔY/ΔZ into the pedestal sweet spot (280–580 mm from base, Z=0).",
             "若零件尺寸超过工作台直径，需在 CAD 中拆分打印或缩放。",
             "Split oversized parts into bonded sections or scale down in CAD.", 3,
         )
@@ -187,10 +241,10 @@ def _limit_prescription(
             f"C-Axis Cable-Twist Limit Exceeded ({total_count}, C∈[{c_rng[0]:.0f}°, {c_rng[1]:.0f}°])",
             "累计 C 角超出软限位，持续单向绕线可能导致热床电源线缠绕。",
             "Cumulative C rotation exceeds soft limit, risking bed-cable twisting.",
-            "若设备装有导电滑环，请在第 2 步【改参数...】勾选导电滑环（取消 C 限位）；否则点击下方自动退绕。",
-            "If equipped with a slip-ring, enable unlimited C in Step 2; otherwise use auto C-unwind.",
-            "第 3 步可绕 Z 旋转调整初始方位，使工作角度对称居中于 [-180°, +180°]。",
-            "Step 3: Rotate Rz so the active C range sits symmetrically around 0°.",
+            "① 若设备装有滑环，到【2. 硬件与耗材 → 左侧「2. 硬件与耗材参数」→ 五轴机床旁「改参数...」→ C 轴导线/滑环】勾选「配备导电滑环（C 轴无限回转，无导线限位）」；② 无滑环时直接在【5. 仿真与导出 → 左侧栏底部「旋转超限自动修复」】点【↻ 自动平移初始 C 角（无接缝）】或【⚡ 自动插入安全抬刀退绕】。",
+            "1) If equipped with a slip-ring, go to [2. Hardware & Material -> Left \"2. Printer, Nozzle & Material\" -> 5-Axis Machine -> Customize... -> C-Axis Cable] and check Slip-ring (unlimited continuous C); 2) otherwise use [5. Simulation & Export -> Left bottom \"Rotary Limit Recovery\" -> ↻ Shift Initial C Offset / ⚡ Insert Safe Lift & C-Unwind].",
+            "【3. 坐标系装夹 → 「3. 坐标系与转台装夹」→ 转台绕 Z 旋转角 Rz (°)】：调整初始方位使工作 C 角对称居中于 [-180°, +180°]。",
+            "[3. Coordinates -> \"3. Coordinate System & Placement\" -> Table Rotation Rz (°)]: rotate initial orientation so C stays centered in [-180°, +180°].",
             "无需修改模型，启用蛇形往复或自动退绕即可解决。",
             "No CAD change needed; serpentine ordering or safe C-unwind resolves this.", 2, "c_unwind",
         )
@@ -200,10 +254,10 @@ def _limit_prescription(
         f"Tilt / Travel Limit Exceeded ({total_count}, {span})",
         f"{span} 区间所需摆角或线性位置超过当前机床软限位。",
         f"Required tilt or linear travel exceeds soft limits across {span}.",
-        "第 2 步确认机床行程与 A/B 极限角配置；或点击下方【保 TCP 钳位倾角】自动修正。",
-        "Step 2: Verify travel and A/B soft limits; or use TCP-preserving tilt clamp.",
-        "第 3 步调整装夹偏移，使零件居中于转台且远离极限边界。",
-        "Step 3: Recenter part inside the build envelope.",
+        "①【2. 硬件与耗材 → 左侧「2. 硬件与耗材参数」→ 五轴机床旁「改参数...」】核对「X/Y/Z 行程」与「A/B 倾斜下限 / 上限」；② 或直接在【5. 仿真与导出 → 左侧栏底部「旋转超限自动修复」】点【⚡ 保 TCP 钳位倾角并重验】。",
+        "1) [2. Hardware & Material -> Left \"2. Printer, Nozzle & Material\" -> 5-Axis Machine -> Customize...]: verify Travel X/Y/Z and Tilt Min/Max (A/B); 2) or click ⚡ Clamp Tilt (Lock TCP) & Re-verify in [5. Simulation & Export -> Left bottom \"Rotary Limit Recovery\"].",
+        "【3. 坐标系装夹 → 「3. 坐标系与转台装夹」】：点【设为 CAD 原始原点 (0, 0, 0)】或调整「转台装夹偏置 ΔX/ΔY/ΔZ (mm)」使零件居中于转台并远离行程边界。",
+        "[3. Coordinates -> \"3. Coordinate System & Placement\"]: click Use CAD Origin (0, 0, 0) or adjust Table Placement Offset ΔX/ΔY/ΔZ to keep the part centered inside travel limits.",
         "若零件本身悬垂角超出物理摆头极限，需拆分打印或调整摆放方向。",
         "Re-orient or split overhang features exceeding physical tilt range.", 2, "tilt_clamp",
     )
@@ -280,51 +334,106 @@ def _subdivide_segment_line(
 
 
 _WORD_RE = re.compile(r"([A-Z])([+-]?(?:\d+(?:\.\d*)?|\.\d+))")
+_AX_INDEX: dict[str, int] = {
+    "X": 0, "x": 0,
+    "Y": 1, "y": 1,
+    "Z": 2, "z": 2,
+    "A": 3, "a": 3,
+    "B": 4, "b": 4,
+    "C": 5, "c": 5,
+    "F": 6, "f": 6,
+}
+_AX_NAMES: tuple[str, ...] = ("X", "Y", "Z", "A", "B", "C", "F")
+
+
+def _scan_motion_words(rest: str, state: list[float]) -> list[float]:
+    """Update modal (X, Y, Z, A, B, C, F) in O(tokens), falling back to regex on packed tokens."""
+    nxt = state.copy()
+    for tok in rest.split():
+        ax_i = _AX_INDEX.get(tok[0])
+        if ax_i is None:
+            continue
+        try:
+            nxt[ax_i] = float(tok[1:])
+        except ValueError:
+            nxt = state.copy()
+            for m in _WORD_RE.finditer(rest.upper()):
+                fi = _AX_INDEX.get(m.group(1))
+                if fi is not None:
+                    nxt[fi] = float(m.group(2))
+            return nxt
+    return nxt
+
+
+def _maybe_subdivide_line(
+    head: str,
+    rest: str,
+    comment: str,
+    prev_state: list[float],
+    max_step_deg: float,
+) -> list[str]:
+    words = {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(rest.upper())}
+    prev = dict(zip(_AX_NAMES, prev_state))
+    curr = dict(prev)
+    for ax in _AX_NAMES:
+        if ax in words:
+            curr[ax] = words[ax]
+    de = float(words.get("E", 0.0))
+    return _subdivide_segment_line(head, prev, curr, set(words), de, max_step_deg, comment)
+
+
+def _parse_motion_head(raw: str, is_relative_e: bool) -> tuple[str | None, str, str, bool]:
+    """Return (head, rest, comment, next_is_relative_e) for a relative-E G0/G1 line."""
+    if not raw or raw[0] == ";":
+        return None, "", "", is_relative_e
+    code, sep, comment = raw.partition(";") if ";" in raw else (raw, "", "")
+    if is_relative_e and code[:3].upper() in ("G0 ", "G1 "):
+        return code[:2].upper(), code[3:], (comment if sep else ""), True
+    stripped = code.strip().upper()
+    if stripped in ("M82", "M83"):
+        return None, "", "", stripped == "M83"
+    head = stripped.split()[0] if stripped else ""
+    if head not in ("G0", "G1") or not is_relative_e:
+        return None, "", "", is_relative_e
+    return head, stripped[len(head) :], (comment if sep else ""), is_relative_e
 
 
 def apply_rotary_jump_subdivision(
     gcode_text: str,
     *,
     max_rotary_step_deg: float = 10.0,
+    progress: Callable[[int, str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[str, int]:
     """Subdivide large rotary-axis G0/G1 steps into smooth <= *max_rotary_step_deg* micro-moves."""
-    prev = {"X": 0.0, "Y": 0.0, "Z": 0.0, "A": 0.0, "B": 0.0, "C": 0.0, "F": 1800.0}
+    lines = gcode_text.splitlines()
+    total = len(lines)
+    state = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1800.0]
     seen_motion = False
     is_relative_e = True
     out: list[str] = [f"; ROTARY_REPAIR subdivide_rotary <= {max_rotary_step_deg:.1f} deg"]
     subdivided = 0
-    for raw in gcode_text.splitlines():
-        code, sep, comment = raw.partition(";")
-        stripped = code.strip().upper()
-        if stripped == "M82":
-            is_relative_e = False
+    for idx, raw in enumerate(lines):
+        if (idx & 0x3FFF) == 0:
+            if is_cancelled is not None and is_cancelled():
+                raise QuickSimCancelled("Repair cancelled.")
+            if progress is not None and total > 0:
+                progress(15 + int(65 * idx / total), "repair_subdivide")
+        head, rest, comment, is_relative_e = _parse_motion_head(raw, is_relative_e)
+        if head is None:
             out.append(raw)
             continue
-        if stripped == "M83":
-            is_relative_e = True
-            out.append(raw)
-            continue
-        head = stripped.split()[0] if stripped else ""
-        if head not in ("G0", "G1") or not is_relative_e:
-            out.append(raw)
-            continue
-        words = {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(stripped[len(head) :])}
-        curr = dict(prev)
-        for ax in ("X", "Y", "Z", "A", "B", "C", "F"):
-            if ax in words:
-                curr[ax] = words[ax]
-        de = float(words.get("E", 0.0))
-        if seen_motion:
-            segs = _subdivide_segment_line(
-                head, prev, curr, set(words), de, max_rotary_step_deg, comment if sep else ""
-            )
+        nxt = _scan_motion_words(rest, state)
+        dmax = max(abs(nxt[3] - state[3]), abs(nxt[4] - state[4]), abs(nxt[5] - state[5]))
+        if seen_motion and dmax > max_rotary_step_deg:
+            segs = _maybe_subdivide_line(head, rest, comment, state, max_rotary_step_deg)
             if segs:
                 out.extend(segs)
                 subdivided += 1
-                prev = curr
+                state = nxt
                 continue
         out.append(raw)
-        prev = curr
+        state = nxt
         seen_motion = True
     return "\n".join(out) + "\n", subdivided
 

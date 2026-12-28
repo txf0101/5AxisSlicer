@@ -113,3 +113,108 @@ def test_dense_chart_offset_failure_is_not_mislabelled_as_thin_wall(radius):
     plans = radial_feature_fill((section,), FeatureFillParameters(infill_fraction=1))
     assert len(plans[0].regions[0].wall_contours) == 2
     assert plans[0].regions[0].infill_segments
+
+
+def test_helical_multi_turn_continuous_unwrap_and_radial_slice():
+    from five_axis_slicer.algorithms.fan.radial import _unwrap_loop
+    from five_axis_slicer.algorithms.fan.radial_solid_fill import (
+        RadialSolidBladeSelection,
+        RadialSolidFillParameters,
+        generate_radial_solid_fill,
+    )
+    from five_axis_slicer.step_loader import load_step
+    from five_axis_slicer.ux.hub_blades_picker import detect_hub_and_blades_payload
+
+    # Nonzero-winding full-360 loop must still be rejected.
+    ring_pts = [
+        (10.0 * math.cos(2.0 * math.pi * i / 36), 10.0 * math.sin(2.0 * math.pi * i / 36), 0.0)
+        for i in range(37)
+    ]
+    with pytest.raises(ValueError, match="cylindrical_chart_crosses_seam"):
+        _unwrap_loop(ring_pts, 10.0, 0.0)
+
+    step_path = Path("example/benchmarks/04_helical_rotary_mandrel.step")
+    if not step_path.is_file():
+        pytest.skip("benchmark helical mandrel STEP not present")
+    model = load_step(step_path)
+    section = cylindrical_section(model.shapes["body_002"], 18.0)
+    assert len(section.regions) == 1
+    assert _area(section.regions[0].outer) > 50.0
+
+    payload = detect_hub_and_blades_payload(model)
+    assert payload is not None
+    hub_id = payload["hub_body_id"]
+    sels = tuple(
+        RadialSolidBladeSelection(b["body_id"], hub_id, b["root_face_id"], b["outer_face_id"])
+        for b in payload["blades"]
+    )
+    params = RadialSolidFillParameters(
+        layer_height_mm=0.6,
+        bead_width_mm=0.6,
+        sampling_step_mm=0.8,
+        travel_hop_mm=1.6,
+    )
+    tps, audit = generate_radial_solid_fill(model, sels, "helical_op", params)
+    assert tps and sum(len(tp.points) for tp in tps) > 100
+    assert audit.first_layer_hub_gap_max_mm < 0.5
+
+
+def test_blisk_impeller_auto_root_face_and_radial_slice():
+    from five_axis_slicer.algorithms.fan.radial_solid_fill import (
+        RadialSolidBladeSelection,
+        RadialSolidFillParameters,
+        generate_radial_solid_fill,
+    )
+    from five_axis_slicer.step_loader import load_step
+    from five_axis_slicer.ux.hub_blades_picker import detect_hub_and_blades_payload
+
+    step_path = Path("example/benchmarks/02_twisted_blisk_impeller.step")
+    if not step_path.is_file():
+        pytest.skip("benchmark blisk impeller STEP not present")
+    model = load_step(step_path)
+    payload = detect_hub_and_blades_payload(model)
+    assert payload is not None
+    b0 = payload["blades"][0]
+    assert b0["root_face_id"] == "body_002_face_0006"
+    sel = RadialSolidBladeSelection(
+        b0["body_id"], payload["hub_body_id"], b0["root_face_id"], b0["outer_face_id"]
+    )
+    params = RadialSolidFillParameters(
+        layer_height_mm=0.6,
+        bead_width_mm=0.6,
+        sampling_step_mm=0.8,
+        travel_hop_mm=1.6,
+    )
+    tps, audit = generate_radial_solid_fill(model, (sel,), "blisk_op", params)
+    assert tps and sum(len(tp.points) for tp in tps) > 50
+    assert audit.first_layer_hub_gap_max_mm < 0.5
+
+
+def test_mesh_cylindrical_preserves_curved_blade_edge_without_collapse() -> None:
+    import numpy as np
+
+    from five_axis_slicer.algorithms.fan.mesh_cylindrical import mesh_cylindrical_section
+    from five_axis_slicer.algorithms.fan.radial import _unwrap_loop
+    from five_axis_slicer.step_loader import load_step
+
+    path = Path("example/benchmarks/02_twisted_blisk_impeller.step")
+    if not path.is_file():
+        return
+    model = load_step(path)
+    blade = model.shapes["body_002"]
+    radii = (39.2, 39.4, 39.6, 39.8)
+    umin, umax, zmin, zmax = [], [], [], []
+    for r in radii:
+        loops = mesh_cylindrical_section(blade, r)
+        assert loops and len(loops[0]) >= 40
+        pts = np.asarray(_unwrap_loop(loops[0], r, 0.0))
+        umin.append(float(pts[:, 0].min()))
+        umax.append(float(pts[:, 0].max()))
+        zmin.append(float(pts[:, 1].min()))
+        zmax.append(float(pts[:, 1].max()))
+    assert all(b > a for a, b in zip(umin, umin[1:]))
+    assert all(b > a for a, b in zip(zmin, zmin[1:]))
+    for vals in (umin, umax, zmin, zmax):
+        arr = np.asarray(vals)
+        d2 = np.abs(arr[2:] - 2.0 * arr[1:-1] + arr[:-2])
+        assert float(d2.max()) < 0.015, f"edge collapsed across radii: {vals} (d2={d2})"

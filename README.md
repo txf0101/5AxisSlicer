@@ -34,6 +34,7 @@
 - **Actionable Step 5 Root-Cause Diagnosis & Adjustment Prescriptions** &nbsp;Groups raw issue entries by root cause (deposited-layer interference, table/chuck collision, pole/wrist singularity, cable twist / reach limits) into prescription cards with concrete guidance across **Print Process (Step 4)**, **Hardware (Step 2)**, **Placement (Step 3)**, and **CAD Geometry**, complete with category filter buttons, one-click Step 2/3/4 jump buttons, and one-click rotary-jump subdivision repair.
 - **Rebuilt Zero-Clipping `B-Tilting Head + C-Table` Rig & 5×5 Matrix Verification** &nbsp;Re-engineered 3D gantry geometry with a raised X-bridge clearing Y-rails, dedicated vertical Z-axis dual-rail/ballscrew guide column with sliding Z-ram, continuous C-table kinematics without zero-tilt phase jumps, and end-to-end slicing, IK/FK, G-code readback, and simulation verified across all **5 built-in machine architectures × 5 workbenches (25/25 combinations)**.
 - **Serpentine Multi-Blade Path Ordering & Accurate Nozzle-Cone Collision Engine** &nbsp;Boustrophedon multi-blade traversal eliminating monotonic `±360°` C-axis windup jumps, single-bead medial centerline fallback for thin blade trailing edges, and corrected downward nozzle-cone + heater-block C++17 IPW collision geometry with travel/layer-preserving segment sampling.
+- **Accessibility-Cone Collision Avoidance, Session Persistence & Self-Configuring Import** &nbsp;Automatic accessibility-cone + incremental IPW/pedestal orientation optimization for both `robotic_arm_6axis` and `head_table_bc` rigs, JSON-backed auto-memory for last-used hardware selections and process craft presets across restarts, and background-threaded G-code import that reconstructs multi-architecture workpiece coordinates and auto-configures machine, nozzle, and firmware from file headers.
 
 ---
 
@@ -58,6 +59,16 @@
 - **Live Full-Machine Verification**: Evaluates `2,157,836` steps directly on the active parametric 3D rig (here `CoreXY + AC · Klipper 5-Axis`) in **12.57 s**, seamlessly handed off from Step 4 or loaded from external `.gcode` + `.step` files.
 - **Actionable Diagnostics, Prescriptions & Replay**: Real-time **Attitude & Collision Check** reports **Singularities**, **Collisions** (nozzle/cone vs. deposited IPW & table), and **Axis Limits** (including heated-bed cable twist vs. slip-ring, plus 6R arm reach/`J1..J6` limits/`J5` wrist singularities). Root-cause prescription cards translate detected clusters into Step 2/3/4/CAD adjustments with category filters and jump links. Click any entry in **Detected Issues** to jump the 3D machine and nozzle straight to that pose (e.g., `A -90.0° C 136.6° | L655 · Perimeter`), and replay progressive deposition at `1×–100×`.
 - **Closed-Loop Limit Repair & Export Guardrail**: When rotary limits or sudden angular jumps are detected, Step 5 offers one-click **C-axis zero-offset shift**, **rotary-jump subdivision**, **travel-first / mid-extrusion safe lift & smooth 20°-step C unwind**, and **TCP-preserving A/B tilt clamping** (recomputing machine `XYZ` in `Own-AC` / `head_table_bc` G-code). Both Step 4 and Step 5 intercept unresolved risks before export and prioritize the repaired toolpath.
+
+### 🤖 6-Axis Robotic Arm Simulation, Accessibility-Cone Avoidance & Wrist Singularity Diagnostics
+
+<p align="center">
+  <img src="docs/guides/assets/readme_v3/step5_robot6axis_simulation.jpg" width="100%" alt="5AxisSlicer V3.1 Step 5 6-axis robotic arm simulation of a twisted blisk impeller showing 0 collisions, 0 limits, 247 J5 wrist singularity warnings, and Win2000 diagnostic prescription card">
+</p>
+
+- **Real-Time 6R Verification**: Freeform twisted blisk impeller (`379,725` steps, `354,979` segments, `11.14 m · 33.21 g`, est. `2h40m`) evaluated directly on `robotic_arm_6axis · LinuxCNC / ROS2` in **7.15 s** with full ZYX RPY wrist visualization and `1×–100×` progressive deposition replay.
+- **0 Collisions & 0 Limit Violations**: Accessibility-cone + incremental IPW/pedestal orientation optimization tilts the 6R wrist (and `head_table_bc` tilting head) clear of both the stationary heated pedestal and previously deposited geometry during toolpath generation.
+- **Wrist Singularity (`J5 ≈ 0°`) Diagnostics & Closed-Loop Prescriptions**: Detects `247` wrist-singularity events (`L81–L191`) with per-step `J5` and `ΔJ4+ΔJ6` readouts, clickable 3D pose inspection, Win2000-styled root-cause prescription cards with one-click Step 2/3/4 jump actions, and linear-time one-click **Auto Subdivide Rotary Jumps**.
 
 ---
 

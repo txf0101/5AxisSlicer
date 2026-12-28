@@ -26,6 +26,7 @@ from ..manufacturing.toolpath import GeneratedToolpath, ToolpathPoint
 from .tool_change_service import (
     ToolChangeCollisionError,
     _PrintedSegmentIndex,
+    _bond_tip_limits,
     _check_printed_part,
     _nozzle_sections,
     _sample_move,
@@ -49,6 +50,36 @@ def _transition_groups_for_machine(machine: MachineProfile, points: tuple[Toolpa
     from .transition_multi_arch import has_xyz_linear_axes
 
     return () if not has_xyz_linear_axes(machine) else _transition_groups(points)
+
+
+def _check_robot_or_groups(
+    toolpath: GeneratedToolpath,
+    trajectory: MachineAxisTrajectory,
+    machine: MachineProfile,
+    nozzle: NozzleProfile,
+    *,
+    safe_clearance_mm: float,
+    T_workpiece_from_build: RigidTransform | None,
+    checkpoint: Callable[[], None] | None,
+):
+    from ..kinematics.robot_arm import is_robot_arm_profile
+    from .transition_multi_arch import plan_robot_arm_operation_transitions
+
+    if is_robot_arm_profile(machine):
+        groups = _transition_groups(toolpath.points)
+        if not groups:
+            return (toolpath, trajectory), ()
+        return (
+            plan_robot_arm_operation_transitions(
+                toolpath, trajectory, machine, nozzle, groups,
+                safe_clearance_mm=safe_clearance_mm,
+                T_workpiece_from_build=T_workpiece_from_build,
+                checkpoint=checkpoint,
+            ),
+            (),
+        )
+    groups = _transition_groups_for_machine(machine, toolpath.points)
+    return (None if groups else (toolpath, trajectory)), groups
 
 
 def plan_machine_operation_transitions(
@@ -77,14 +108,20 @@ def plan_machine_operation_transitions(
     if not math.isfinite(sample_step_mm) or sample_step_mm <= 0:
         raise ValueError("sample_step_mm must be finite and positive")
     points = toolpath.points
-    groups = _transition_groups_for_machine(machine, points)
-    if not groups:
-        return toolpath, trajectory
+    done, groups = _check_robot_or_groups(
+        toolpath, trajectory, machine, nozzle,
+        safe_clearance_mm=safe_clearance_mm,
+        T_workpiece_from_build=T_workpiece_from_build,
+        checkpoint=checkpoint,
+    )
+    if done is not None:
+        return done
     sections = _nozzle_sections(
         nozzle.outer_profile_rz_mm or ((nozzle.orifice_diameter_mm / 2, 0.0),)
     )
     radius = max(section[0] for section in sections)
     printed_index = _PrintedSegmentIndex(toolpath, radius, checkpoint=checkpoint)
+    bond_limits = _bond_tip_limits(nozzle, trajectory)
     new_points: list[ToolpathPoint] = []
     new_samples: list[MachineAxisSample] = []
     index_map: dict[int, int] = {}
@@ -110,6 +147,7 @@ def plan_machine_operation_transitions(
                 machine, nozzle, trajectory.tool_length_mm, sections, radius,
                 T_workpiece_from_build, sample_step_mm, checkpoint, printed_index,
                 source_deposition=points[old_index - 1].point_type == "deposition",
+                bond_tip_max_overlap_mm=bond_limits[0], bond_tip_max_height_mm=bond_limits[1],
             )
             first = len(new_points)
             for label, joints in route:
@@ -203,6 +241,30 @@ def plan_machine_operation_transitions(
     return revised_path, revised_trajectory
 
 
+def _check_robot_or_air_moves(
+    toolpath: GeneratedToolpath,
+    trajectory: MachineAxisTrajectory,
+    machine: MachineProfile,
+    nozzle: NozzleProfile,
+    safe_clearance_mm: float,
+    T_workpiece_from_build: RigidTransform | None,
+    sample_step_mm: float,
+    checkpoint: Callable[[], None] | None,
+):
+    from ..kinematics.robot_arm import is_robot_arm_profile
+    from .transition_multi_arch import plan_robot_arm_non_deposition_travels
+
+    if is_robot_arm_profile(machine):
+        return plan_robot_arm_non_deposition_travels(
+            toolpath, trajectory, machine, nozzle,
+            safe_clearance_mm=safe_clearance_mm,
+            T_workpiece_from_build=T_workpiece_from_build,
+            sample_step_mm=sample_step_mm,
+            checkpoint=checkpoint,
+        )
+    return None if _has_same_op_air_moves(machine, toolpath.points) else (toolpath, trajectory)
+
+
 def _has_same_op_air_moves(machine: MachineProfile, points: tuple[ToolpathPoint, ...]) -> bool:
     from .transition_multi_arch import has_xyz_linear_axes
 
@@ -244,14 +306,18 @@ def plan_machine_non_deposition_travels(
     if sample_step_mm <= 0 or not math.isfinite(sample_step_mm):
         raise ValueError("sample_step_mm must be finite and positive")
     points = toolpath.points
-    if not _has_same_op_air_moves(machine, points):
-        return toolpath, trajectory
+    if (done := _check_robot_or_air_moves(
+        toolpath, trajectory, machine, nozzle, safe_clearance_mm,
+        T_workpiece_from_build, sample_step_mm, checkpoint,
+    )) is not None:
+        return done
     profile = nozzle.outer_profile_rz_mm or ((nozzle.orifice_diameter_mm / 2.0, 0.0),)
     sections = _nozzle_sections(profile)
     radius = max(section[0] for section in sections)
     if progress is not None:
-        progress(0.02, f"正在构建已沉积路径空间索引（共 {len(points):,} 个点）...")
+        progress(0.02, f"Building deposited-path spatial index ({len(points):,} pts)...")
     printed_index = _PrintedSegmentIndex(toolpath, radius, checkpoint=checkpoint)
+    bond_overlap_mm, bond_height_mm = _bond_tip_limits(nozzle, trajectory)
     total_air_moves = sum(
         1
         for i in range(1, len(points))
@@ -281,7 +347,7 @@ def plan_machine_non_deposition_travels(
             if progress is not None and (air_checked % air_report_step == 0 or air_checked == total_air_moves):
                 progress(
                     0.08 + 0.90 * (air_checked / max(1, total_air_moves)),
-                    f"空移碰撞校核：{air_checked:,} / {total_air_moves:,} 段（{point.layer_id}）",
+                    f"Air-move collision check: {air_checked:,} / {total_air_moves:,} segments ({point.layer_id})",
                 )
             before = trajectory.samples[index - 1].joint_positions
             after = old_sample.joint_positions
@@ -338,9 +404,8 @@ def plan_machine_non_deposition_travels(
                             if prev_pt.point_type == "deposition" else 0.0
                         ),
                         move_length_mm=travel_length,
-                        bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
-                        nozzle_profile=profile,
-                        printed_index=printed_index,
+                        bond_tip_max_overlap_mm=bond_overlap_mm, bond_tip_max_height_mm=bond_height_mm,
+                        nozzle_profile=profile, printed_index=printed_index,
                     )
                 except ToolChangeCollisionError:
                     local_z = max(before["Z"], after["Z"]) + safe_clearance_mm
@@ -351,8 +416,8 @@ def plan_machine_non_deposition_travels(
                             machine, nozzle, trajectory.tool_length_mm, sections, radius,
                             T_workpiece_from_build, sample_step_mm, checkpoint, printed_index,
                             source_deposition=prev_pt.point_type == "deposition",
-                            target_tip_bond=target_tip_bond,
-                            route_kind="same_operation_hop",
+                            target_tip_bond=target_tip_bond, route_kind="same_operation_hop",
+                            bond_tip_max_overlap_mm=bond_overlap_mm, bond_tip_max_height_mm=bond_height_mm,
                         )
                     except (OperationTransitionError, ValueError) as local_error:
                         if (
@@ -374,10 +439,9 @@ def plan_machine_non_deposition_travels(
                                 toolpath, index, before, after, clearance_z,
                                 machine, nozzle, trajectory.tool_length_mm, sections, radius,
                                 T_workpiece_from_build, sample_step_mm, checkpoint,
-                                printed_index,
-                                source_deposition=prev_pt.point_type == "deposition",
-                                target_tip_bond=target_tip_bond,
-                                route_kind="same_operation_hop",
+                                printed_index, source_deposition=prev_pt.point_type == "deposition",
+                                target_tip_bond=target_tip_bond, route_kind="same_operation_hop",
+                                bond_tip_max_overlap_mm=bond_overlap_mm, bond_tip_max_height_mm=bond_height_mm,
                             )
                         except OperationTransitionError as exc:
                             raise OperationTransitionError(
@@ -496,14 +560,20 @@ def _conservative_clearance_z(
     )
 
 
+def _route_bond_kw(nozzle, overlap_mm, height_mm):
+    return {
+        "bond_tip_max_overlap_mm": nozzle.orifice_diameter_mm / 4.0 if overlap_mm is None else overlap_mm,
+        "bond_tip_max_height_mm": height_mm,
+    }
+
+
 def _find_route(
     toolpath, sequence, before, after, safe_z, machine, nozzle, tool_length,
     sections, radius, transform, sample_step, checkpoint, printed_index, *,
     source_deposition, target_tip_bond=True, route_kind="transition",
+    bond_tip_max_overlap_mm=None, bond_tip_max_height_mm=0.30,
 ):
-    # A route cannot repair an occupied final nozzle pose.  Check it once
-    # before searching approach shapes; this also distinguishes an unreachable
-    # contact from a collision only along the approach.
+    bond_kw = _route_bond_kw(nozzle, bond_tip_max_overlap_mm, bond_tip_max_height_mm)
     endpoint_samples = _sample_move(
         after, after, machine, tool_length, sections, transform,
         sample_step, label=f"{route_kind}:target_pose", exempt_recent=False,
@@ -512,12 +582,8 @@ def _find_route(
         _check_printed_part(
             toolpath, sequence, endpoint_samples, radius,
             checkpoint=checkpoint, error_code="motion.printed_part_collision",
-            bond_tip_window_mm=(
-                2.0 * nozzle.orifice_diameter_mm if target_tip_bond else 0.0
-            ),
-            bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
-            nozzle_profile=nozzle.outer_profile_rz_mm,
-            printed_index=printed_index,
+            bond_tip_window_mm=(2.0 * nozzle.orifice_diameter_mm if target_tip_bond else 0.0),
+            nozzle_profile=nozzle.outer_profile_rz_mm, printed_index=printed_index, **bond_kw,
         )
     except ToolChangeCollisionError as exc:
         raise OperationTransitionError(
@@ -559,9 +625,7 @@ def _find_route(
                         2.0 * nozzle.orifice_diameter_mm if source_deposition else 0.0
                     ),
                     move_length_mm=release_length,
-                    bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
-                    nozzle_profile=nozzle.outer_profile_rz_mm,
-                    printed_index=printed_index,
+                    nozzle_profile=nozzle.outer_profile_rz_mm, printed_index=printed_index, **bond_kw,
                 )
                 previous = release_joint
                 for label, joints in route[1:-1]:
@@ -589,12 +653,8 @@ def _find_route(
                 _check_printed_part(
                     toolpath, sequence, final_samples, radius,
                     checkpoint=checkpoint, error_code="motion.printed_part_collision",
-                    bond_tip_window_mm=(
-                        2.0 * nozzle.orifice_diameter_mm if target_tip_bond else 0.0
-                    ),
-                    bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
-                    nozzle_profile=nozzle.outer_profile_rz_mm,
-                    printed_index=printed_index,
+                    bond_tip_window_mm=(2.0 * nozzle.orifice_diameter_mm if target_tip_bond else 0.0),
+                    nozzle_profile=nozzle.outer_profile_rz_mm, printed_index=printed_index, **bond_kw,
                 )
                 return route
             except (ToolChangeCollisionError, ValueError) as exc:

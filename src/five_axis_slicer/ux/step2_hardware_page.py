@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -23,7 +23,8 @@ from ..manufacturing.hardware_plausibility import (
     check_machine_plausibility,
     check_nozzle_plausibility,
 )
-from ..manufacturing.machine_catalog import load_hardware_output_config, save_hardware_output_config
+from ..manufacturing.hardware_prefs import HardwareSelectionPrefs, save_hardware_selection
+from ..manufacturing.machine_catalog import load_hardware_output_config
 from ..manufacturing.preset_catalog import (
     build_nozzle_envelope,
     clean_resource_display_name,
@@ -79,6 +80,41 @@ def _fill_clean_combo(combo: QComboBox, profiles: list[Any], active_id: str, lan
         combo.setCurrentIndex(selected)
 
 
+def _resolved_refresh_temps(
+    mat: Any | None,
+    ctrl: Any,
+    select_material_id: str | None,
+) -> tuple[float | None, float | None]:
+    rec_payload = None
+    if select_material_id is None and ctrl.setup.material is not None:
+        raw_rec = ctrl.setup.material.payload.get("recommendations")
+        if isinstance(raw_rec, Mapping):
+            rec_payload = raw_rec
+    fallback_noz = float(mat.recommendations.nozzle_temperature_c) if mat is not None else None
+    fallback_bed = float(mat.recommendations.build_plate_temperature_c) if mat is not None else None
+    noz_val = rec_payload.get("nozzle_temperature_c") if rec_payload is not None else None
+    bed_val = rec_payload.get("build_plate_temperature_c") if rec_payload is not None else None
+    return (
+        float(noz_val) if isinstance(noz_val, int | float) else fallback_noz,
+        float(bed_val) if isinstance(bed_val, int | float) else fallback_bed,
+    )
+
+
+def _resolved_refresh_nozzle_len(
+    raw_noz: Any | None,
+    ctrl: Any,
+    select_nozzle_id: str | None,
+) -> float | None:
+    noz_len = getattr(raw_noz, "length_mm", None) if raw_noz is not None else None
+    if select_nozzle_id is not None and isinstance(noz_len, int | float) and noz_len > 0:
+        return float(noz_len)
+    if ctrl.setup.nozzle is not None:
+        length = ctrl.setup.nozzle.payload.get("length_mm")
+        if isinstance(length, int | float) and length > 0:
+            return float(length)
+    return float(noz_len) if isinstance(noz_len, int | float) and noz_len > 0 else None
+
+
 class Step2HardwarePage(QWidget):
     """Step 2: 3-column hardware & filament configurator (Form | 3D Machine | G-code)."""
 
@@ -112,6 +148,11 @@ class Step2HardwarePage(QWidget):
             active_material_fn=self._selected_material_profile,
         )
         self.hw_ext.load_config(load_hardware_output_config())
+        from .session_state import get_session_state
+
+        get_session_state(self._host).update_hardware_output_config(
+            self.hw_ext.current_config(), window=self._host, persist=False
+        )
         form.addRow(self._lbl_status, self.status_label)
 
         self.apply_next_btn = QPushButton("应用硬件并下一步：3. 坐标系装夹 →", self.card)
@@ -208,6 +249,8 @@ class Step2HardwarePage(QWidget):
                 if idx >= 0:
                     self.hw_ext.fw_combo.setCurrentIndex(idx)
             self.hw_ext.refresh_preview()
+            self._save_hw_config()
+            self._persist_hardware_selection()
 
     def _on_nozzle_combo_changed(self) -> None:
         if self._syncing_combos or not hasattr(self, "hw_ext"):
@@ -218,10 +261,12 @@ class Step2HardwarePage(QWidget):
             self.nozzle_len_spin.setValue(float(self._nozzles[i].length_mm))
             self._syncing_combos = False
         self.hw_ext.refresh_preview()
+        self._persist_hardware_selection()
 
     def _on_nozzle_len_changed(self) -> None:
         if not self._syncing_combos and hasattr(self, "hw_ext"):
             self.hw_ext.refresh_preview()
+            self._persist_hardware_selection()
 
     def _on_material_combo_changed(self) -> None:
         if self._syncing_combos or not hasattr(self, "hw_ext"):
@@ -234,34 +279,54 @@ class Step2HardwarePage(QWidget):
             self._syncing_combos = False
             self.hw_ext.set_temperatures(self.noz_temp_spin.value(), self.bed_temp_spin.value())
             self._save_hw_config()
+            self._persist_hardware_selection()
 
     def _on_temp_changed(self) -> None:
         if not self._syncing_combos and hasattr(self, "hw_ext"):
             self.hw_ext.set_temperatures(self.noz_temp_spin.value(), self.bed_temp_spin.value())
             self._save_hw_config()
+            self._persist_hardware_selection()
 
     def _edit_machine_preset(self) -> None:
         loc = getattr(self, "_locale", self._language)
         dlg = MachinePresetDialog(self, self._selected_machine_profile(), loc)
         if dlg.exec_() == QDialog.Accepted and dlg.saved_profile is not None:
             self.refresh_from_host(select_machine_id=dlg.saved_profile.profile_id)
+            self._persist_hardware_selection()
 
     def _edit_nozzle_preset(self) -> None:
         loc = getattr(self, "_locale", self._language)
         dlg = NozzlePresetDialog(self, self._selected_nozzle_with_length(), loc)
         if dlg.exec_() == QDialog.Accepted and dlg.saved_profile is not None:
             self.refresh_from_host(select_nozzle_id=dlg.saved_profile.resource_id)
+            self._persist_hardware_selection()
 
     def _edit_material_preset(self) -> None:
         loc = getattr(self, "_locale", self._language)
         dlg = FilamentPresetDialog(self, self._selected_material_profile(), loc)
         if dlg.exec_() == QDialog.Accepted and dlg.saved_profile is not None:
             self.refresh_from_host(select_material_id=dlg.saved_profile.resource_id)
+            self._persist_hardware_selection()
+
+    def _persist_hardware_selection(self) -> None:
+        save_hardware_selection(
+            HardwareSelectionPrefs(
+                machine_profile_id=str(self.machine_combo.currentData() or ""),
+                nozzle_profile_id=str(self.nozzle_combo.currentData() or ""),
+                nozzle_length_mm=float(self.nozzle_len_spin.value()),
+                material_profile_id=str(self.material_combo.currentData() or ""),
+                nozzle_temp_c=float(self.noz_temp_spin.value()),
+                bed_temp_c=float(self.bed_temp_spin.value()),
+            )
+        )
 
     def _save_hw_config(self) -> None:
+        from .session_state import get_session_state
+
         cfg = self.hw_ext.current_config()
-        self._host.hardware_output_config = cfg
-        save_hardware_output_config(cfg)
+        get_session_state(self._host).update_hardware_output_config(
+            cfg, window=self._host, persist=True
+        )
 
     def set_language(self, language: str) -> None:
         from ..i18n_catalog import apply_i18n_to_window, base_ui_language, normalize_language_code
@@ -329,14 +394,18 @@ class Step2HardwarePage(QWidget):
         _fill_clean_combo(self.machine_combo, self._machines, select_machine_id or _snap_id(ctrl.setup.machine), self._language)
         _fill_clean_combo(self.nozzle_combo, self._nozzles, select_nozzle_id or _snap_id(ctrl.setup.nozzle), self._language)
         _fill_clean_combo(self.material_combo, self._materials, select_material_id or _snap_id(ctrl.setup.material), self._language)
-        mat = self._selected_material_profile()
-        if mat is not None:
-            self.noz_temp_spin.setValue(float(mat.recommendations.nozzle_temperature_c))
-            self.bed_temp_spin.setValue(float(mat.recommendations.build_plate_temperature_c))
-        if ctrl.setup.nozzle is not None:
-            length = ctrl.setup.nozzle.payload.get("length_mm")
-            if isinstance(length, int | float) and length > 0:
-                self.nozzle_len_spin.setValue(float(length))
+        noz_t, bed_t = _resolved_refresh_temps(
+            self._selected_material_profile(), ctrl, select_material_id
+        )
+        if noz_t is not None:
+            self.noz_temp_spin.setValue(noz_t)
+        if bed_t is not None:
+            self.bed_temp_spin.setValue(bed_t)
+        noz_idx = self.nozzle_combo.currentIndex()
+        raw_noz = self._nozzles[noz_idx] if 0 <= noz_idx < len(self._nozzles) else None
+        noz_len = _resolved_refresh_nozzle_len(raw_noz, ctrl, select_nozzle_id)
+        if noz_len is not None:
+            self.nozzle_len_spin.setValue(noz_len)
         self._syncing_combos = False
         _, hw_ok, _ = real_setup_flags(self._host)
         self.status_label.setText(
@@ -400,6 +469,7 @@ class Step2HardwarePage(QWidget):
                     filament_density_g_cm3=float(mat.density_g_cm3),
                 )
         self._save_hw_config()
+        self._persist_hardware_selection()
         apply_hardware_choices(
             self._host,
             machine_profile=self._selected_machine_profile(),

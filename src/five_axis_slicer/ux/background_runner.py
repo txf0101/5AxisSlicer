@@ -117,13 +117,15 @@ def run_export_with_hud(
     统一后台导出执行器：所有工作台的导出按钮与顶部另存为按钮共用此逻辑，
     彻底杜绝大文件导出时的主线程卡顿和 Windows "(未响应)"。
     """
-    is_en = str(language).lower().startswith("en")
+    from ..i18n_catalog import normalize_language_code
+
+    loc = normalize_language_code(language)
     cancel_event = Event()
     bridge: _ProgressBridge | None = None
     progress_cb: Callable[[int, str, str], None] | None = None
     if hud is not None:
         if hasattr(hud, "set_language"):
-            hud.set_language("en" if is_en else "zh")
+            hud.set_language(loc)
         if hasattr(hud, "start_export"):
             hud.start_export(target_name, on_cancel=cancel_event.set)
         bridge = _ProgressBridge(parent)
@@ -139,17 +141,14 @@ def run_export_with_hud(
         )
         if hud is not None and hasattr(hud, "finish_export_success"):
             hud.finish_export_success(
-                (f"Export complete: {target_name}" if is_en else f"导出完成：{target_name}"),
-                (f"Saved to: {target_name}" if is_en else f"已保存到：{target_name}"),
+                f"Export complete: {target_name}",
+                f"Saved to: {target_name}",
             )
         return result
     except BaseException as exc:
         if hud is not None and hasattr(hud, "finish_export_error"):
             if type(exc).__name__ == "GenerationCancelled":
-                hud.finish_export_error(
-                    "Export cancelled" if is_en else "已取消导出",
-                    "Existing files preserved." if is_en else "已保留目标目录原有文件。",
-                )
+                hud.finish_export_error("Export cancelled", "Existing files preserved.")
             else:
                 hud.finish_export_error(str(exc))
         raise

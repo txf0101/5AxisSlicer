@@ -23,6 +23,12 @@ from PyQt5.QtWidgets import (
 )
 
 
+from ..i18n_catalog import base_ui_language, normalize_language_code, tr_text
+from .progress_i18n import localize_progress_text
+
+_IDLE_STAGE_EN = "Ready: click [▶ Slice Now] at the top-right to generate 5-axis toolpaths."
+
+
 class SliceProgressHUD(QFrame):
     """Compact Win2000 × Cerulean loading HUD showing live slicing stage, progress, and elapsed time."""
 
@@ -51,8 +57,8 @@ class SliceProgressHUD(QFrame):
         self._spinner_chars = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
         self._default_on_cancel = on_cancel
         self._cancel_override: Callable[[], None] | None = None
-        self._language = "zh"
-        self._state = "idle"  # idle | slicing | exporting | done | error
+        self._locale = self._language = "zh"
+        self._state, self._stage_raw, self._detail_raw = "idle", _IDLE_STAGE_EN, ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 7, 12, 7)
@@ -118,22 +124,22 @@ class SliceProgressHUD(QFrame):
         self._timer.timeout.connect(self._on_tick)
         self.setVisible(False)
 
-    def set_language(self, language: str) -> None:
-        from ..i18n_catalog import base_ui_language
+    def _set_texts(self, stage_raw: str, detail_raw: str | None = None) -> None:
+        self._stage_raw = stage_raw
+        self.stage_label.setText(localize_progress_text(stage_raw, self._locale))
+        if detail_raw is not None:
+            self._detail_raw = detail_raw
+            self.detail_label.setText(localize_progress_text(detail_raw, self._locale))
 
-        self._language = base_ui_language(language)
-        is_en = self._language == "en"
-        self.export_btn.setText("Go to: 5. Simulation & Export →" if is_en else "前往：5. 仿真与导出 →")
-        if self._state == "exporting":
-            self.cancel_btn.setText("Cancel Export" if is_en else "取消导出")
-        else:
-            self.cancel_btn.setText("Cancel Slicing" if is_en else "取消切片")
-        if self._state == "idle":
-            self.stage_label.setText(
-                "Ready: click [▶ Slice Now] at the top-right to generate 5-axis toolpaths."
-                if is_en
-                else "就绪：点击右上角【▶ 开始切片】生成五轴打印路径。"
-            )
+    def set_language(self, language: str) -> None:
+        self._locale = normalize_language_code(language)
+        self._language = base_ui_language(self._locale)
+        loc = self._locale
+        self.export_btn.setText(tr_text("Go to: 5. Simulation & Export →", loc, "前往：5. 仿真与导出 →"))
+        cancel_en = "Cancel Export" if self._state == "exporting" else "Cancel Slicing"
+        cancel_zh = "取消导出" if self._state == "exporting" else "取消切片"
+        self.cancel_btn.setText(tr_text(cancel_en, loc, cancel_zh))
+        self._set_texts(self._stage_raw, self._detail_raw)
 
     def _is_en(self) -> bool:
         return self._language == "en"
@@ -144,7 +150,6 @@ class SliceProgressHUD(QFrame):
             handler()
 
     def start_slicing(self, workbench_name: str) -> None:
-        is_en = self._is_en()
         self._state = "slicing"
         self._cancel_override = None
         self._start_t = time.perf_counter()
@@ -153,22 +158,16 @@ class SliceProgressHUD(QFrame):
         self._has_real_progress = False
         self._soft_cap = 35
         self.setVisible(True)
-        self.cancel_btn.setText("Cancel Slicing" if is_en else "取消切片")
+        self.cancel_btn.setText(tr_text("Cancel Slicing", self._locale, "取消切片"))
         self.cancel_btn.setVisible(True)
         self.export_btn.setVisible(False)
         self.progress.setRange(0, 100)
         self.progress.setValue(4)
         self.percent_label.setText("4%")
         self.stage_label.setStyleSheet("font-weight:700;color:#145562;font-size:13px;")
-        self.stage_label.setText(
-            f"⚙ [1/5] Starting [{workbench_name}] and validating geometry & process..."
-            if is_en
-            else f"⚙ [1/5] 正在启动【{workbench_name}】并校核几何选区与工艺参数..."
-        )
-        self.detail_label.setText(
-            "Computing in background thread; UI stays responsive. Click Cancel anytime..."
-            if is_en
-            else "后台线程计算中，界面保持响应，可随时点击右侧取消..."
+        self._set_texts(
+            f"⚙ [1/5] Starting [{workbench_name}] and validating geometry & process...",
+            "",
         )
         self.elapsed_label.setText("00:00.0")
         self._timer.start()
@@ -180,7 +179,6 @@ class SliceProgressHUD(QFrame):
         *,
         on_cancel: Callable[[], None] | None = None,
     ) -> None:
-        is_en = self._is_en()
         self._state = "exporting"
         self._cancel_override = on_cancel
         self._start_t = time.perf_counter()
@@ -189,22 +187,16 @@ class SliceProgressHUD(QFrame):
         self._has_real_progress = True
         self._soft_cap = 95
         self.setVisible(True)
-        self.cancel_btn.setText("Cancel Export" if is_en else "取消导出")
+        self.cancel_btn.setText(tr_text("Cancel Export", self._locale, "取消导出"))
         self.cancel_btn.setVisible(on_cancel is not None)
         self.export_btn.setVisible(False)
         self.progress.setRange(0, 100)
         self.progress.setValue(2)
         self.percent_label.setText("2%")
         self.stage_label.setStyleSheet("font-weight:700;color:#0F6B54;font-size:13px;")
-        self.stage_label.setText(
-            f"⚙ [1/5] Exporting G-code & verification bundle ({target_name})..."
-            if is_en
-            else f"⚙ [1/5] 正在后台导出 G-code 与校验包 ({target_name})..."
-        )
-        self.detail_label.setText(
-            "Streaming to disk with low memory usage; click Cancel anytime..."
-            if is_en
-            else "流式写入中，低内存占用、窗口保持响应，可随时点击右侧取消..."
+        self._set_texts(
+            f"⚙ [1/5] Exporting G-code & verification bundle ({target_name})...",
+            "",
         )
         self.elapsed_label.setText("00:00.0")
         self._timer.start()
@@ -222,12 +214,10 @@ class SliceProgressHUD(QFrame):
         self.cancel_btn.setVisible(False)
         self.export_btn.setVisible(True)
         self.stage_label.setStyleSheet("font-weight:700;color:#14634C;font-size:13px;")
-        self.stage_label.setText(f"✓ {summary_text}")
-        self.detail_label.setText(detail_text or summary_text)
+        self._set_texts(f"✓ {summary_text}", detail_text or summary_text)
         QApplication.processEvents()
 
     def finish_export_error(self, reason_text: str, detail_text: str = "") -> None:
-        is_en = self._is_en()
         self._state = "error"
         self._cancel_override = None
         self._running = False
@@ -239,18 +229,9 @@ class SliceProgressHUD(QFrame):
         self.cancel_btn.setVisible(False)
         self.export_btn.setVisible(True)
         self.stage_label.setStyleSheet("font-weight:700;color:#C84B31;font-size:13px;")
-        self.stage_label.setText(
-            f"✕ G-code export incomplete: {reason_text}"
-            if is_en
-            else f"✕ G-code 导出未完成：{reason_text}"
-        )
-        self.detail_label.setText(
-            detail_text
-            or (
-                "Check target folder permissions or disk space and try again."
-                if is_en
-                else "请检查目标目录权限或磁盘空间后重试。"
-            )
+        self._set_texts(
+            f"✕ G-code export incomplete: {reason_text}",
+            detail_text or "Check target folder permissions or disk space and try again.",
         )
         QApplication.processEvents()
 
@@ -266,9 +247,7 @@ class SliceProgressHUD(QFrame):
         if pct >= self.progress.value() or pct <= 15:
             self.progress.setValue(pct)
             self.percent_label.setText(f"{pct}%")
-        self.stage_label.setText(stage_text)
-        if detail_text:
-            self.detail_label.setText(detail_text)
+        self._set_texts(stage_text, detail_text if detail_text else None)
         self._update_elapsed()
 
     def set_stage(self, percent: int, stage_text: str, detail_text: str = "") -> None:
@@ -278,14 +257,11 @@ class SliceProgressHUD(QFrame):
         self.progress.setRange(0, 100)
         self.progress.setValue(pct)
         self.percent_label.setText(f"{pct}%")
-        self.stage_label.setText(stage_text)
-        if detail_text:
-            self.detail_label.setText(detail_text)
+        self._set_texts(stage_text, detail_text if detail_text else None)
         self._update_elapsed()
         QApplication.processEvents()
 
     def finish_success(self, summary_text: str, detail_text: str = "") -> None:
-        is_en = self._is_en()
         self._state = "done"
         self._running = False
         self._timer.stop()
@@ -296,19 +272,14 @@ class SliceProgressHUD(QFrame):
         self.cancel_btn.setVisible(False)
         self.export_btn.setVisible(True)
         self.stage_label.setStyleSheet("font-weight:700;color:#14634C;font-size:13px;")
-        self.stage_label.setText(f"✓ {summary_text}")
-        self.detail_label.setText(
+        self._set_texts(
+            f"✓ {summary_text}",
             detail_text
-            or (
-                "Toolpath loaded into 3D viewport. Go to [5. Simulation & Export] to check collisions or export G-code."
-                if is_en
-                else "路径已加载到 3D 视口，可进入【5. 仿真与导出】检查碰撞或导出 G-code。"
-            )
+            or "Toolpath loaded into 3D viewport. Go to [5. Simulation & Export] to check collisions or export G-code.",
         )
         QApplication.processEvents()
 
     def finish_error(self, reason_text: str, detail_text: str = "") -> None:
-        is_en = self._is_en()
         self._state = "error"
         self._running = False
         self._timer.stop()
@@ -319,16 +290,9 @@ class SliceProgressHUD(QFrame):
         self.cancel_btn.setVisible(False)
         self.export_btn.setVisible(False)
         self.stage_label.setStyleSheet("font-weight:700;color:#C84B31;font-size:13px;")
-        self.stage_label.setText(
-            f"✕ Slicing incomplete: {reason_text}" if is_en else f"✕ 切片未完成：{reason_text}"
-        )
-        self.detail_label.setText(
-            detail_text
-            or (
-                "Check geometry selection or parameter hints on the left and retry."
-                if is_en
-                else "请检查左侧几何选区或参数提示后重试。"
-            )
+        self._set_texts(
+            f"✕ Slicing incomplete: {reason_text}",
+            detail_text or "Check geometry selection or parameter hints on the left and retry.",
         )
         QApplication.processEvents()
 
@@ -358,32 +322,21 @@ class SliceProgressHUD(QFrame):
             nxt = cur + 1
             self.progress.setValue(nxt)
             self.percent_label.setText(f"{nxt}%")
-        is_en = self._is_en()
         if self._stage_tick == 15:
-            self.stage_label.setText(
-                "⚙ [2/4] Generating 5-axis deposition toolpaths and safe transitions..."
-                if is_en
-                else "⚙ [2/4] 正在生成五轴沉积刀路与安全过渡路径..."
-            )
-            self.detail_label.setText(
-                "Computing surface normals, slicing layers, and infill tracks..."
-                if is_en
-                else "正在计算曲面法向、切片分层与填充轨迹（后台计算中）..."
+            self._set_texts(
+                "⚙ [2/4] Generating 5-axis deposition toolpaths and safe transitions...",
+                "Computing surface normals, slicing layers, and infill tracks...",
             )
         elif self._stage_tick == 60:
-            self.stage_label.setText(
-                "⚙ [3/4] Solving 5-axis kinematics (XYZAC) and compiling G-code..."
-                if is_en
-                else "⚙ [3/4] 正在求解五轴运动学 (XYZAC) 并编译 G-code..."
-            )
-            self.detail_label.setText(
-                "Running inverse kinematics smoothing and nozzle collision verification..."
-                if is_en
-                else "正在进行反向运动学平滑与喷嘴碰撞/回读校核..."
+            self._set_texts(
+                "⚙ [3/4] Solving 5-axis kinematics (XYZAC) and compiling G-code...",
+                "Running inverse kinematics smoothing and nozzle collision verification...",
             )
         elif self._stage_tick == 140:
-            self.stage_label.setText("⚙ [4/4] 正在整理校验报告与 3D 刀路预览...")
-            self.detail_label.setText("复杂曲面点数较多，后台仍在持续计算，窗口保持响应...")
+            self._set_texts(
+                "⚙ [4/4] Finalizing validation report & 3D toolpath preview...",
+                "",
+            )
 
 
 __all__ = ["SliceProgressHUD"]

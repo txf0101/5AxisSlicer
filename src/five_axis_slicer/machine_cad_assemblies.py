@@ -569,10 +569,20 @@ def _append_a_motor_ear(
     ris_mid, ris_d = 0.5 * (tie_y0 + mot_y + 21.0), mot_y + 21.0 - tie_y0
     append_chamfered_box(
         out,
-        (-lay.arm_x - 12.0, ris_mid, lay.stage_top_z + 5.8),
-        (12.0, ris_d, 9.6),
+        (-lay.arm_x - 12.0, ris_mid, lay.stage_top_z + 3.0),
+        (12.0, ris_d, 12.0),
         MAT_ALU_DARK,
         chamfer=0.8,
+    )
+    append_tri_gusset(
+        out,
+        (-lay.arm_x - 12.0, tie_y1, lay.stage_top_z + 9.0),
+        (0.0, -1.0, 0.0),
+        max(10.0, tie_y1 - tie_y0),
+        (0.0, 0.0, 1.0),
+        max(14.0, mot_z - lay.stage_top_z - 9.0),
+        6.0,
+        MAT_ALU_DARK,
     )
     ear_mid, ear_d = 0.5 * (tie_y0 + mot_y + 22.0), mot_y + 22.0 - tie_y0
     append_chamfered_box(
@@ -582,7 +592,7 @@ def _append_a_motor_ear(
 
 def _append_a_axis_belt_drive(out: list[np.ndarray], lay: MachineLayout) -> None:
     px, ear_x = -lay.arm_x - 24.0, -lay.arm_x - 18.0
-    mot_y = max(46.0, lay.chuck_r * 0.34 + 28.0)
+    mot_y = max(46.0, min(56.0, lay.chuck_r * 0.34 + 24.0))
     mot_z = lay.stage_top_z + 32.0
     _append_a_motor_ear(out, lay, mot_y, mot_z)
     append_gt2_pulley(
@@ -744,15 +754,15 @@ def _append_bc_swivel_yoke(
         chamfer=1.5,
     )
     append_cylinder_axis(
-        out, (0.0, -16.0, pivot_arm), (0.0, 16.0, pivot_arm), 6.2, 6.2, MAT_CHROME_ROD, sides=24
+        out, (0.0, -24.5, pivot_arm), (0.0, 24.5, pivot_arm), 6.2, 6.2, MAT_CHROME_ROD, sides=24
     )
     for sgn in (-1.0, 1.0):
         append_cylinder_axis(
             out,
             (0.0, sgn * 10.8, pivot_arm),
-            (0.0, sgn * 14.5, pivot_arm),
-            9.2,
-            8.8,
+            (0.0, sgn * 23.5, pivot_arm),
+            7.8,
+            7.4,
             MAT_TEAL_ANODIZED,
             sides=24,
         )

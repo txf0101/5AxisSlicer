@@ -22,6 +22,7 @@ from .recommender import (
     WorkbenchMismatchNotice,
     WorkbenchRecommendation,
     check_workbench_mismatch,
+    recommend_workbench_for_mesh,
     recommend_workbench_for_step,
     translate_issue_to_guidance,
 )
@@ -214,7 +215,11 @@ class WorkflowStepperBar(QFrame):
             return None
         if id(model) != self._last_model_id:
             self._last_model_id = id(model)
-            self._cached_rec = recommend_workbench_for_step(model)
+            self._cached_rec = (
+                recommend_workbench_for_step(model)
+                if hasattr(model, "bodies")
+                else recommend_workbench_for_mesh(model)
+            )
         return self._cached_rec
 
     def apply_state(
@@ -308,11 +313,7 @@ class WorkflowStepperBar(QFrame):
                     can_export=bool(has_export or has_result),
                 )
 
-        mismatch = (
-            check_workbench_mismatch(wb_key, rec)
-            if (model is not None and active_key == "slice")
-            else None
-        )
+        mismatch = _blocking_mismatch(wb_key, rec, model, active_key)
         guidance = (
             translate_issue_to_guidance(first_error, wb_key, rec)
             if (first_error and active_key == "slice")
@@ -380,6 +381,18 @@ class WorkflowStepperBar(QFrame):
     def _handle_banner_action(self) -> None:
         if self._target_workbench and self._on_switch_workbench is not None:
             self._on_switch_workbench(self._target_workbench)
+
+
+def _blocking_mismatch(
+    wb_key: str,
+    rec: WorkbenchRecommendation | None,
+    model: Any | None,
+    active_key: str,
+) -> WorkbenchMismatchNotice | None:
+    if model is None or active_key != "slice":
+        return None
+    notice = check_workbench_mismatch(wb_key, rec)
+    return notice if (notice is not None and notice.blocking) else None
 
 
 def _step(key: str, cond: bool, ok: tuple[str, str, str, str], fail: tuple[str, str, str, str]) -> StepSnapshot:
@@ -486,12 +499,36 @@ def _inspect_active_workbench(host: Any, key: str) -> tuple[bool, bool, str | No
     status = str(getattr(state, "status", ""))
     payload = getattr(state, "result_payload", None) or {}
     manifest = payload.get("manifest") if isinstance(payload, dict) else None
-    issues = manifest.get("issues", ()) if isinstance(manifest, dict) else ()
-    first_err = str(issues[0]) if (status == "error" and issues) else (
-        str(payload.get("error")) if (status == "error" and isinstance(payload, dict) and payload.get("error")) else None
-    )
+    first_err = _first_error_code(controller, op_id, status, payload, manifest)
     ready = status in {"ready", "warning"}
     return ready, _is_exportable(ready, manifest, controller, op_id), first_err
+
+
+def _first_error_code(
+    controller: Any,
+    op_id: str | None,
+    status: str,
+    payload: Any,
+    manifest: Any,
+) -> str | None:
+    if status != "error":
+        return None
+    if op_id is not None and hasattr(controller, "product_result"):
+        try:
+            res = controller.product_result(op_id)
+            val_issues = getattr(getattr(res, "validation", None), "issues", ())
+            for iss in val_issues:
+                sev = getattr(getattr(iss, "severity", None), "value", None)
+                if sev == "error" and getattr(iss, "code", None):
+                    return str(iss.code)
+        except Exception:
+            pass
+    issues = manifest.get("issues", ()) if isinstance(manifest, dict) else ()
+    if issues:
+        return str(issues[0])
+    if isinstance(payload, dict) and payload.get("error"):
+        return str(payload.get("error"))
+    return None
 
 
 def _is_exportable(ready: bool, manifest: Any, controller: Any, op_id: str | None) -> bool:
@@ -524,10 +561,18 @@ def _hide_redundant_subpage_controls(window: Any) -> None:
                 btn.hide()
 
 
+def _restore_startup_craft_state(window: Any, *, has_full_shell: bool) -> None:
+    """Restore last-used process, infill, and workbench craft parameters via session state."""
+    del has_full_shell
+    from .session_state import get_session_state
+
+    state = get_session_state(window)
+    state.apply_craft_params(state.last_craft_params, window=window, persist=False)
+
+
 def _install_step_pages(window: Any, stepper: WorkflowStepperBar, switch_wb: Callable[[str], None]) -> None:
     """Create and register Step 1 / Step 2 / Step 3 pages on *window.stack*."""
     from ..viewer import ModelViewer
-    from .craft_presets import load_last_process_settings
     from .step_pages import (
         ProcessSettingsDialog,
         SlicingModeBar,
@@ -537,10 +582,11 @@ def _install_step_pages(window: Any, stepper: WorkflowStepperBar, switch_wb: Cal
         dock_craft_panel_into_workbench,
     )
 
-    window.process_gcode_settings = load_last_process_settings()
     has_full_shell = hasattr(window, "tube_page") and hasattr(window, "viewer")
     if has_full_shell:
         ensure_default_hardware(window.tube_page.controller)
+    _restore_startup_craft_state(window, has_full_shell=has_full_shell)
+    if has_full_shell:
         _hide_redundant_subpage_controls(window)
 
     def _interactive_open_dialog() -> None:
@@ -609,19 +655,19 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
     """Trigger slice/generate on the active workbench from the pinned top-right Slice button.
     从右上角常驻“开始切片”按钮直接触发当前工作台的应用与生成刀路，并在底部播报实时进度。
     """
-    from ..i18n_catalog import is_zh_locale
+    from ..i18n_catalog import is_zh_locale, normalize_language_code
     from .preflight import run_pre_slice_preflight
 
-    is_en = not is_zh_locale(getattr(window, "language", "en"))
+    raw_lang = normalize_language_code(getattr(window, "language", "en"))
+    is_en = not is_zh_locale(raw_lang)
     wb_key = str(getattr(window, "current_workbench_key", "planar"))
     page = getattr(window, f"{wb_key}_page", None)
     if page is None:
         return
     hud = getattr(window, "slice_progress_hud", None)
     if hud is not None and hasattr(hud, "set_language"):
-        hud.set_language("en" if is_en else "zh")
-    wb_zh, wb_en = WORKBENCH_DISPLAY.get(wb_key, (wb_key, wb_key))
-    wb_name = wb_en if is_en else wb_zh
+        hud.set_language(raw_lang)
+    _wb_zh, wb_en = WORKBENCH_DISPLAY.get(wb_key, (wb_key, wb_key))
 
     # 统一一键准备逻辑：若工作台提供可视化选区自动准备方法（Tube / Planar / Curve / Rotary / Freeform），
     # 先在自检前自动建操作并识别几何选区，避免用户首次直接点【开始切片】被误拦。
@@ -650,7 +696,7 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
         return
 
     if hud is not None:
-        hud.start_slicing(wb_name)
+        hud.start_slicing(wb_en)
 
     if not auto_prepared:
         # 若平面工作台尚未创建操作，自动以当前默认实体新建一次操作，实现第三方零件一键开切。
@@ -673,30 +719,25 @@ def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
     apply_btn = getattr(page, "operation_apply_button", None) if wb_key == "tube" else getattr(page, "apply_button", None)
     if not auto_prepared and apply_btn is not None and apply_btn.isEnabled():
         if hud is not None:
-            hud.set_stage(6, f"⚙ [1/5] Applying [{wb_name}] geometry & process..." if is_en else f"⚙ [1/5] 正在应用【{wb_name}】几何选区与工艺参数...")
+            hud.set_stage(6, f"⚙ [1/5] Applying [{wb_en}] geometry & process...")
         apply_btn.click()
 
     if gen_btn is not None and gen_btn.isEnabled():
         if hud is not None:
             hud.set_stage(
                 8,
-                f"⚙ [1/5] Computing [{wb_name}] 5-axis toolpath..." if is_en else f"⚙ [1/5] 正在后台计算【{wb_name}】五轴切片刀路...",
-                "UI stays responsive; click Cancel anytime..." if is_en else "窗口保持响应，可随时点击右侧取消...",
+                f"⚙ [1/5] Computing [{wb_en}] 5-axis toolpath...",
             )
         gen_btn.click()
         ready, _exp, err = _inspect_active_workbench(window, wb_key)
         last_err = getattr(page, "_last_error", None) or getattr(page, "_last_generation_error", None)
         if hud is not None:
             if ready:
-                hud.finish_success(f"[{wb_name}] Slicing complete! Toolpath rendered in 3D viewport" if is_en else f"【{wb_name}】切片完成！刀路已渲染到 3D 视口")
+                hud.finish_success(f"[{wb_en}] Slicing complete! Toolpath rendered in 3D viewport")
             elif last_err or err:
                 hud.finish_error(str(last_err or err))
             else:
-                hud.finish_success(
-                    f"[{wb_name}] Slicing pipeline finished"
-                    if is_en
-                    else f"【{wb_name}】切片流程已执行完毕"
-                )
+                hud.finish_success(f"[{wb_en}] Slicing pipeline finished")
     else:
         reason = getattr(page, "_last_error", None) or (
             "Select geometry (hub/blades/edges/faces) on the left and ensure parameters are valid"
@@ -762,7 +803,7 @@ def _export_active_gcode(window: Any, stepper: WorkflowStepperBar) -> None:
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
-    from ..i18n_catalog import is_zh_locale
+    from ..i18n_catalog import is_zh_locale, normalize_language_code
     from ..postprocessing.indexed_tube import GenerationCancelled
     from .background_runner import _ProgressBridge, run_in_background_thread
     from .step5_repair_panel import (
@@ -771,7 +812,8 @@ def _export_active_gcode(window: Any, stepper: WorkflowStepperBar) -> None:
         run_export_job,
     )
 
-    is_en = not is_zh_locale(getattr(window, "language", "en"))
+    raw_lang = normalize_language_code(getattr(window, "language", "en"))
+    is_en = not is_zh_locale(raw_lang)
     source = resolve_export_gcode_source(window, _resolve_active_export_target(window))
     if source is None:
         QMessageBox.information(
@@ -805,7 +847,7 @@ def _export_active_gcode(window: Any, stepper: WorkflowStepperBar) -> None:
     progress_cb: Callable[[int, str, str], None] | None = None
     if hud is not None:
         if hasattr(hud, "set_language"):
-            hud.set_language("en" if is_en else "zh")
+            hud.set_language(raw_lang)
         hud.start_export(direct_gcode_path.name, on_cancel=cancel_event.set)
         bridge = _ProgressBridge(window)
         bridge.progress.connect(hud.set_real_progress, Qt.QueuedConnection)
@@ -814,7 +856,7 @@ def _export_active_gcode(window: Any, stepper: WorkflowStepperBar) -> None:
         bundle_exported, bundle_note = run_in_background_thread(
             lambda: run_export_job(
                 direct_gcode_path, gcode_text, ctrl, op_id, bundle_dir, can_bundle,
-                cancel_event, progress_cb, is_en,
+                cancel_event, progress_cb, is_en, window=window,
             ),
             parent=window,
         )
@@ -827,13 +869,13 @@ def _export_active_gcode(window: Any, stepper: WorkflowStepperBar) -> None:
             bar().showMessage(f"G-code exported: {direct_gcode_path}" if is_en else f"G-code 已导出：{direct_gcode_path}", 8000)
         if hud is not None:
             hud.finish_export_success(
-                f"G-code export complete: {direct_gcode_path.name}" if is_en else f"G-code 导出完成：{direct_gcode_path.name}",
-                (f"Saved to: {direct_gcode_path}" if is_en else f"已保存到：{direct_gcode_path}"),
+                f"G-code export complete: {direct_gcode_path.name}",
+                f"Saved to: {direct_gcode_path}",
             )
         QMessageBox.information(window, "G-code Exported" if is_en else "G-code 导出成功", detail)
     except GenerationCancelled:
         if hud is not None:
-            hud.finish_export_error("Export cancelled" if is_en else "已取消导出", "Existing files were preserved; no incomplete bundle written." if is_en else "已保留目标目录原有文件，未写入不完整的导出包。")
+            hud.finish_export_error("Export cancelled", "Existing files were preserved; no incomplete bundle written.")
     except Exception as exc:
         if hud is not None:
             hud.finish_export_error(str(exc))
@@ -910,10 +952,9 @@ def attach_workflow_stepper(window: Any) -> WorkflowStepperBar:
         if cancel_btn is not None and cancel_btn.isEnabled():
             cancel_btn.click()
         if hasattr(window, "slice_progress_hud"):
-            is_en = str(getattr(window, "language", "zh")).lower().startswith("en")
-            window.slice_progress_hud.finish_error(
-                "Slicing cancelled by user" if is_en else "用户已手动取消切片"
-            )
+            from ..i18n_catalog import normalize_language_code
+            window.slice_progress_hud.set_language(normalize_language_code(getattr(window, "language", "en")))
+            window.slice_progress_hud.finish_error("Slicing cancelled by user")
 
     container = QWidget(window)
     layout = QVBoxLayout(container)

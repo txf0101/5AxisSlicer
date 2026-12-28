@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QFormLayout, QLabel, QWidget
 
 from five_axis_slicer.manufacturing.machine import builtin_machine_profiles
 from five_axis_slicer.manufacturing.machine_catalog import (
@@ -27,7 +27,10 @@ from five_axis_slicer.simulation.custom_machine_loader import (
     load_custom_machine_meshes,
     load_stl_triangles,
 )
-from five_axis_slicer.ux.step2_hardware_panel import CustomMachineImportDialog
+from five_axis_slicer.ux.step2_hardware_panel import (
+    CustomMachineImportDialog,
+    Step2FirmwareAndPreviewSection,
+)
 
 _CANONICAL_SAMPLE = "\n".join(
     [
@@ -116,6 +119,41 @@ def test_firmware_dialects_transform_gcode_distinctly() -> None:
     assert "M572" in preview and "M106 P0 S1.00" in preview
 
 
+def test_write_transpiled_gcode_streaming_matches_and_cancels(tmp_path) -> None:
+    import pytest
+    from five_axis_slicer.postprocessing.firmware_post import write_transpiled_gcode_streaming
+    from five_axis_slicer.postprocessing.indexed_tube import GenerationCancelled
+
+    big_lines = ["; header", "G21", "G90", "M83", "G94", "G92 E0"]
+    for i in range(26_000):
+        a = 0.0 if i < 13_000 else (i % 30) * 0.5
+        big_lines.append(f"; PAC POINT {i + 1} p{i} deposition pla ch0")
+        big_lines.append(f"G1 X{i * 0.01:.4f} Y0.0000 Z1.0000 A{a:.4f} C{(i % 360):.4f} E0.010000 F1800.0")
+    big_lines.extend(["M400", "M2"])
+    big_gcode = "\n".join(big_lines) + "\n"
+    cfg = HardwareOutputConfig(firmware_key="klipper_5axis", normalize_5axis_feedrate=True)
+    mach = corexy_ac_profile()
+    expected = transpile_gcode_for_hardware(big_gcode, mach, cfg)
+
+    events: list[tuple[int, str, str]] = []
+    out_file = tmp_path / "streamed.gcode"
+    write_transpiled_gcode_streaming(
+        out_file, big_gcode, mach, cfg,
+        progress_callback=lambda pct, st, dt: events.append((pct, st, dt)),
+    )
+    assert out_file.read_text(encoding="utf-8") == expected
+    assert len(events) >= 3
+
+    calls = [0]
+
+    def _cancel_after_one() -> bool:
+        calls[0] += 1
+        return calls[0] >= 1
+
+    with pytest.raises(GenerationCancelled):
+        write_transpiled_gcode_streaming(tmp_path / "cancel.gcode", big_gcode, mach, cfg, cancelled=_cancel_after_one)
+
+
 def test_machine_overlay_tcp_alignment_across_all_3_architectures() -> None:
     bounds = ((-25.0, -25.0, 0.0), (25.0, 25.0, 35.0))
     tcp_part = (11.5, -6.2, 19.3)
@@ -201,3 +239,40 @@ def test_hardware_config_json_roundtrip() -> None:
     )
     restored = HardwareOutputConfig.from_json(orig.to_json())
     assert restored == orig
+
+
+def test_step2_gcode_preview_win2000_style_and_no_redundant_summary() -> None:
+    app = QApplication.instance() or QApplication([])
+    robot = next(
+        p for p in builtin_machine_profiles() if infer_machine_architecture(p) == "robotic_arm_6axis"
+    )
+    machines = [head_table_bc_profile(), robot]
+    active = [machines[0]]
+    parent = QWidget()
+    form = QFormLayout(parent)
+    section = Step2FirmwareAndPreviewSection(
+        parent,
+        form,
+        on_change=lambda: None,
+        active_machine_fn=lambda: active[0],
+    )
+    try:
+        assert not hasattr(section, "arch_summary")
+        assert section.preview_card.findChildren(QLabel) == []
+
+        style = section.preview_text.styleSheet()
+        assert "#FFFFFF" in style
+        assert "#111418" in style
+        assert "border-top: 2px solid #7C828A" in style
+        assert "border-radius: 0px" in style
+        assert "#1E242B" not in style
+
+        for machine in machines:
+            active[0] = machine
+            section.refresh_preview()
+            assert "FIRMWARE_DIALECT" in section.preview_text.toPlainText()
+    finally:
+        section.machine_preview_card.deleteLater()
+        section.preview_card.deleteLater()
+        parent.close()
+        app.processEvents()

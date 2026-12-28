@@ -527,7 +527,7 @@ def export_indexed_product(
         _write_artifacts(stage, result, cancelled=cancelled, progress_callback=progress_callback)
         _checkpoint(cancelled)
         if progress_callback is not None:
-            progress_callback(96, "⚙ [5/5] 正在原子提交导出目录...", f"正在发布导出包到 {target.name}...")
+            progress_callback(96, "⚙ [5/5] Committing export directory...", f"Publishing export bundle to {target.name}...")
         validate_export_target(target)
         if backup.exists():
             raise ValueError(f"previous export backup requires review: {backup}")
@@ -579,7 +579,7 @@ def _write_artifacts(
         result.gcode,
         cancelled=cancelled,
         progress_callback=progress_callback,
-        stage_title="⚙ [1/5] 正在写入主 G-code (main.gcode)...",
+        stage_title="⚙ [1/5] Writing main G-code (main.gcode)...",
         base_pct=10,
         span_pct=12,
     )

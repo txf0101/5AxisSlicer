@@ -59,8 +59,10 @@ def _split_bilingual_name(raw: str, language: str) -> str:
     """Split '中文 / English' profile names cleanly according to active UI language."""
     if " / " not in raw:
         return raw
+    from ..i18n_catalog import is_zh_locale
+
     left, right = raw.split(" / ", 1)
-    return right.strip() if str(language).lower().startswith("en") else left.strip()
+    return left.strip() if is_zh_locale(language) else right.strip()
 
 
 def _dspin(lo: float, hi: float, step: float, val: float, decimals: int = 2) -> QDoubleSpinBox:
@@ -203,6 +205,16 @@ class Step1ModelPage(QWidget):
             )
             self.next_btn.setEnabled(False)
             return
+        if not hasattr(model, "bodies"):
+            sx, sy, sz = getattr(model, "size_mm", (0.0, 0.0, 0.0))
+            tris = int(getattr(model, "triangle_count", 0))
+            self.summary_label.setText(
+                f"Size: {sx:.1f} × {sy:.1f} × {sz:.1f} mm | Triangles: {tris:,}"
+                if is_en
+                else f"尺寸：{sx:.1f} × {sy:.1f} × {sz:.1f} mm | 三角面：{tris:,}"
+            )
+            self.next_btn.setEnabled(True)
+            return
         if hasattr(self.viewer, "load_model") and getattr(self.viewer, "model", None) is not model:
             self.viewer.load_model(model)
         bb = model.bounds
@@ -303,8 +315,8 @@ class Step1ModelPage(QWidget):
         hud = getattr(win, "slice_progress_hud", None) if win is not None else None
         if hud is not None:
             if hasattr(hud, "set_language"):
-                hud.set_language("en" if is_en else "zh")
-            hud.start_slicing("Quick Mesh Slicer" if is_en else "一键网格切片")
+                hud.set_language(getattr(win, "language", self._language))
+            hud.start_slicing("Quick Mesh Slicer")
         opts = self._build_quick_slice_options(win)
         try:
             res = run_in_background_thread(
@@ -316,9 +328,7 @@ class Step1ModelPage(QWidget):
                 self._handoff_quick_slice_to_step5(win, res, out_path, is_en)
             if hud is not None:
                 hud.finish_export_success(
-                    f"G-code exported: {Path(out_path).name}"
-                    if is_en
-                    else f"G-code 导出完成：{Path(out_path).name}",
+                    f"G-code exported: {Path(out_path).name}",
                     str(out_path),
                 )
         except Exception as exc:
@@ -627,12 +637,10 @@ class PrintCraftPanel(QWidget):
         on_changed: Callable[[ProcessGCodeSettings, dict[str, float]], None] | None = None,
     ) -> None:
         super().__init__(parent)
-        from .craft_presets import (
-            load_craft_state,
-            register_craft_panel,
-        )
+        from ..i18n_catalog import base_ui_language
+        from .craft_presets import load_craft_state, register_craft_panel
 
-        self._language = "en" if str(language).lower().startswith("en") else "zh"
+        self._language = base_ui_language(language)
         self._on_changed = on_changed
         self._syncing = False
         self.result_settings = current
@@ -1236,10 +1244,17 @@ def dock_craft_panel_into_workbench(page: Any, window: Any, *, default_craft_tab
         inner.layout().insertWidget(0, hint)
 
     def _sync_to_page(settings: ProcessGCodeSettings, vals: dict[str, Any]) -> None:
-        from .craft_strength_tab import sync_craft_to_workbench
+        from .craft_strength_tab import sync_craft_to_workbench, sync_tube_craft_values
+        from .session_state import get_session_state
 
+        state = get_session_state(window)
+        state.process_gcode_settings = settings
         window.process_gcode_settings = settings
         sync_craft_to_workbench(page, window, vals)
+        state.infill_params = dict(getattr(window, "active_infill_params", {}))
+        tube_page = getattr(window, "tube_page", None)
+        if tube_page is not None and tube_page is not page:
+            sync_tube_craft_values(tube_page, vals)
 
     tabs = QTabWidget(page)
     tabs.setMinimumWidth(420)

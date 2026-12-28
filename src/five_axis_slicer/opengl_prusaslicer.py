@@ -598,7 +598,8 @@ class PrusaSlicerGpuRenderer:
         cut_mode, cut_val, cut_center = self._section_cut_uniforms()
         glUseProgram(self._bead_prog)
         glUniformMatrix4fv(locs["u_mvp"], 1, True, mvp)
-        glUniform1f(locs["u_depth_bias"], 0.0004 if use_solid else 0.0008)
+        bead_bias = 0.0 if (use_solid or self.machine.enabled) else 0.00005
+        glUniform1f(locs["u_depth_bias"], bead_bias)
         glUniform1i(locs["u_color_mode"], COLOR_SCHEME_IDS.get(self.color_scheme, 0))
         glUniform1i(locs["u_lit"], 1 if use_solid else 0)
         sr = self.stats.scalar_ranges.get(self.color_scheme, (0.0, 1.0)) if self.stats else (0.0, 1.0)
@@ -713,7 +714,7 @@ class PrusaSlicerGpuRenderer:
         cut_mode, cut_val, cut_center = self._section_cut_uniforms()
         glUseProgram(self._special_prog)
         glUniformMatrix4fv(locs["u_mvp"], 1, True, mvp)
-        glUniform1f(locs["u_depth_bias"], 0.0012)
+        glUniform1f(locs["u_depth_bias"], 0.00002 if self.machine.enabled else 0.00008)
         glUniform1f(locs["u_layer_min"], lmin)
         glUniform1f(locs["u_layer_max"], lmax)
         glUniform1f(locs["u_step_max"], smax)
@@ -972,11 +973,12 @@ def draw_viewer_path_layer(viewer: Any, scene_mvp: np.ndarray, line_scale: float
     draws = viewer._prusa.machine.draw(scene_mvp, cam_eye, interactive_orbit)
     glUseProgram(viewer._program)
     viewer._set_shader_mvp(part_mvp)
+    mach_bias = 0.0 if viewer._prusa.machine.enabled else 0.00005
     if viewer.path_render_mode == "opengl_paper_full_timeline":
-        return draws + int(viewer._draw_buffer("path_paper", line_width=0.70 * line_scale, depth_bias=0.0010))
+        return draws + int(viewer._draw_buffer("path_paper", line_width=0.70 * line_scale, depth_bias=mach_bias))
     if viewer.path_render_mode.startswith("opengl_solid"):
-        return draws + int(viewer._draw_buffer("path_solid", line_width=1.0, depth_bias=0.0004))
-    return draws + int(viewer._draw_buffer("path_line", line_width=2.4 * line_scale, depth_bias=0.0004))
+        return draws + int(viewer._draw_buffer("path_solid", line_width=1.0, depth_bias=0.0))
+    return draws + int(viewer._draw_buffer("path_line", line_width=2.4 * line_scale, depth_bias=mach_bias))
 
 
 __all__ = [

@@ -351,14 +351,16 @@ def _solve_one_robot_step(
     tool_length_mm: float,
     prev_joints: Mapping[str, float] | None,
     issues: list[ValidationIssue],
+    eff_down: Vector3 | None = None,
 ) -> tuple[dict[str, float], Vector3, float, float, bool]:
+    axis = target.nozzle_axis if eff_down is None else eff_down
     joints, singular, out_of_reach = solve_robot_arm_pose(
-        target.position, target.nozzle_axis, geom,
+        target.position, axis, geom,
         tool_length_mm=tool_length_mm, previous=prev_joints, limits=lim_map,
     )
     fk_tip, fk_down = robot_arm_fk_tcp(joints, geom, tool_length_mm=tool_length_mm)
     pos_err = math.dist(fk_tip, target.position)
-    dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(fk_down, _unit_vec(target.nozzle_axis)))))
+    dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(fk_down, _unit_vec(axis)))))
     _check_joint_limits(target.point_id, joints, profile, out_of_reach, issues)
     return joints, fk_tip, pos_err, math.acos(dot), singular
 
@@ -372,26 +374,36 @@ def solve_robot_arm_trajectory(
     checkpoint: Callable[[], None] | None = None,
 ) -> Any:
     """Solve full 6-axis AM robotic arm trajectory verified against ``profile.forward_kinematics``."""
+    from .orientation_avoidance import optimize_collision_free_orientations
     from .xyzac import MachineAxisSample, MachineAxisTrajectory, _transform_toolpath_point
 
     geom = extract_robot_geometry(profile)
     lim_map = _joint_limits_map(profile)
+    targets = tuple(_transform_toolpath_point(pt, T_workpiece_from_build) for pt in toolpath.points)
+    eff_downs, tilted_count = optimize_collision_free_orientations(
+        targets, architecture="robotic_arm_6axis", tool_length_mm=tool_length_mm
+    )
     samples: list[MachineAxisSample] = []
     issues: list[ValidationIssue] = []
     prev_joints: Mapping[str, float] | None = None
     prev_pt: ToolpathPoint | None = None
     elapsed, sing_count = 0.0, 0
-    for idx, point in enumerate(toolpath.points):
+    for idx, (point, target) in enumerate(zip(toolpath.points, targets)):
         if checkpoint is not None and (idx & 255) == 0:
             checkpoint()
-        target = _transform_toolpath_point(point, T_workpiece_from_build)
         joints, fk_tip, pos_err, ang_err, singular = _solve_one_robot_step(
-            target, geom, profile, lim_map, tool_length_mm, prev_joints, issues
+            target, geom, profile, lim_map, tool_length_mm, prev_joints, issues, eff_downs[idx]
         )
         elapsed += _sample_duration(target, prev_pt, joints, prev_joints, profile)
         sing_count += int(singular)
         samples.append(MachineAxisSample(point.point_id, elapsed, joints, fk_tip, pos_err, ang_err, singular))
         prev_joints, prev_pt = joints, target
+    if tilted_count:
+        issues.append(ValidationIssue(
+            "robot.table_clearance_tilted", IssueSeverity.WARNING,
+            f"Tilted {tilted_count} low-Z pose(s) upward to keep 6-axis wrist clear of the build plate",
+            {"count": tilted_count},
+        ))
     if sing_count:
         issues.append(ValidationIssue(
             "robot.wrist_singularity", IssueSeverity.WARNING,

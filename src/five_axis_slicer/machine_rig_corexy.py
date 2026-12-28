@@ -58,7 +58,7 @@ _REAR_MOTOR_Y = 32.0
 _FRONT_IDLER_Y = 22.0
 _X_BELT_Y = 56.0
 _PULLEY_R = 7.5
-_Z_SCREW_INSET = 18.0
+_Z_SCREW_INSET = 32.0
 _Z_SCREW_OFF = 38.0
 
 
@@ -315,18 +315,28 @@ def _append_z_leadscrew_unit(
     lx, ly = screw_xy
     px, py = plate_center
     pw, pd = plate_size
-    append_chamfered_box(out, (px, py, base_z + 18.8), (pw, pd, 3.6), MAT_ALU_DARK, chamfer=0.6)
+    append_chamfered_box(out, (px, py, base_z + 27.5), (pw, pd, 3.6), MAT_ALU_DARK, chamfer=0.6)
+    if pw > pd:
+        sgn_x = 1.0 if px > lx else -1.0
+        append_chamfered_box(
+            out, (lx + sgn_x * 23.5, ly, base_z + 23.25), (4.0, pd, 7.5), MAT_ALU_DARK, chamfer=0.5
+        )
+    else:
+        sgn_y = 1.0 if py > ly else -1.0
+        append_chamfered_box(
+            out, (lx, ly + sgn_y * 23.5, base_z + 23.25), (pw, 4.0, 7.5), MAT_ALU_DARK, chamfer=0.5
+        )
     append_nema17_motor(
         out,
-        (lx, ly, base_z + 18.0),
+        (lx, ly, base_z + 26.5),
         (0.0, 0.0, 1.0),
         (0.0, 1.0, 0.0),
         body_len=26.0,
         shaft_len=14.0,
         pulley_r=0.0,
     )
-    append_plum_coupler(out, (lx, ly, base_z + 32.5), (0.0, 0.0, 1.0))
-    append_t8_leadscrew(out, (lx, ly, base_z + 35.0), (lx, ly, rail_z - 22.0))
+    append_plum_coupler(out, (lx, ly, base_z + 40.5), (0.0, 0.0, 1.0))
+    append_t8_leadscrew(out, (lx, ly, base_z + 43.0), (lx, ly, rail_z - 22.0))
     append_chamfered_box(out, (px, py, rail_z - 21.5), (pw, pd, 5.0), MAT_ALU_DARK, chamfer=0.7)
     append_cylinder_axis(
         out, (lx, ly, rail_z - 24.5), (lx, ly, rail_z - 18.5), 8.2, 8.2, MAT_CHROME_ROD, sides=20
@@ -345,8 +355,8 @@ def _append_z_lift_system(out: list[np.ndarray], lay: MachineLayout, rail_z: flo
         _append_z_leadscrew_unit(
             out,
             (sx * (hx - _Z_SCREW_INSET), _Z_SCREW_OFF),
-            (sx * (hx - 25.0), _Z_SCREW_OFF),
-            (30.0, 26.0),
+            (sx * (hx - 26.0), _Z_SCREW_OFF),
+            (34.0, 26.0),
             bz,
             rail_z,
         )
@@ -355,8 +365,8 @@ def _append_z_lift_system(out: list[np.ndarray], lay: MachineLayout, rail_z: flo
     _append_z_leadscrew_unit(
         out,
         (_Z_SCREW_OFF, hy - _Z_SCREW_INSET),
-        (_Z_SCREW_OFF, hy - 25.0),
-        (26.0, 30.0),
+        (_Z_SCREW_OFF, hy - 26.0),
+        (26.0, 34.0),
         bz,
         rail_z,
     )
@@ -507,6 +517,7 @@ def build_corexy_ac_rig(
     return {
         "frame": _build_frame(lay, rail_z),
         "gantry": _build_gantry(lay, rail_z),
+        "x_carriage": np.empty((0, 11), dtype=np.float32),
         "z_stage": _build_z_stage(lay),
         "a_cradle": build_ac_u_cradle(lay),
         "c_table": build_rotary_chuck_table(lay),

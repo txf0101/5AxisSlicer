@@ -441,6 +441,53 @@ class VtkClearModelContractTests(unittest.TestCase):
         self.assertEqual(viewer.renderer.reset_count, 1)
         self.assertEqual(viewer.render_count, 1)
 
+    def test_machine_overlay_prevents_path_xray_depth_bias_and_near_collapse(self) -> None:
+        viewer = OpenGLModelViewer()
+        viewer._prusa.machine.enabled = True
+        viewer._distance = 350.0
+        viewer._radius = 80.0
+        proj = viewer._projection_matrix(1200, 800)
+        near = float(proj[2, 3] / (proj[2, 2] - 1.0))
+        self.assertGreaterEqual(near, 6.5)
+
+        # Point behind a 7.5 mm build plate stays behind front face even with marker bias 0.00004.
+        front = proj @ np.array([0.0, 0.0, -350.0, 1.0], dtype=np.float32)
+        back = proj @ np.array([0.0, 0.0, -357.5, 1.0], dtype=np.float32)
+        front_ndc_z = float(front[2] / front[3])
+        back_biased_ndc_z = float((back[2] - 0.00004 * back[3]) / back[3])
+        self.assertGreater(back_biased_ndc_z, front_ndc_z)
+
+        locs = {
+            "u_mvp": 1, "u_depth_bias": 99, "u_color_mode": 2, "u_lit": 3,
+            "u_scalar_range": 4, "u_layer_min": 5, "u_layer_max": 6, "u_step_max": 7,
+            "u_cut_mode": 8, "u_cut_val": 9, "u_cut_center": 10, "u_palette": 11,
+            "u_filament_color": 12, "a_pos": 0, "a_norm": 1, "a_meta": 2, "a_extra": 3,
+        }
+        viewer._prusa._bead_prog = 1
+        viewer._prusa._bead_locs = locs
+        recorded: list[tuple[int, float]] = []
+        with patch.multiple(
+            "five_axis_slicer.opengl_prusaslicer",
+            glUseProgram=lambda *_: None,
+            glUniformMatrix4fv=lambda *_: None,
+            glUniform1f=lambda loc, val: recorded.append((int(loc), float(val))),
+            glUniform1i=lambda *_: None,
+            glUniform2f=lambda *_: None,
+            glUniform3f=lambda *_: None,
+            glUniform3fv=lambda *_: None,
+            glBindBuffer=lambda *_: None,
+            glEnableVertexAttribArray=lambda *_: None,
+            glVertexAttribPointer=lambda *_: None,
+        ):
+            for use_solid in (True, False):
+                recorded.clear()
+                viewer._prusa._bind_bead_program(
+                    np.eye(4, dtype=np.float32), 1, use_solid, 0.0, 10.0, 100.0
+                )
+                bias_vals = [val for loc, val in recorded if loc == 99]
+                self.assertEqual(bias_vals, [0.0])
+        viewer.close()
+
 
 def _step(
     index: int,

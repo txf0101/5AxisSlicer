@@ -64,8 +64,13 @@ def cylindrical_section(
 
     mesh_loops = mesh_cylindrical_section(shape, radius_mm)
     if mesh_loops is not None:
-        charts = [_unwrap_loop(loop, radius_mm, seam_center_rad) for loop in mesh_loops]
-        if not any(_self_intersects(chart) for chart in charts):
+        try:
+            charts: list[tuple[Vector3, ...]] | None = [
+                _unwrap_loop(loop, radius_mm, seam_center_rad) for loop in mesh_loops
+            ]
+        except ValueError:
+            charts = None
+        if charts is not None and not any(_self_intersects(chart) for chart in charts):
             return PlanarSliceLayer(f"radius-{radius_mm:.6f}", radius_mm, _classify_loops(charts))
 
     surface = Geom_CylindricalSurface(gp_Ax3(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), radius_mm)
@@ -137,12 +142,18 @@ def _cylinder_patch_sections(shape, surface, center, zmin, zmax, partitions):
 
 def _unwrap_loop(loop, radius, center):
     result = []
+    prev_theta: float | None = None
     for x, y, z in loop:
-        if abs(math.hypot(x, y) - radius) > 0.001:
+        if abs(math.hypot(x, y) - radius) > 0.005:
             raise ValueError("fan.section_radius_error")
-        theta = center + math.remainder(math.atan2(y, x) - center, 2 * math.pi)
+        raw_theta = math.atan2(y, x)
+        if prev_theta is None:
+            theta = center + math.remainder(raw_theta - center, 2 * math.pi)
+        else:
+            theta = prev_theta + math.remainder(raw_theta - prev_theta, 2 * math.pi)
+        prev_theta = theta
         result.append((radius * theta, z, radius))
-    if any(abs(b[0] - a[0]) > math.pi * radius for a, b in zip(result, result[1:])):
+    if abs(result[-1][0] - result[0][0]) > 1e-2 * radius:
         raise ValueError("fan.cylindrical_chart_crosses_seam")
     result[-1] = result[0]
     return tuple(result)

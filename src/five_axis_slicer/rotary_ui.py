@@ -823,7 +823,7 @@ class RotaryPage(QWidget):
                 parent=self,
                 target_name=Path(destination).name or destination,
                 hud=hud,
-                language=self.language,
+                language=getattr(win, "language", self.language),
             )
             self._last_error = None
         except GenerationCancelled:

@@ -68,16 +68,16 @@ def _compute_envelope(
         clear_h = max(float(part_h), chuck_r * 1.12, 0.48 * tz, 48.0)
         z_drop = max(18.0, min(260.0, 0.20 * tz))
         hx, hy = (
-            max(100.0, arm_x + 48.0, 0.5 * tx + 36.0),
+            max(100.0, arm_x + 70.0, 0.5 * tx + 36.0),
             max(100.0, chuck_r + 68.0, 0.5 * ty + 38.0),
         )
-        i3_drop = max(26.0, z_drop)
+        i3_drop = max(50.0, z_drop)
     else:
-        tx, ty, tz, z_drop, i3_drop = 300.0, 300.0, 280.0, 18.0, 26.0
+        tx, ty, tz, z_drop, i3_drop = 300.0, 300.0, 280.0, 18.0, 50.0
         clear_h = max(float(part_h), chuck_r * 1.15, 62.0)
-        hx, hy = max(112.0, arm_x + 42.0), max(112.0, chuck_r + 68.0)
+        hx, hy = max(112.0, arm_x + 70.0), max(112.0, chuck_r + 68.0)
     if architecture == "head_table_bc":
-        base_z = pivot_z - 22.0
+        base_z = pivot_z - 62.0
     else:
         base_z = stage_top_z - (i3_drop if architecture == "i3_ac" else z_drop)
     return tx, ty, tz, clear_h, hx, hy, base_z, pivot_z + clear_h + 16.0

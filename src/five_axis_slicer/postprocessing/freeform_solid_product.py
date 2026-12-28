@@ -171,7 +171,7 @@ def generate_solid_fill_product_path(
         from .infill_bridge import active_substrate_fill_params
 
         if progress is not None:
-            progress(0.75, f"中心基体/轮毂 {substrate.object_id}：正在生成分层打印路径...")
+            progress(0.75, f"Center hub / substrate {substrate.object_id}: generating layered toolpath...")
         base_path = generate_substrate_toolpath(
             model, substrate.object_id, f"{operation.operation_id}-base",
             FeatureToolpathParameters(
@@ -185,7 +185,7 @@ def generate_solid_fill_product_path(
         )
         raw_paths = (base_path, *raw_paths)
     if progress is not None:
-        progress(0.95, "正在合并基体与特征刀路并应用坐标系变换...")
+        progress(0.95, "Merging substrate & feature toolpaths and applying coordinate transform...")
     source_ids = tuple(path.toolpath_id for path in raw_paths)
     source_path = _combine_operation_paths(operation.operation_id, raw_paths, parameters)
     toolpath = transform_toolpath(source_path, T_build_from_source)

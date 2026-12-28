@@ -5,19 +5,23 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from PyQt5.QtCore import QObject, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
+    QApplication,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from ..i18n_catalog import normalize_language_code, tr_text
-from ..simulation.quick_sim_engine import QuickSimReport, run_quick_simulation
+from ..simulation.quick_sim_engine import QuickSimCancelled, QuickSimReport, run_quick_simulation
 from ..simulation.rotary_limit_repair import (
     RotaryLimitDiagnosis,
     apply_c_zero_shift,
@@ -37,6 +41,18 @@ def _dspin(lo: float, hi: float, step: float, val: float, suffix: str) -> QDoubl
     return box
 
 
+_REPAIR_CARD_STYLE = (
+    "QFrame#simLimitRepairCard {"
+    "  background-color: #F5F6F8;"
+    "  border-top: 2px solid #FFFFFF;"
+    "  border-left: 2px solid #FFFFFF;"
+    "  border-right: 2px solid #4A5058;"
+    "  border-bottom: 2px solid #4A5058;"
+    "  border-radius: 0px;"
+    "}"
+)
+
+
 class SimLimitRepairCard(QFrame):
     """Context-sensitive closed-loop repair panel shown only when limits are exceeded or repaired."""
 
@@ -49,26 +65,24 @@ class SimLimitRepairCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("simLimitRepairCard")
-        self.setStyleSheet(
-            "QFrame#simLimitRepairCard {"
-            "  background: #FFF8EB; border: 1px solid #D97706; padding: 2px;"
-            "}"
-        )
-        self._locale = "en"
+        self.setStyleSheet(_REPAIR_CARD_STYLE)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        self._locale, self._has_repaired = "en", False
         self._diag: RotaryLimitDiagnosis | None = None
-        self._has_repaired = False
-        self._on_apply = on_apply_repair
-        self._on_restore = on_restore
+        self._on_apply, self._on_restore = on_apply_repair, on_restore
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(4)
+        lay.setContentsMargins(8, 7, 8, 7)
+        lay.setSpacing(6)
+        lay.setSizeConstraint(QLayout.SetMinimumSize)
 
         self.heading = QLabel(self)
-        self.heading.setStyleSheet("font-weight: 700; color: #9A3412; font-size: 11px;")
+        self.heading.setStyleSheet("font-weight: 700; color: #145562; font-size: 11px;")
+        self.heading.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.diag_label = QLabel(self)
         self.diag_label.setWordWrap(True)
-        self.diag_label.setStyleSheet("font-size: 11px; color: #3D2B00;")
+        self.diag_label.setStyleSheet("font-size: 11px; color: #1F2328;")
+        self.diag_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         lay.addWidget(self.heading)
         lay.addWidget(self.diag_label)
 
@@ -76,26 +90,23 @@ class SimLimitRepairCard(QFrame):
         pr = QHBoxLayout(self._param_row)
         pr.setContentsMargins(0, 0, 0, 0)
         pr.setSpacing(4)
-        self._lbl_lift = QLabel(self._param_row)
-        self.lift_spin = _dspin(1.0, 50.0, 1.0, 5.0, " mm")
-        self._lbl_retract = QLabel(self._param_row)
-        self.retract_spin = _dspin(0.0, 8.0, 0.2, 1.2, " mm")
+        self._lbl_lift, self.lift_spin = QLabel(self._param_row), _dspin(1.0, 50.0, 1.0, 5.0, " mm")
+        self._lbl_retract, self.retract_spin = QLabel(self._param_row), _dspin(0.0, 8.0, 0.2, 1.2, " mm")
         pr.addWidget(self._lbl_lift)
         pr.addWidget(self.lift_spin, 1)
         pr.addWidget(self._lbl_retract)
         pr.addWidget(self.retract_spin, 1)
         lay.addWidget(self._param_row)
 
-        self.shift_c_btn = QPushButton(self)
+        self.shift_c_btn, self.unwind_c_btn = QPushButton(self), QPushButton(self)
+        self.clamp_tilt_btn, self.restore_btn = QPushButton(self), QPushButton(self)
         self.shift_c_btn.clicked.connect(lambda: self._on_apply("c_shift"))
-        self.unwind_c_btn = QPushButton(self)
         self.unwind_c_btn.clicked.connect(lambda: self._on_apply("c_unwind"))
-        self.clamp_tilt_btn = QPushButton(self)
         self.clamp_tilt_btn.clicked.connect(lambda: self._on_apply("tilt_clamp"))
-        self.restore_btn = QPushButton(self)
         self.restore_btn.clicked.connect(self._on_restore)
         for btn in (self.shift_c_btn, self.unwind_c_btn, self.clamp_tilt_btn, self.restore_btn):
-            btn.setMinimumHeight(26)
+            btn.setMinimumHeight(28)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             lay.addWidget(btn)
         self.setVisible(False)
         self.set_language("en")
@@ -194,6 +205,10 @@ class SimLimitRepairCard(QFrame):
         self.restore_btn.setVisible(has_repaired)
         self._refresh_diag_text()
         self.setVisible(True)
+        self.updateGeometry()
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.updateGeometry()
 
     def has_auto_repair(self) -> bool:
         d = self._diag
@@ -217,70 +232,392 @@ class SimLimitRepairCard(QFrame):
         return False
 
 
-def execute_page_repair(page: Any, kind: str) -> None:
-    """Apply the requested rotary-limit repair to *page* and trigger immediate re-verification."""
-    if page._preview is None:
+class _RepairProgressBridge(QObject):
+    progressed = pyqtSignal(int, str)
+
+
+def _set_repair_controls_enabled(page: Any, enabled: bool) -> None:
+    if hasattr(page, "run_sim_btn"):
+        page.run_sim_btn.setEnabled(enabled and page._preview is not None)
+    if hasattr(page, "advisor_card") and hasattr(page.advisor_card, "subdiv_btn"):
+        page.advisor_card.subdiv_btn.setEnabled(enabled)
+    if hasattr(page, "repair_card"):
+        page.repair_card.setEnabled(enabled)
+    for attr in ("import_gcode_btn", "import_step_btn"):
+        btn = getattr(page, attr, None)
+        if btn is not None:
+            btn.setEnabled(enabled)
+
+
+def run_step5_repair_async(
+    page: Any,
+    work_fn: Callable[
+        [Callable[[int, str], None], Callable[[], bool]],
+        tuple[Any, str | None, bool],
+    ],
+) -> None:
+    """Execute a Step 5 auto-repair on a background QThread with live SimStatusBar progress."""
+    from .background_runner import run_in_background_thread
+
+    if page._preview is None or getattr(page, "_repair_running", False):
         return
-    d = diagnose_rotary_limits(page._preview, page._machine_profile, page._architecture)
-    src_text = page._repaired_gcode_text if page._is_repaired else page._orig_gcode_text
-    if kind == "c_shift" and d.can_shift_c_zero:
-        outcome = apply_c_zero_shift(page._preview, src_text, d.recommended_c_shift_deg)
-    elif kind == "c_unwind" and d.c_limits_deg is not None and d.unwind_feasible:
-        outcome = apply_safe_c_unwind(
-            page._preview,
-            src_text,
-            d.c_limits_deg,
-            lift_mm=page.repair_card.lift_spin.value(),
-            retract_mm=page.repair_card.retract_spin.value(),
+    page._repair_running = True
+    if hasattr(page, "_play_timer"):
+        page._play_timer.stop()
+    if hasattr(page, "play_btn"):
+        page.play_btn.setText("▶")
+    page._cancel_event.clear()
+    _set_repair_controls_enabled(page, False)
+    page.sim_status_bar.start_running(mode="repair")
+    bridge = _RepairProgressBridge(page)
+    bridge.progressed.connect(page.sim_status_bar.update_stage, Qt.QueuedConnection)
+    try:
+        new_preview, new_gcode, applied = run_in_background_thread(
+            lambda: work_fn(bridge.progressed.emit, page._cancel_event.is_set),
+            parent=page,
         )
-    elif kind == "tilt_clamp" and d.can_clamp_tilt:
-        hw = page._hardware_config
-        arm = float(getattr(hw, "head_pivot_arm_mm", 42.0)) if hw is not None else 42.0
-        outcome = apply_tcp_preserving_tilt_clamp(
-            page._preview,
-            src_text,
-            d.tilt_limits_deg,
-            architecture=page._architecture,
-            machine_profile=page._machine_profile,
-            pivot_arm_mm=arm,
-        )
-    else:
+    except QuickSimCancelled:
+        page.sim_status_bar.finish_error("Repair cancelled.")
         return
-    page._preview = outcome.preview
-    page._repaired_gcode_text = outcome.gcode_text
+    except Exception as exc:
+        page.sim_status_bar.finish_error(f"{type(exc).__name__}: {exc}")
+        return
+    finally:
+        page._repair_running = False
+        _set_repair_controls_enabled(page, True)
+        bridge.deleteLater()
+    if not applied:
+        page.sim_status_bar.finish_error("No rotary jumps exceeded threshold.")
+        return
+    page.sim_status_bar.update_stage(92, "repair_preview")
+    QApplication.processEvents()
+    page._preview = new_preview
+    page._repaired_gcode_text = new_gcode
     page._is_repaired = True
     page._reload_active_preview()
     page.start_simulation()
 
 
-def _resolve_active_sim_report(window: Any) -> QuickSimReport | None:
+def _pick_imported_machine(meta: Any, cur_machine: Any | None) -> Any | None:
+    from ..manufacturing.machine_catalog import (
+        infer_machine_architecture,
+        resolve_builtin_machine_profile,
+    )
+
+    mid = str(meta.machine_profile_id or "")
+    arch = str(meta.architecture or "")
+    if not mid and not arch:
+        return cur_machine
+    cur_id = str(getattr(cur_machine, "profile_id", "") or "")
+    if cur_machine is not None:
+        if mid and cur_id == mid:
+            return cur_machine
+        if not mid and arch and infer_machine_architecture(cur_machine) == arch:
+            return cur_machine
+    resolved = resolve_builtin_machine_profile(mid, arch)
+    return resolved if resolved is not None else cur_machine
+
+
+def _pick_imported_nozzle(meta: Any, cur_nozzle: Any | None) -> Any | None:
+    from dataclasses import replace
+
+    from ..manufacturing.preset_catalog import (
+        build_nozzle_envelope,
+        builtin_extra_nozzle_profiles,
+    )
+
+    length = meta.tool_length_mm
+    if length is None or length <= 0.0:
+        return cur_nozzle
+    base = cur_nozzle if cur_nozzle is not None else builtin_extra_nozzle_profiles()[1]
+    orifice = float(getattr(base, "orifice_diameter_mm", 0.4))
+    return replace(
+        base,
+        length_mm=float(length),
+        outer_profile_rz_mm=build_nozzle_envelope(orifice, float(length)),
+    )
+
+
+def _pick_imported_hw_cfg(meta: Any, cur_cfg: Any | None) -> Any | None:
+    from dataclasses import replace
+
+    from ..manufacturing.machine_catalog import FIRMWARE_SPECS, HardwareOutputConfig
+
+    has_meta = any(
+        getattr(meta, field) is not None
+        for field in (
+            "architecture",
+            "machine_profile_id",
+            "firmware_dialect",
+            "pivot_arm_mm",
+            "rotary_word_1",
+            "rotary_word_2",
+        )
+    )
+    if not has_meta:
+        return cur_cfg
+    base = cur_cfg if isinstance(cur_cfg, HardwareOutputConfig) else HardwareOutputConfig()
+    updates: dict[str, Any] = {"architecture_override": "auto"}
+    if meta.firmware_dialect in FIRMWARE_SPECS:
+        updates["firmware_key"] = meta.firmware_dialect
+    if meta.pivot_arm_mm is not None and meta.pivot_arm_mm > 0.0:
+        updates["head_pivot_arm_mm"] = float(meta.pivot_arm_mm)
+    for attr in ("rotary_word_1", "rotary_word_2", "rotary_sign_1", "rotary_sign_2"):
+        val = getattr(meta, attr)
+        if val is not None:
+            updates[attr] = val
+    return replace(base, **updates)
+
+
+def _resolve_imported_hardware(
+    meta: Any,
+    cur_machine: Any | None,
+    cur_nozzle: Any | None,
+    cur_cfg: Any | None,
+) -> tuple[Any | None, Any | None, Any | None]:
+    return (
+        _pick_imported_machine(meta, cur_machine),
+        _pick_imported_nozzle(meta, cur_nozzle),
+        _pick_imported_hw_cfg(meta, cur_cfg),
+    )
+
+
+def _load_gcode_and_text(
+    src: Any,
+    emit: Callable[[int, str], None],
+    is_cancelled: Callable[[], bool],
+) -> tuple[Any, str, Any]:
+    from ..gcode_preview import GCodeLoadCancelled, load_gcode
+    from ..gcode_preview_profile import read_gcode_header_metadata
+
+    last_pct = [-1]
+
+    def _on_prog(frac: float, _stage: str = "") -> None:
+        pct = max(5, min(88, 5 + int(max(0.0, min(1.0, float(frac))) * 83.0)))
+        if pct != last_pct[0]:
+            last_pct[0] = pct
+            emit(pct, "import_parse")
+
+    meta = read_gcode_header_metadata(src)
+    preview = load_gcode(src, progress_callback=_on_prog, cancel_check=is_cancelled)
+    if is_cancelled():
+        raise GCodeLoadCancelled("G-code loading cancelled")
+    emit(90, "import_text")
+    return preview, src.read_text(encoding="utf-8", errors="replace"), meta
+
+
+def run_step5_gcode_import_async(page: Any, path: Any) -> None:
+    """Load a G-code file on a background QThread with live SimStatusBar progress & cancel."""
+    from pathlib import Path
+
+    from ..gcode_preview import GCodeLoadCancelled
+    from .background_runner import run_in_background_thread
+
+    if getattr(page, "_repair_running", False):
+        return
+    src = Path(path)
+    page._repair_running = True
+    if hasattr(page, "_play_timer"):
+        page._play_timer.stop()
+    if hasattr(page, "play_btn"):
+        page.play_btn.setText("▶")
+    page._cancel_event.clear()
+    _set_repair_controls_enabled(page, False)
+    page.sim_status_bar.start_running(mode="import")
+    bridge = _RepairProgressBridge(page)
+    bridge.progressed.connect(page.sim_status_bar.update_stage, Qt.QueuedConnection)
+    try:
+        preview, gcode_text, meta = run_in_background_thread(
+            lambda: _load_gcode_and_text(src, bridge.progressed.emit, page._cancel_event.is_set),
+            parent=page,
+        )
+    except (GCodeLoadCancelled, QuickSimCancelled):
+        page.sim_status_bar.finish_error("Import cancelled.")
+        return
+    except Exception as exc:
+        page.sim_status_bar.finish_error(f"{type(exc).__name__}: {exc}")
+        return
+    finally:
+        page._repair_running = False
+        _set_repair_controls_enabled(page, True)
+        bridge.deleteLater()
+    page.sim_status_bar.update_stage(95, "import_preview")
+    QApplication.processEvents()
+    mach, noz, cfg = _resolve_imported_hardware(
+        meta, page._machine_profile, page._nozzle_profile, page._hardware_config
+    )
+    page._handoff_sig = ("imported", str(src.resolve()))
+    page._handoff_model_id = id(page._model) if page._model is not None else 0
+    page.load_simulation_input(
+        preview=preview, model=page._model, source_label=src.name, gcode_path=src,
+        machine_profile=mach, nozzle_profile=noz,
+        auto_run=True, auto_play=True, hardware_config=cfg,
+        gcode_text=gcode_text,
+    )
+
+
+def extract_step_b_deg(preview: Any, step_idx: int, architecture: str) -> float | None:
+    """Return 6-axis robot RPY B (pitch) angle in degrees, or None for 5-axis rigs."""
+    if architecture != "robotic_arm_6axis":
+        return None
+    ta = preview.timeline_arrays
+    if ta is not None and ta.count > 0:
+        i = max(0, min(ta.count - 1, int(step_idx)))
+        use_start = i == 0 and ta.count > 1
+        has_start = use_start and ta.rotary_starts.shape == ta.rotary_ends.shape
+        rot = ta.rotary_starts if has_start else ta.rotary_ends
+        if rot.ndim == 2 and rot.shape[1] >= 2:
+            raw_b = float(rot[i, 1])
+            return raw_b if raw_b == raw_b else 0.0
+        return 0.0
+    seq: Any = preview.timeline if preview.timeline else preview.segments
+    if not seq:
+        return 0.0
+    i = max(0, min(len(seq) - 1, int(step_idx)))
+    s = seq[i]
+    rmap = s.rotary_start if (i == 0 and len(seq) > 1 and s.rotary_start) else s.rotary_end
+    return float(rmap.get("B", 0.0))
+
+
+def execute_page_repair(page: Any, kind: str) -> None:
+    """Apply the requested rotary-limit repair to *page* asynchronously and re-verify."""
+    if page._preview is None:
+        return
+    preview = page._preview
+    src_text = page._repaired_gcode_text if page._is_repaired else page._orig_gcode_text
+    mach, arch, hw = page._machine_profile, page._architecture, page._hardware_config
+    lift_mm = page.repair_card.lift_spin.value()
+    retract_mm = page.repair_card.retract_spin.value()
+
+    def _work(
+        emit: Callable[[int, str], None], is_cancelled: Callable[[], bool]
+    ) -> tuple[Any, str | None, bool]:
+        emit(15, "repair_prepare")
+        if is_cancelled():
+            raise QuickSimCancelled("Repair cancelled.")
+        d = diagnose_rotary_limits(preview, mach, arch)
+        emit(55, "repair_apply")
+        if is_cancelled():
+            raise QuickSimCancelled("Repair cancelled.")
+        if kind == "c_shift" and d.can_shift_c_zero:
+            outcome = apply_c_zero_shift(preview, src_text, d.recommended_c_shift_deg)
+        elif kind == "c_unwind" and d.c_limits_deg is not None and d.unwind_feasible:
+            outcome = apply_safe_c_unwind(
+                preview, src_text, d.c_limits_deg, lift_mm=lift_mm, retract_mm=retract_mm
+            )
+        elif kind == "tilt_clamp" and d.can_clamp_tilt:
+            arm = float(getattr(hw, "head_pivot_arm_mm", 42.0)) if hw is not None else 42.0
+            outcome = apply_tcp_preserving_tilt_clamp(
+                preview, src_text, d.tilt_limits_deg,
+                architecture=arch, machine_profile=mach, pivot_arm_mm=arm,
+            )
+        else:
+            return preview, None, False
+        return outcome.preview, outcome.gcode_text, True
+
+    run_step5_repair_async(page, _work)
+
+
+_SAFETY_CANCELLED = object()
+
+
+def _run_export_safety_check_async(
+    window: Any,
+    preview: Any,
+    mach: Any | None,
+    noz: Any | None,
+    arch: str,
+) -> Any:
+    """Run export safety simulation on a background QThread with HUD progress & cancel."""
+    from threading import Event
+
+    from PyQt5.QtCore import Qt
+
+    from ..simulation.quick_sim_engine import QuickSimCancelled
+    from .background_runner import _ProgressBridge, run_in_background_thread
+
+    cancel_event = Event()
+    hud = getattr(window, "slice_progress_hud", None)
+    was_visible = bool(hud is not None and hud.isVisible())
+    bridge: _ProgressBridge | None = None
+    progress_cb: Callable[[int, str, str], None] | None = None
+    stage_text = "⚙ [1/5] Checking export safety (singularities & collisions)..."
+    stage_map = {
+        "extract": "Extracting 5-axis motion trajectory...",
+        "singularity": "Checking singularities & axis limits...",
+        "collision": "Running C++17 nozzle collision check...",
+        "done": "Finalizing simulation report...",
+    }
+    if hud is not None:
+        hud.set_language(normalize_language_code(getattr(window, "language", "en")))
+        hud.start_export("safety check", on_cancel=cancel_event.set)
+        hud.set_real_progress(5, stage_text, stage_map["extract"])
+        bridge = _ProgressBridge(window)
+        bridge.progress.connect(hud.set_real_progress, Qt.QueuedConnection)
+        progress_cb = bridge.progress.emit
+
+    def _on_sim_progress(pct: int, code: str) -> None:
+        if progress_cb is not None:
+            progress_cb(pct, stage_text, stage_map.get(code, "Simulating..."))
+
+    try:
+        report = run_in_background_thread(
+            lambda: run_quick_simulation(
+                preview, machine_profile=mach, nozzle_profile=noz, architecture=arch,
+                progress=_on_sim_progress, is_cancelled=cancel_event.is_set,
+            ),
+            parent=window,
+        )
+        if hud is not None and not was_visible:
+            hud.setVisible(False)
+        return report
+    except QuickSimCancelled:
+        if hud is not None:
+            hud.finish_export_error("Export cancelled", "Existing files preserved.")
+        return _SAFETY_CANCELLED
+    finally:
+        if bridge is not None:
+            bridge.deleteLater()
+
+
+def _resolve_active_sim_report(window: Any) -> Any:
     sim_page = getattr(window, "step5_sim_page", None)
     if sim_page is not None and getattr(sim_page, "_preview", None) is not None:
         if getattr(sim_page, "_report", None) is not None:
             return sim_page._report
-        return run_quick_simulation(
-            sim_page._preview,
-            machine_profile=sim_page._machine_profile,
-            nozzle_profile=sim_page._nozzle_profile,
-            architecture=getattr(sim_page, "_architecture", "corexy_ac"),
-        )
-    wb_key = str(getattr(window, "current_workbench_key", "planar"))
-    page = getattr(window, f"{wb_key}_page", None)
-    viewer = getattr(page, "viewer", None) if page is not None else None
-    preview = getattr(viewer, "gcode_preview", None)
-    if preview is None:
-        return None
-    from .step5_handoff import _resolve_active_hardware, get_hardware_output_config
-    from ..manufacturing.machine_catalog import infer_machine_architecture
+        mach, noz = sim_page._machine_profile, sim_page._nozzle_profile
+        preview, arch = sim_page._preview, getattr(sim_page, "_architecture", "corexy_ac")
+        cfg = getattr(sim_page, "_hardware_config", None)
+    else:
+        wb_key = str(getattr(window, "current_workbench_key", "planar"))
+        page = getattr(window, f"{wb_key}_page", None)
+        preview = getattr(getattr(page, "viewer", None), "gcode_preview", None) if page is not None else None
+        if preview is None:
+            return None
+        from ..manufacturing.machine_catalog import infer_machine_architecture
+        from .step5_handoff import _resolve_active_hardware, get_hardware_output_config
 
-    mach, noz = _resolve_active_hardware(window)
-    cfg = get_hardware_output_config(window)
-    return run_quick_simulation(
-        preview,
-        machine_profile=mach,
-        nozzle_profile=noz,
-        architecture=infer_machine_architecture(mach, cfg),
-    )
+        mach, noz = _resolve_active_hardware(window)
+        cfg = get_hardware_output_config(window)
+        arch = infer_machine_architecture(mach, cfg)
+
+    from .step5_handoff import _hardware_handoff_sig
+
+    cache_key = (id(preview), _hardware_handoff_sig(mach, noz, cfg))
+    cached = getattr(window, "_export_safety_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+        return cached[1]
+    if isinstance(window, QWidget):
+        report = _run_export_safety_check_async(window, preview, mach, noz, arch)
+        if report is _SAFETY_CANCELLED:
+            return _SAFETY_CANCELLED
+    else:
+        report = run_quick_simulation(preview, machine_profile=mach, nozzle_profile=noz, architecture=arch)
+    try:
+        window._export_safety_cache = (cache_key, report)
+    except AttributeError:
+        pass
+    return report
 
 
 def _guardrail_primary_label(loc: str, from_step5: bool, can_auto: bool) -> str:
@@ -306,6 +643,8 @@ def _dispatch_guardrail_primary(window: Any, sim_page: Any, from_step5: bool, ca
 def check_and_confirm_export_safety(window: Any, *, from_step5: bool = False) -> bool:
     """Block risky exports with a clear 3-button dialog when collisions or limits remain."""
     report = _resolve_active_sim_report(window)
+    if report is _SAFETY_CANCELLED:
+        return False
     if report is None:
         return True
     severe_sing = sum(1 for iss in report.issues if iss.kind == "singularity" and iss.severity == "error")
@@ -349,29 +688,24 @@ def resolve_export_gcode_source(
     window: Any,
     target_info: tuple[Any, Any, str, Any] | None,
 ) -> tuple[str, str, Any | None, str | None, bool] | None:
-    """Return ``(gcode_text, stem, ctrl, op_id, can_bundle)`` prioritizing repaired Step 5 output."""
+    """Return ``(raw_gcode_text, stem, ctrl, op_id, can_bundle)`` without blocking the UI thread."""
     from pathlib import Path
-
-    from .step5_handoff import format_gcode_for_active_hardware
 
     sim_page = getattr(window, "step5_sim_page", None)
     repaired = getattr(sim_page, "repaired_gcode_text", None) if sim_page is not None else None
     model = getattr(window, "model", None)
     source_path = getattr(model, "source_path", None) if model is not None else None
 
-    def _fmt(text: str) -> str:
-        return text if text.lstrip().startswith("; FIRMWARE_DIALECT ") else format_gcode_for_active_hardware(window, text)
-
     if repaired:
-        return _fmt(repaired), (Path(str(source_path)).stem if source_path else "repaired_5axis"), None, None, False
+        return repaired, (Path(str(source_path)).stem if source_path else "repaired_5axis"), None, None, False
     if target_info is not None:
         _page, ctrl, op_id, result = target_info
         can_b = bool(getattr(result, "exportable", getattr(result, "offline_exportable", False)))
-        return _fmt(str(getattr(result, "gcode", ""))), (Path(str(source_path)).stem if source_path else op_id), ctrl, op_id, can_b
+        return str(getattr(result, "gcode", "")), (Path(str(source_path)).stem if source_path else op_id), ctrl, op_id, can_b
     imported = getattr(sim_page, "active_gcode_text", None) if sim_page is not None else None
     if imported:
         gpath = getattr(sim_page, "_gcode_path", None)
-        return _fmt(imported), (Path(str(gpath)).stem if gpath else "imported_5axis"), None, None, False
+        return imported, (Path(str(gpath)).stem if gpath else "imported_5axis"), None, None, False
     return None
 
 
@@ -385,20 +719,31 @@ def run_export_job(
     cancel_event: Any,
     progress_cb: Callable[[int, str, str], None] | None,
     is_en: bool,
+    *,
+    window: Any | None = None,
 ) -> tuple[bool, str]:
-    """Stream G-code file and optional verification bundle to disk."""
+    """Stream-transpile G-code file and optional verification bundle to disk off the UI thread."""
     from ..postprocessing.artifact_io import write_gcode_streaming
+    from ..postprocessing.firmware_post import write_transpiled_gcode_streaming
     from ..postprocessing.indexed_tube import GenerationCancelled
 
-    write_gcode_streaming(
-        direct_gcode_path,
-        gcode_text,
-        cancelled=cancel_event.is_set,
-        progress_callback=progress_cb,
-        stage_title="⚙ [1/5] Writing ready-to-print G-code file..." if is_en else "⚙ [1/5] 正在写入直接可用的 G-code 文件...",
-        base_pct=2,
-        span_pct=8,
-    )
+    stage_title = "⚙ [1/5] Writing ready-to-print G-code file..."
+    if window is not None:
+        from .step5_handoff import _resolve_active_hardware, get_hardware_output_config
+
+        mach, _noz = _resolve_active_hardware(window)
+        cfg = get_hardware_output_config(window)
+        write_transpiled_gcode_streaming(
+            direct_gcode_path, gcode_text, mach, cfg,
+            cancelled=cancel_event.is_set, progress_callback=progress_cb,
+            stage_title=stage_title, base_pct=2, span_pct=14,
+        )
+    else:
+        write_gcode_streaming(
+            direct_gcode_path, gcode_text,
+            cancelled=cancel_event.is_set, progress_callback=progress_cb,
+            stage_title=stage_title, base_pct=2, span_pct=8,
+        )
     if not (can_bundle and ctrl is not None and op_id and hasattr(ctrl, "export_operation_product")):
         return False, ""
     try:

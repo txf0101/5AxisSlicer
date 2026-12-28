@@ -501,8 +501,8 @@ def test_hardware_plausibility_warnings_and_custom_feature_remodeling() -> None:
         travel_y_mm=300.0,
         travel_z_mm=280.0,
         table_diameter_mm=220.0,
-        tilt_min_deg=-85.0,
-        tilt_max_deg=85.0,
+        tilt_min_deg=-115.0,
+        tilt_max_deg=115.0,
         pivot_arm_mm=130.0,
     )
     assert {"tilt_limit_extreme", "pivot_arm_extreme"}.issubset({it.code for it in bc_issues})

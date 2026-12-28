@@ -146,27 +146,28 @@ def build_03_singularity_saddle_dome() -> Path:
 
 
 def build_04_helical_rotary_mandrel() -> Path:
-    """Stepped cylindrical-conical mandrel with helical raised rib (for Rotary Workbench)."""
-    # Stepped revolved core along Z: r=16 (z=0..18) -> cone to r=11 (z=18..44) -> cylinder r=11 (z=44..62)
+    """Stepped cylindrical-conical mandrel with flush helical flight (for Freeform Workbench)."""
+    # Straight R=16 mm cylinder across the full helix span (z=0..46), then cone to R=11 mm.
     profile = [
         (0.0, 0.0),
         (16.0, 0.0),
-        (16.0, 18.0),
-        (11.0, 44.0),
-        (11.0, 62.0),
-        (0.0, 62.0),
+        (16.0, 46.0),
+        (11.0, 54.0),
+        (11.0, 64.0),
+        (0.0, 64.0),
     ]
     core = cq.Workplane("XZ").polyline(profile).close().revolve(360.0, (0, 0, 0), (0, 1, 0))
 
-    # Add a clear helical raised flight wrapping around the mandrel (2.5 turns)
-    helix = cq.Wire.makeHelix(pitch=14.0, height=35.0, radius=15.0, center=cq.Vector(0, 0, 6.0))
-    rib_profile = (
+    # Build a clean 2.0-turn helical rib (R_inner=16.0 mm flush against core, R_outer=20.5 mm).
+    helix = cq.Wire.makeHelix(pitch=17.0, height=34.0, radius=16.0, center=cq.Vector(0, 0, 6.0))
+    rib_raw = (
         cq.Workplane("XZ")
-        .center(15.0, 6.0)
-        .circle(2.6)
+        .center(18.2, 6.0)
+        .rect(4.6, 4.0)
+        .sweep(cq.Workplane(obj=helix), isFrenet=True)
     )
-    rib = rib_profile.sweep(cq.Workplane(obj=helix), isFrenet=True)
-    combined = core.union(rib)
+    rib = rib_raw.cut(core)
+    combined = cq.Compound.makeCompound([core.val(), rib.val()])
     out = OUT_DIR / "04_helical_rotary_mandrel.step"
     cq.exporters.export(combined, str(out))
     return out

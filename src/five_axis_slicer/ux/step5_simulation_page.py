@@ -29,11 +29,12 @@ from PyQt5.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSlider,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
-from ..gcode_preview import ROLE_LABELS_EN, ROLE_LABELS_ZH, ROLE_NAMES, GCodePreview, load_gcode
+from ..gcode_preview import ROLE_LABELS_EN, ROLE_LABELS_ZH, ROLE_NAMES, GCodePreview
 from ..opengl_viewer import OpenGLModelViewer
 from ..simulation.quick_sim_engine import (
     QuickSimCancelled,
@@ -41,7 +42,9 @@ from ..simulation.quick_sim_engine import (
     SimIssue,
     run_quick_simulation,
 )
+from ..i18n_catalog import base_ui_language, normalize_language_code, tr_text
 from ..theme import LIGHT_THEME
+from .progress_i18n import localize_progress_text
 
 _PLAY_SPEEDS: tuple[tuple[str, float], ...] = (
     ("0.2×", 0.2),
@@ -96,8 +99,8 @@ class SimStatusBar(QFrame):
     def __init__(self, parent: QWidget, *, on_cancel: Callable[[], None]) -> None:
         super().__init__(parent)
         self.setObjectName("simStatusBar")
-        self._language = "en"
-        self._started, self._state = 0.0, "idle"
+        self._locale = self._language = "en"
+        self._started, self._state, self._last_stage_code, self._run_mode = 0.0, "idle", "", "sim"
         self._last_report: QuickSimReport | None = None
         self.setStyleSheet(
             "QFrame#simStatusBar {"
@@ -154,119 +157,98 @@ class SimStatusBar(QFrame):
         self._timer.timeout.connect(self._tick)
         self.set_idle()
 
-    def set_language(self, language: str) -> None:
-        from ..i18n_catalog import base_ui_language, normalize_language_code
+    _MODE_TEXT = {
+        "repair": ("Applying rotary path repair...", ""),
+        "import": ("Importing G-code trajectory...", "Processing in background; UI stays responsive. Click Cancel anytime."),
+        "sim": (
+            "Running 5-axis singularity & collision simulation...",
+            "Checking rotary pole flips, axis limits, table clearance, and deposited material.",
+        ),
+    }
 
+    def set_language(self, language: str) -> None:
         self._locale = normalize_language_code(language)
         self._language = base_ui_language(self._locale)
-        is_en = self._language == "en"
-        self.cancel_btn.setText("Cancel" if is_en else "取消检查")
+        self.cancel_btn.setText(tr_text("Cancel", self._locale, "取消检查"))
         if self._state == "idle":
             self.set_idle()
         elif self._state == "done" and self._last_report is not None:
             self.finish_report(self._last_report)
         elif self._state == "running":
-            self.stage_label.setText(
-                "Running 5-axis singularity & collision simulation..."
-                if is_en
-                else "正在执行五轴奇异点与碰撞仿真计算..."
-            )
-            self.detail_label.setText(
-                "Checking rotary pole flips, axis limits, table clearance, and deposited material."
-                if is_en
-                else "正在检查旋转奇异点、轴限位、转台干涉与已沉积材料碰撞。"
-            )
+            st_en, dt_en = self._MODE_TEXT.get(self._run_mode, self._MODE_TEXT["sim"])
+            if self._last_stage_code:
+                self.update_stage(self.progress.value(), self._last_stage_code)
+            else:
+                self.stage_label.setText(localize_progress_text(st_en, self._locale))
+            self.detail_label.setText(localize_progress_text(dt_en, self._locale) if dt_en else "")
 
     def set_idle(self) -> None:
-        self._state = "idle"
-        self._last_report = None
+        self._state, self._last_report, self._last_stage_code, self._run_mode = "idle", None, "", "sim"
         self._timer.stop()
         self.cancel_btn.setVisible(False)
         self.progress.setValue(0)
         self.percent_label.setText("0%")
         self.elapsed_label.setText("")
-        is_en = self._language == "en"
-        self.stage_label.setText(
-            "Simulation ready: click [Run Simulation Check] to verify singularities & collisions."
-            if is_en
-            else "仿真就绪：点击左侧【▶ 开始仿真检查】，执行奇异点与喷嘴碰撞核验。"
-        )
+        self.stage_label.setText(localize_progress_text("Simulation ready: click [Run Simulation Check] to verify singularities & collisions.", self._locale))
         self.detail_label.setText("")
 
-    def start_running(self) -> None:
-        self._state = "running"
-        self._last_report = None
+    def start_running(self, *, mode: str = "sim") -> None:
+        self._state, self._last_report, self._last_stage_code, self._run_mode = "running", None, "", mode
         self._started = time.perf_counter()
         self.progress.setValue(5)
         self.percent_label.setText("5%")
         self.cancel_btn.setVisible(True)
         self.elapsed_label.setText("0.0s")
-        is_en = self._language == "en"
-        self.stage_label.setText(
-            "Running 5-axis singularity & collision simulation..."
-            if is_en
-            else "正在执行五轴奇异点与碰撞仿真计算..."
-        )
-        self.detail_label.setText(
-            "Checking rotary pole flips, axis limits, table clearance, and deposited material."
-            if is_en
-            else "正在检查旋转奇异点、轴限位、转台干涉与已沉积材料碰撞。"
-        )
+        st_en, dt_en = self._MODE_TEXT.get(mode, self._MODE_TEXT["sim"])
+        self.stage_label.setText(localize_progress_text(st_en, self._locale))
+        self.detail_label.setText(localize_progress_text(dt_en, self._locale) if dt_en else "")
         self._timer.start()
 
     def update_stage(self, pct: int, stage_code: str) -> None:
         clamped = max(0, min(100, int(pct)))
+        self._last_stage_code = stage_code
         self.progress.setValue(clamped)
         self.percent_label.setText(f"{clamped}%")
-        is_en = self._language == "en"
         labels = {
-            "extract": ("Extracting 5-axis motion trajectory...", "正在提取五轴运动轨迹..."),
-            "singularity": ("Checking singularities & axis limits...", "正在检测奇异点与轴限位..."),
-            "collision": (
-                "Running C++17 nozzle collision check...",
-                "正在执行 C++17 喷嘴与材料碰撞检测...",
-            ),
-            "done": ("Finalizing simulation report...", "正在汇总仿真核验报告..."),
+            "extract": "Extracting 5-axis motion trajectory...",
+            "singularity": "Checking singularities & axis limits...",
+            "collision": "Running C++17 nozzle collision check...",
+            "done": "Finalizing simulation report...",
+            "repair_prepare": "Preparing G-code trajectory for repair...",
+            "repair_subdivide": "Subdividing large rotary jumps...",
+            "repair_apply": "Applying rotary axis repair...",
+            "repair_preview": "Updating 3D toolpath preview...",
+            "import_parse": "Parsing G-code motion lines...",
+            "import_text": "Caching G-code text for export...",
+            "import_preview": "Building 3D toolpath preview...",
         }
-        en_t, zh_t = labels.get(stage_code, ("Simulating...", "仿真计算中..."))
-        self.stage_label.setText(en_t if is_en else zh_t)
+        fallback = self._MODE_TEXT.get(self._run_mode, ("Simulating...", ""))[0]
+        self.stage_label.setText(localize_progress_text(labels.get(stage_code, fallback), self._locale))
 
     def finish_report(self, report: QuickSimReport) -> None:
-        self._state = "done"
-        self._last_report = report
+        self._state, self._last_report, self._last_stage_code = "done", report, ""
         self._timer.stop()
         self.cancel_btn.setVisible(False)
         self.progress.setValue(100)
         self.percent_label.setText("100%")
         self.elapsed_label.setText(f"{report.elapsed_s:.2f}s")
-        is_en = self._language == "en"
+        is_zh = self._locale == "zh"
         if report.status == "pass":
-            self.stage_label.setText(
-                f"✓ Simulation PASSED ({report.checked_steps:,} steps: 0 singularities, 0 collisions, 0 limits)"
-                if is_en
-                else f"✓ 仿真核验通过（共 {report.checked_steps:,} 步：0 奇异点、0 碰撞、0 超限）"
-            )
-            self.detail_label.setText(
-                f"A=[{report.a_range[0]:.1f}°, {report.a_range[1]:.1f}°], C=[{report.c_range[0]:.1f}°, {report.c_range[1]:.1f}°]"
-            )
+            en_msg = f"✓ Simulation PASSED ({report.checked_steps:,} steps: 0 singularities, 0 collisions, 0 limits)"
+            zh_msg = f"✓ 仿真核验通过（共 {report.checked_steps:,} 步：0 奇异点、0 碰撞、0 超限）"
+            self.stage_label.setText(zh_msg if is_zh else tr_text(en_msg, self._locale))
+            self.detail_label.setText(f"A=[{report.a_range[0]:.1f}°, {report.a_range[1]:.1f}°], C=[{report.c_range[0]:.1f}°, {report.c_range[1]:.1f}°]")
         else:
-            self.stage_label.setText(
-                f"✕ Issues found: {report.singularity_count} singularities, {report.collision_count} collisions, {report.limit_count} limits"
-                if is_en
-                else f"✕ 检出异常：{report.singularity_count} 处奇异点、{report.collision_count} 处碰撞、{report.limit_count} 处超限"
-            )
-            self.detail_label.setText(
-                "Click any event on the left to jump nozzle & machine to that pose."
-                if is_en
-                else "点击左侧异常事件列表，即可定位喷嘴与机床到对应冲突姿态。"
-            )
+            en_msg = f"✕ Issues found: {report.singularity_count} singularities, {report.collision_count} collisions, {report.limit_count} limits"
+            zh_msg = f"✕ 检出异常：{report.singularity_count} 处奇异点、{report.collision_count} 处碰撞、{report.limit_count} 处超限"
+            self.stage_label.setText(zh_msg if is_zh else tr_text(en_msg, self._locale))
+            self.detail_label.setText(localize_progress_text("Click any event on the left to jump nozzle & machine to that pose.", self._locale))
 
     def finish_error(self, message: str) -> None:
-        self._state = "error"
-        self._last_report = None
+        self._state, self._last_report, self._last_stage_code = "error", None, ""
         self._timer.stop()
         self.cancel_btn.setVisible(False)
-        self.stage_label.setText(message)
+        self.stage_label.setText(localize_progress_text(message, self._locale))
         self.detail_label.setText("")
 
     def _tick(self) -> None:
@@ -393,20 +375,14 @@ def _build_verdict_section(page: Any, panel: QFrame, lay: QVBoxLayout) -> None:
     page.issue_filter_combo.addItem("Axis Limits", "limit")
     page.issue_filter_combo.currentIndexChanged.connect(page._on_issue_filter_changed)
     page.issue_list = QListWidget(panel)
+    page.issue_list.setMinimumHeight(48)
     page.issue_list.setStyleSheet("QListWidget { background: #FFFFFF; border: 1px solid #C2C7CE; font-size: 11px; }")
     page.issue_list.itemClicked.connect(page._on_issue_clicked)
     lay.addWidget(page.issues_heading)
     lay.addWidget(page.issue_filter_combo)
-    lay.addWidget(page.issue_list, 1)
-    from .step5_advisor_card import SimPathAdvisorCard, jump_to_workflow_step
     from .step5_repair_panel import SimLimitRepairCard
 
-    page.advisor_card = SimPathAdvisorCard(
-        panel,
-        on_jump_step=lambda idx: jump_to_workflow_step(page, idx),
-        on_subdivide_rotary=lambda: page._apply_repair_action("subdivide_rotary"),
-    )
-    lay.addWidget(page.advisor_card, 0)
+    lay.addWidget(page.issue_list, 1)
     page.repair_card = SimLimitRepairCard(
         panel,
         on_apply_repair=page._apply_repair_action,
@@ -418,11 +394,12 @@ def _build_verdict_section(page: Any, panel: QFrame, lay: QVBoxLayout) -> None:
 def _build_left_panel(page: Any) -> QFrame:
     panel = QFrame(page)
     panel.setObjectName("simLeftPanel")
-    panel.setFixedWidth(284)
+    panel.setMinimumWidth(275)
+    panel.setMaximumWidth(420)
     panel.setStyleSheet("QFrame#simLeftPanel { background: #F5F6F8; border: 1px solid #C2C7CE; }")
     lay = QVBoxLayout(panel)
-    lay.setContentsMargins(10, 10, 10, 10)
-    lay.setSpacing(8)
+    lay.setContentsMargins(8, 8, 8, 8)
+    lay.setSpacing(6)
     page.source_heading = QLabel(panel)
     page.source_heading.setStyleSheet("font-weight: 700; color: #111418; font-size: 12px;")
     page.source_value = QLabel(panel)
@@ -458,13 +435,36 @@ def _build_left_panel(page: Any) -> QFrame:
     return panel
 
 
+def _build_main_splitter(page: Any, center: QWidget) -> QSplitter:
+    from .step5_advisor_card import SimPathAdvisorCard, jump_to_workflow_step
+
+    splitter = QSplitter(Qt.Horizontal, page)
+    splitter.setChildrenCollapsible(False)
+    splitter.setOpaqueResize(False)
+    splitter.setHandleWidth(5)
+    splitter.setStyleSheet("QSplitter::handle { background: #CFD5DC; }")
+    splitter.addWidget(_build_left_panel(page))
+    page.advisor_card = SimPathAdvisorCard(
+        splitter,
+        on_jump_step=lambda idx: jump_to_workflow_step(page, idx),
+        on_subdivide_rotary=lambda: page._apply_repair_action("subdivide_rotary"),
+    )
+    splitter.addWidget(page.advisor_card)
+    splitter.addWidget(center)
+    splitter.setStretchFactor(0, 0)
+    splitter.setStretchFactor(1, 0)
+    splitter.setStretchFactor(2, 1)
+    splitter.setSizes([300, 310, 750])
+    return splitter
+
+
 def _build_playback_bar(page: Any, wrap: QWidget) -> QHBoxLayout:
     play = QHBoxLayout()
     play.setSpacing(6)
-    page.reset_btn = QPushButton("⏮", wrap)
-    page.reset_btn.setFixedWidth(32)
+    page.reset_btn = QPushButton("|◀", wrap)
+    page.reset_btn.setFixedWidth(36)
     page.reset_btn.clicked.connect(lambda: page._jump_to_step(0))
-    page.prev_btn = QPushButton("◀", wrap)
+    page.prev_btn = QPushButton("◂", wrap)
     page.prev_btn.setFixedWidth(30)
     page.prev_btn.clicked.connect(lambda: page._step_by(-1))
     page.play_btn = QPushButton("▶", wrap)
@@ -473,8 +473,8 @@ def _build_playback_bar(page: Any, wrap: QWidget) -> QHBoxLayout:
     page.next_btn = QPushButton("▸", wrap)
     page.next_btn.setFixedWidth(30)
     page.next_btn.clicked.connect(lambda: page._step_by(1))
-    page.end_btn = QPushButton("⏭", wrap)
-    page.end_btn.setFixedWidth(32)
+    page.end_btn = QPushButton("▶|", wrap)
+    page.end_btn.setFixedWidth(36)
     page.end_btn.clicked.connect(lambda: page._jump_to_step(max(0, page._step_count - 1)))
     page.speed_combo = QComboBox(wrap)
     page.speed_combo.setFixedWidth(68)
@@ -548,11 +548,10 @@ class Step5SimulationPage(QWidget):
 
         body = QHBoxLayout()
         body.setContentsMargins(8, 8, 8, 6)
-        body.setSpacing(8)
-        body.addWidget(_build_left_panel(self), 0)
-        body.addWidget(self._build_center_panel(), 1)
+        body.setSpacing(0)
+        self.main_splitter = _build_main_splitter(self, self._build_center_panel())
+        body.addWidget(self.main_splitter, 1)
         root.addLayout(body, 1)
-
         self.sim_status_bar = SimStatusBar(self, on_cancel=self.cancel_simulation)
         root.addWidget(self.sim_status_bar, 0)
 
@@ -583,7 +582,6 @@ class Step5SimulationPage(QWidget):
         bar.addWidget(self.machine_check)
         bar.addStretch(1)
         lay.addLayout(bar)
-
         lay.addWidget(self.viewer, 1)
         lay.addLayout(_build_playback_bar(self, wrap))
         return wrap
@@ -603,7 +601,7 @@ class Step5SimulationPage(QWidget):
         self.issues_heading.setText("Detected Issues" if is_en else "异常事件定位")
         self.progressive_check.setText("Progressive Deposition" if is_en else "随喷嘴逐步沉积")
         self.machine_check.setText("Show Machine && Nozzle" if is_en else "显示机床与喷嘴")
-        self.play_btn.setText("⏸" if self._play_timer.isActive() else "▶")
+        self.play_btn.setText("||" if self._play_timer.isActive() else "▶")
         from .step5_repair_panel import apply_step5_button_copy
 
         apply_step5_button_copy(self, is_en)
@@ -736,22 +734,9 @@ class Step5SimulationPage(QWidget):
         )
         if not chosen:
             return
-        path = Path(chosen)
-        preview = load_gcode(path)
-        self._handoff_sig = ("imported", str(path.resolve()))
-        self._handoff_model_id = id(self._model) if self._model is not None else 0
-        self.load_simulation_input(
-            preview=preview,
-            model=self._model,
-            source_label=path.name,
-            gcode_path=path,
-            machine_profile=self._machine_profile,
-            nozzle_profile=self._nozzle_profile,
-            auto_run=True,
-            auto_play=True,
-            hardware_config=self._hardware_config,
-            gcode_text=path.read_text(encoding="utf-8", errors="replace"),
-        )
+        from .step5_repair_panel import run_step5_gcode_import_async
+
+        run_step5_gcode_import_async(self, Path(chosen))
 
     def start_simulation(self) -> None:
         if self._preview is None:
@@ -807,11 +792,8 @@ class Step5SimulationPage(QWidget):
     def _on_sim_finished(self, report: QuickSimReport | None, error: str | None) -> None:
         self._worker = None
         self.run_sim_btn.setEnabled(self._preview is not None)
-        is_en = self._language == "en"
         if error == "cancelled":
-            self.sim_status_bar.finish_error(
-                "Simulation cancelled." if is_en else "已取消仿真检查。"
-            )
+            self.sim_status_bar.finish_error("Simulation cancelled.")
             return
         if error is not None or report is None:
             self.sim_status_bar.finish_error(str(error or "Simulation failed"))
@@ -822,9 +804,15 @@ class Step5SimulationPage(QWidget):
         self._populate_issue_list(report)
         if hasattr(self, "advisor_card"):
             from ..simulation.path_advisor import diagnose_path_prescriptions
-            self.advisor_card.set_prescriptions(diagnose_path_prescriptions(
+            prescriptions = diagnose_path_prescriptions(
                 report, machine_profile=self._machine_profile,
-                nozzle_profile=self._nozzle_profile, architecture=self._architecture))
+                nozzle_profile=self._nozzle_profile, architecture=self._architecture)
+            self.advisor_card.set_prescriptions(prescriptions)
+            if prescriptions and hasattr(self, "main_splitter"):
+                total_w = max(960, self.main_splitter.width())
+                w0 = max(275, min(360, self.main_splitter.sizes()[0] or 300))
+                w1 = 310
+                self.main_splitter.setSizes([w0, w1, max(320, total_w - w0 - w1)])
         self.repair_card.sync_state(self._preview, report, self._machine_profile, self._architecture, has_repaired=self._is_repaired)
         self._apply_step(self.step_slider.value())
 
@@ -881,7 +869,7 @@ class Step5SimulationPage(QWidget):
             return
         self._play_accum = 0.0
         self._play_timer.start()
-        self.play_btn.setText("⏸")
+        self.play_btn.setText("||")
 
     def toggle_playback(self) -> None:
         if self._step_count <= 1:
@@ -924,18 +912,18 @@ class Step5SimulationPage(QWidget):
         self._apply_step(value)
 
     def _apply_step(self, step_idx: int) -> None:
-        from .step5_repair_panel import apply_viewer_step_growth
+        from .step5_repair_panel import apply_viewer_step_growth, extract_step_b_deg
 
         if self._preview is None or self._step_count <= 0:
             self.step_readout.setText("0 / 0")
             return
         try:
             idx = max(0, min(self._step_count - 1, int(step_idx)))
-            tcp, a_deg, c_deg, layer, role = _extract_step_pose(
-                self._preview, idx, getattr(self, "_architecture", "corexy_ac")
-            )
+            arch = getattr(self, "_architecture", "corexy_ac")
+            tcp, a_deg, c_deg, layer, role = _extract_step_pose(self._preview, idx, arch)
+            b_deg = extract_step_b_deg(self._preview, idx, arch)
             alert = self._report is not None and idx in self._report.alert_steps
-            self.viewer._prusa.machine.set_pose(tcp, a_deg, c_deg, alert=alert)
+            self.viewer._prusa.machine.set_pose(tcp, a_deg, c_deg, b_deg=b_deg, alert=alert)
             apply_viewer_step_growth(
                 self.viewer, self._preview, idx, self._step_count,
                 progressive=self.progressive_check.isChecked(),

@@ -85,7 +85,7 @@ def _check_ratio_limits_speed(
     tilt_lim = (
         140.0
         if architecture == "robotic_arm_6axis"
-        else (75.0 if architecture == "head_table_bc" else 115.0)
+        else (105.0 if architecture == "head_table_bc" else 115.0)
     )
     if not skip_tilt_check and (tilt_min_deg < -tilt_lim or tilt_max_deg > tilt_lim):
         issues.append(

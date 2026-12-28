@@ -68,9 +68,13 @@ def _i3_end_plates(
 ) -> None:
     y_ext, bz = lay.half_y + 20.0, lay.base_z
     plate_w = (rail_x + 20.0) * 2.0
+    plate_bot = bz - 4.0
+    plate_top = max(bz + 22.0, rod_z + 10.0)
+    plate_h = plate_top - plate_bot
+    plate_zc = 0.5 * (plate_bot + plate_top)
     for sy in (-y_ext - 4.0, y_ext + 4.0):
         append_chamfered_box(
-            fr, (0.0, sy, bz + 9.0), (plate_w, 8.0, 26.0), MAT_ALU_BLACK, chamfer=2.0
+            fr, (0.0, sy, plate_zc), (plate_w, 8.0, plate_h), MAT_ALU_BLACK, chamfer=2.0
         )
         for px in (-rod_x * 0.65, rod_x * 0.65):
             append_box_mat(
@@ -287,8 +291,14 @@ def _i3_z_stage(lay: MachineLayout, rod_x: float, rod_z: float, belt_z: float) -
     append_chamfered_box(
         zs, (0.0, 0.0, lay.stage_top_z - 3.5), (deck_w, deck_d, 6.0), MAT_ALU_BLACK, chamfer=1.2
     )
+    clamp_bot = belt_z - 3.0
+    clamp_top = lay.stage_top_z - 3.5
     append_chamfered_box(
-        zs, (0.0, 0.0, belt_z + 3.5), (16.0, 18.0, 12.0), MAT_TEAL_ANODIZED, chamfer=0.8
+        zs,
+        (0.0, 0.0, 0.5 * (clamp_bot + clamp_top)),
+        (16.0, 18.0, max(12.0, clamp_top - clamp_bot)),
+        MAT_TEAL_ANODIZED,
+        chamfer=0.8,
     )
     for sx in (-rod_x, rod_x):
         for sy in (-24.0, 24.0):
@@ -426,6 +436,7 @@ def build_i3_ac_rig(
     return {
         "frame": pack_parts(fr),
         "gantry": _i3_x_gantry(lay, z_lead_x, z_rod_x, mount_z),
+        "x_carriage": _empty_mesh(),
         "z_stage": _i3_z_stage(lay, rod_x, rod_z, belt_z),
         "a_cradle": build_ac_u_cradle(lay),
         "c_table": build_rotary_chuck_table(lay),

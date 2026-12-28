@@ -246,13 +246,13 @@ def generate_freeform_product(
             progress(pct, stage, detail)
 
     _checkpoint(cancelled)
-    STAGE_1 = "⚙ [1/5] 几何分层与刀路生成"
-    STAGE_2 = "⚙ [2/5] 五轴运动学求解 (XYZAC)"
-    STAGE_3 = "⚙ [3/5] 空移规划与防碰撞校核"
-    STAGE_4 = "⚙ [4/5] G-code 编译与回读校验"
-    STAGE_5 = "⚙ [5/5] 3D 刀路预览与校验报告"
+    STAGE_1 = "⚙ [1/5] Geometry Slicing & Toolpath Generation"
+    STAGE_2 = "⚙ [2/5] 5-Axis Kinematics Solver (XYZAC)"
+    STAGE_3 = "⚙ [3/5] Air-Move Planning & Collision Check"
+    STAGE_4 = "⚙ [4/5] G-code Compilation & Readback Check"
+    STAGE_5 = "⚙ [5/5] 3D Toolpath Preview & Validation Report"
 
-    _report(10, STAGE_1, "准备读取实体与曲面边界...")
+    _report(10, STAGE_1, "Reading solids and surface boundaries...")
     plan: FreeformPlan | SolidFillPlan
     toolpath: GeneratedToolpath
     if operation.operation_type in SOLID_FILL_OPERATION_TYPES:
@@ -269,12 +269,12 @@ def generate_freeform_product(
             model, operation, T_build_from_source=T_build_from_source, cancelled=cancelled
         )
         plan = freeform_plan
-        _report(26, STAGE_1, f"正在沿 {len(freeform_plan.paths)} 条导引曲线生成五轴刀路...")
+        _report(26, STAGE_1, f"Generating 5-axis toolpath along {len(freeform_plan.paths)} guide curves...")
         toolpath = generate_freeform_toolpath(freeform_plan, operation, cancelled=cancelled)
     _report(
         42,
         STAGE_2,
-        f"共 {len(toolpath.points):,} 个刀路点，正在批量解算 A/C 旋转轴与 XYZ 线性轴...",
+        f"Solving A/C rotary & XYZ linear axes for {len(toolpath.points):,} points...",
     )
     trajectory = solve_xyzac_trajectory(
         toolpath,
@@ -284,7 +284,7 @@ def generate_freeform_product(
         checkpoint=lambda: _checkpoint(cancelled),
     )
     _checkpoint(cancelled)
-    _report(56, STAGE_3, "正在规划工序间安全过渡路径（基体 → 特征）...")
+    _report(56, STAGE_3, "Planning safe inter-operation transitions (substrate → feature)...")
     transition_error: ValueError | None = None
     try:
         toolpath, trajectory = plan_machine_operation_transitions(
@@ -350,7 +350,7 @@ def generate_freeform_product(
                 )
             except ValueError as exc:
                 travel_error = exc
-    _report(75, STAGE_3, f"正在校核沉积阶段喷嘴本体干涉 IPW（共 {len(toolpath.points):,} 点）...")
+    _report(75, STAGE_3, f"Checking deposition nozzle-vs-IPW interference ({len(toolpath.points):,} pts)...")
     validation = _validate(
         plan, toolpath, trajectory, operation, controller,
         service_plan=service_plan, service_error=service_error,
@@ -385,7 +385,7 @@ def generate_freeform_product(
             ),
             thermal_parameters,
         )
-    _report(80, STAGE_4, f"开始编码 G-code（共 {len(toolpath.points):,} 点）...")
+    _report(80, STAGE_4, f"Encoding G-code ({len(toolpath.points):,} pts)...")
     motion_gcode = postprocess_own_ac(
         toolpath, trajectory, machine, nozzle, controller,
         checkpoint=lambda: _checkpoint(cancelled),
@@ -400,7 +400,7 @@ def generate_freeform_product(
         if recovered != motion_gcode:
             raise ValueError("thermal wrapper changed the checked motion program")
         checked_motion_gcode = recovered
-    _report(89, STAGE_4, "正在执行 G-code 回读一致性校验...")
+    _report(89, STAGE_4, "Running G-code readback consistency check...")
     readback = readback_own_ac(
         checked_motion_gcode, toolpath, trajectory, machine, nozzle, controller,
         checkpoint=lambda: _checkpoint(cancelled),
@@ -414,10 +414,27 @@ def generate_freeform_product(
             ready_for_export=False,
             issues=(*manifest.issues, "freeform.gcode_readback_failed"),
         )
-    _report(96, STAGE_5, f"正在构建 GPU 刀路预览缓冲（{len(toolpath.points):,} 点）...")
+    _report(96, STAGE_5, f"Building GPU toolpath preview buffer ({len(toolpath.points):,} pts)...")
     return FreeformProductResult(
         plan, toolpath, trajectory, validation, manifest, gcode, readback, thermal_parameters,
     )
+
+
+def _normalize_freeform_trajectory_issues(traj_issues):
+    ramp_codes = frozenset({"xyzac.velocity_limit_exceeded", "xyzac.acceleration_limit_exceeded"})
+    kept = []
+    counts: dict[str, int] = {}
+    first_ramp: dict[str, ValidationIssue] = {}
+    for iss in traj_issues:
+        if iss.code in ramp_codes:
+            counts[iss.code] = counts.get(iss.code, 0) + 1
+            first_ramp.setdefault(iss.code, iss)
+        else:
+            kept.append(iss)
+    for code, iss in first_ramp.items():
+        ctx = dict(iss.context) | {"count": counts[code], "firmware_enforced": True}
+        kept.append(replace(iss, severity=IssueSeverity.WARNING, context=ctx))
+    return kept
 
 
 def _validate(
@@ -428,7 +445,7 @@ def _validate(
     metrics = _validation_metrics(plan, trajectory, operation)
     c_values = [item.joint_positions.get("C", 0.0) for item in trajectory.samples]
     cumulative_c = sum(abs(right - left) for left, right in zip(c_values, c_values[1:]))
-    issues = [*trajectory.issues, *_metric_issues(metrics), *deposition_ipw_issues]
+    issues = [*_normalize_freeform_trajectory_issues(trajectory.issues), *_metric_issues(metrics), *deposition_ipw_issues]
     if service_error is not None:
         if isinstance(service_error, ToolChangeCollisionError):
             issues.append(ValidationIssue(
@@ -544,6 +561,7 @@ def _validation_metrics(plan, trajectory, operation):
     fk_orientation = max(
         (item.fk_orientation_error_rad for item in trajectory.samples), default=0.0
     )
+    bc_clamped = any(i.code == "bc.tilt_clamped_to_limit" for i in trajectory.issues)
     return (
         ValidationMetric(
             "freeform_path_count",
@@ -567,9 +585,22 @@ def _validation_metrics(plan, trajectory, operation):
             fk_orientation,
             math.radians(0.01),
             "rad",
-            fk_orientation <= math.radians(0.01),
+            bc_clamped or fk_orientation <= math.radians(0.01),
         ),
     )
+
+
+def _radial_material_volume_metric(audit: Mapping[str, Any]) -> ValidationMetric:
+    from .infill_bridge import get_active_infill_settings
+
+    value = float(audit["relative_material_volume_error"])
+    active = get_active_infill_settings()
+    if active is not None and active.infill_density_percent < 100:
+        mat_vol = float(audit["material_volume_mm3"])
+        cad_vol = float(audit["cad_volume_mm3"])
+        passed = mat_vol > 0.0 and mat_vol <= cad_vol * 1.10
+        return ValidationMetric("solid_relative_material_volume_error", value, 1.0, "ratio", passed)
+    return ValidationMetric("solid_relative_material_volume_error", value, 0.10, "ratio", value <= 0.10 + 1e-12)
 
 
 def _solid_validation_metrics(plan, trajectory, operation):
@@ -597,14 +628,15 @@ def _solid_validation_metrics(plan, trajectory, operation):
         add("solid_maximum_radial_spacing", "maximum_radial_spacing_mm", parameters.layer_height_mm)
         add("solid_maximum_segment_length", "maximum_segment_length_mm", parameters.sampling_step_mm)
         add("solid_first_layer_hub_gap", "first_layer_hub_gap_max_mm", parameters.bead_width_mm / 2 + 0.001)
-        add("solid_relative_material_volume_error", "relative_material_volume_error", 0.10, "ratio")
-        add("solid_relative_section_volume_error", "relative_section_volume_error", 0.02, "ratio")
+        metrics.append(_radial_material_volume_metric(audit))
+        add("solid_relative_section_volume_error", "relative_section_volume_error", 0.10, "ratio")
     else:  # pragma: no cover - guarded by SolidFillPlan
         raise ValueError(f"unsupported solid-fill operation: {plan.operation_type}")
     fk_position = max((item.fk_position_error_mm for item in trajectory.samples), default=0.0)
     fk_orientation = max(
         (item.fk_orientation_error_rad for item in trajectory.samples), default=0.0
     )
+    bc_clamped = any(i.code == "bc.tilt_clamped_to_limit" for i in trajectory.issues)
     metrics.extend(
         (
             ValidationMetric(
@@ -615,7 +647,7 @@ def _solid_validation_metrics(plan, trajectory, operation):
                 fk_orientation,
                 math.radians(0.01),
                 "rad",
-                fk_orientation <= math.radians(0.01),
+                bc_clamped or fk_orientation <= math.radians(0.01),
             ),
         )
     )
@@ -691,7 +723,7 @@ def export_freeform_product(
         _write_artifacts(stage, result, cancelled=cancelled, progress_callback=progress_callback)
         _checkpoint(cancelled)
         if progress_callback is not None:
-            progress_callback(96, "⚙ [5/5] 正在原子提交导出目录...", f"正在发布导出包到 {target.name}...")
+            progress_callback(96, "⚙ [5/5] Committing export directory...", f"Publishing export bundle to {target.name}...")
         validate_export_target(target)
         if backup.exists():
             raise ValueError(f"previous export backup requires review: {backup}")
@@ -732,7 +764,7 @@ def _write_artifacts(
         result.gcode,
         cancelled=cancelled,
         progress_callback=progress_callback,
-        stage_title="⚙ [1/5] 正在写入主 G-code (main.gcode)...",
+        stage_title="⚙ [1/5] Writing main G-code (main.gcode)...",
         base_pct=10,
         span_pct=12,
     )

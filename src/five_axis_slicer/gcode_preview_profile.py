@@ -1,18 +1,41 @@
-"""Recognize explicit supported controller declarations in imported NC."""
+"""Recognize explicit supported controller and hardware declarations in imported NC."""
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
+
+_ROTARY_AXES_RE = re.compile(r"([A-Z])\(([+-]?\d+(?:\.\d+)?)\)")
+
+
+@dataclass(frozen=True, slots=True)
+class GCodeHeaderMetadata:
+    """Hardware, firmware, and kinematics declarations parsed from G-code header comments."""
+
+    architecture: str | None = None
+    firmware_dialect: str | None = None
+    machine_profile_id: str | None = None
+    tool_length_mm: float | None = None
+    pivot_arm_mm: float | None = None
+    rotary_word_1: str | None = None
+    rotary_sign_1: float | None = None
+    rotary_word_2: str | None = None
+    rotary_sign_2: float | None = None
+
 
 def _bundled_controller_setup(source_path: Path) -> tuple[str | None, float]:
     """Recognize explicit machine/architecture declarations in imported NC headers."""
 
     from .manufacturing.own_printer import OWN_AC_ID
     from .manufacturing.preview_kinematics import OWN_AC_PREVIEW_SEMANTICS
+    from .manufacturing.preview_multi_arch import MULTI_ARCH_KEYS
 
     profile_id, machine_id, axis_map, tool_length, arch = _read_header(source_path)
-    if arch in {"corexy_ac", "i3_ac", "head_table_bc", "robotic_arm_6axis"}:
+    if arch in MULTI_ARCH_KEYS:
         eff_len = 12.5 if tool_length is None else tool_length
         return f"arch.{arch}.v1", eff_len
     if profile_id is None and machine_id == OWN_AC_ID:
@@ -27,6 +50,7 @@ def _bundled_controller_setup(source_path: Path) -> tuple[str | None, float]:
         return None, 0.0
     return OWN_AC_PREVIEW_SEMANTICS, tool_length
 
+
 def _parse_json_field(raw: bytes, key: str | None = None) -> tuple[bool, Any]:
     try:
         data = json.loads(raw)
@@ -35,6 +59,24 @@ def _parse_json_field(raw: bytes, key: str | None = None) -> tuple[bool, Any]:
     if key is None:
         return True, data
     return True, (data.get(key) if isinstance(data, dict) else None)
+
+
+def _parse_float_comment(raw: bytes) -> float | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if (math.isfinite(value) and value >= 0.0) else None
+
+
+def _apply_rotary_axes_line(text: str, state: dict[str, Any]) -> None:
+    matches = _ROTARY_AXES_RE.findall(text.upper())
+    if len(matches) >= 1:
+        state["rotary_word_1"] = matches[0][0]
+        state["rotary_sign_1"] = float(matches[0][1])
+    if len(matches) >= 2:
+        state["rotary_word_2"] = matches[1][0]
+        state["rotary_sign_2"] = float(matches[1][1])
 
 
 def _apply_header_line(line: bytes, state: dict[str, Any]) -> bool:
@@ -51,31 +93,76 @@ def _apply_header_line(line: bytes, state: dict[str, Any]) -> bool:
                 state[field] = val
             return True
     if line.startswith(b"; TOOL_LENGTH_MM "):
-        try:
-            value = float(line[17:])
-            if math.isfinite(value) and value >= 0.0:
-                state["tool_length"] = value
-        except ValueError:
-            pass
+        val = _parse_float_comment(line[17:])
+        if val is not None:
+            state["tool_length"] = val
+    elif line.startswith(b"; PIVOT_ARM_MM "):
+        val = _parse_float_comment(line[15:])
+        if val is not None:
+            state["pivot_arm"] = val
     elif line.startswith(b"; MACHINE_ARCHITECTURE "):
         text = line[23:].decode("utf-8", errors="ignore").strip().lower()
         if text:
             state["arch"] = text
+    elif line.startswith(b"; FIRMWARE_DIALECT "):
+        text = line[19:].decode("utf-8", errors="ignore").strip().lower()
+        if text:
+            state["firmware_dialect"] = text
+    elif line.startswith(b"; ROTARY_AXES "):
+        _apply_rotary_axes_line(line[14:].decode("utf-8", errors="ignore"), state)
     return True
 
 
-def _read_header(source_path: Path):
-    state: dict[str, Any] = {
-        "profile_id": None, "machine_id": None, "axis_map": None,
-        "tool_length": None, "arch": None,
+def _empty_header_state() -> dict[str, Any]:
+    return {
+        "profile_id": None,
+        "machine_id": None,
+        "axis_map": None,
+        "tool_length": None,
+        "pivot_arm": None,
+        "arch": None,
+        "firmware_dialect": None,
+        "rotary_word_1": None,
+        "rotary_sign_1": None,
+        "rotary_word_2": None,
+        "rotary_sign_2": None,
     }
+
+
+def _read_header_state(source_path: Path) -> dict[str, Any]:
+    state = _empty_header_state()
     with source_path.open("rb") as stream:
         for line in stream.read(32768).splitlines():
             if not _apply_header_line(line, state):
-                return None, None, None, None, None
+                return _empty_header_state()
+    return state
+
+
+def _read_header(source_path: Path):
+    state = _read_header_state(source_path)
     return (
         state["profile_id"], state["machine_id"], state["axis_map"],
         state["tool_length"], state["arch"],
+    )
+
+
+def read_gcode_header_metadata(source_path: Path) -> GCodeHeaderMetadata:
+    """Read structured machine, nozzle, rotary, and firmware declarations from G-code header."""
+    try:
+        state = _read_header_state(source_path)
+    except OSError:
+        return GCodeHeaderMetadata()
+    mach_id = state["profile_id"] or state["machine_id"]
+    return GCodeHeaderMetadata(
+        architecture=state["arch"],
+        firmware_dialect=state["firmware_dialect"],
+        machine_profile_id=str(mach_id).strip() if mach_id else None,
+        tool_length_mm=state["tool_length"],
+        pivot_arm_mm=state["pivot_arm"],
+        rotary_word_1=state["rotary_word_1"],
+        rotary_sign_1=state["rotary_sign_1"],
+        rotary_word_2=state["rotary_word_2"],
+        rotary_sign_2=state["rotary_sign_2"],
     )
 
 

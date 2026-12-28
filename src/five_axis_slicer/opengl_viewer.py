@@ -990,14 +990,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         model_mvp = scene_mvp @ self._prusa.workpiece_matrix() @ self._model_transform
         self._set_shader_mvp(scene_mvp)
         line_scale = max(
-            0.5,
-            min(
-                4.0,
-                min(
-                    width / max(1, self.width()),
-                    height / max(1, self.height()),
-                ),
-            ),
+            0.5, min(4.0, width / max(1, self.width()), height / max(1, self.height()))
         )
 
         draw_count = self._draw_buffer("build_surface_fill", line_width=1.0, depth_bias=-0.0002)
@@ -1027,11 +1020,16 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
                 )
             self._set_shader_mvp(scene_mvp)
         draw_count += draw_viewer_path_layer(self, scene_mvp, line_scale)
-        draw_count += self._draw_buffer("pose", line_width=1.3 * line_scale, depth_bias=0.0008)
-        draw_count += self._draw_buffer("current", line_width=4.5 * line_scale, depth_bias=0.0010)
+        b_pose, b_cur, b_ep = (
+            (0.00002, 0.00004, 0.00004)
+            if self._prusa.machine.enabled
+            else (0.00012, 0.00016, 0.00018)
+        )
+        draw_count += self._draw_buffer("pose", line_width=1.3 * line_scale, depth_bias=b_pose)
+        draw_count += self._draw_buffer("current", line_width=4.5 * line_scale, depth_bias=b_cur)
         if self._start_end_visible:
-            draw_count += self._draw_buffer("start", line_width=3.2 * line_scale, depth_bias=0.0012)
-            draw_count += self._draw_buffer("end", line_width=3.2 * line_scale, depth_bias=0.0012)
+            draw_count += self._draw_buffer("start", line_width=3.2 * line_scale, depth_bias=b_ep)
+            draw_count += self._draw_buffer("end", line_width=3.2 * line_scale, depth_bias=b_ep)
         draw_count += self._draw_buffer(
             "coordinate_frames", line_width=2.4 * line_scale, depth_bias=0.0014
         )
@@ -1851,7 +1849,8 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         height = self.height() if height is None else int(height)
         aspect = max(width, 1) / max(height, 1)
         clip_r = max(self._radius, self._prusa.machine.bounding_radius())
-        near, far = max(0.5, self._distance - clip_r * 1.8), self._distance + clip_r * 2.6 + 20.0
+        near = max(0.5, self._distance * 0.02, self._distance - clip_r * 1.8)
+        far = max(near + 20.0, self._distance + clip_r * 2.6 + 20.0)
         return _perspective(math.radians(45.0), aspect, near, far)
 
     def close(self) -> bool:  # noqa: D102 - Qt API

@@ -44,6 +44,43 @@ def _face_radial_dist(face: Any, cx: float, cy: float) -> float:
     return math.hypot(c[0] - cx, c[1] - cy)
 
 
+def _face_radial_bounds(model: Any, face: Any, cx: float, cy: float) -> tuple[float, float]:
+    face_shapes = getattr(model, "face_shapes", None)
+    shape = face_shapes.get(face.face_id) if isinstance(face_shapes, dict) else None
+    if shape is None:
+        d = _face_radial_dist(face, cx, cy)
+        return d, d
+    try:
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepTools import BRepTools
+
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(shape)
+        surf = BRep_Tool.Surface_s(shape)
+        r_min, r_max = math.inf, -math.inf
+        steps = 8
+        for i in range(steps + 1):
+            u = u0 + (u1 - u0) * i / steps
+            for j in range(steps + 1):
+                v = v0 + (v1 - v0) * j / steps
+                pt = surf.Value(u, v)
+                r = math.hypot(pt.X() - cx, pt.Y() - cy)
+                r_min = min(r_min, r)
+                r_max = max(r_max, r)
+        if math.isfinite(r_min) and math.isfinite(r_max):
+            return r_min, r_max
+    except Exception:  # noqa: BLE001 - fall back to centroid on non-OCCT stubs
+        pass
+    d = _face_radial_dist(face, cx, cy)
+    return d, d
+
+
+def _select_blade_face_pair(model: Any, bfaces: list[Any], cx: float, cy: float) -> tuple[Any, Any]:
+    ranges = {f.face_id: _face_radial_bounds(model, f, cx, cy) for f in bfaces}
+    root_face = min(bfaces, key=lambda f: (ranges[f.face_id][1], ranges[f.face_id][0]))
+    outer_face = max(bfaces, key=lambda f: (ranges[f.face_id][0], ranges[f.face_id][1]))
+    return root_face, outer_face
+
+
 def detect_hub_and_blades_payload(
     model: Any,
     *,
@@ -85,8 +122,7 @@ def detect_hub_and_blades_payload(
         bfaces = faces_by_body.get(blade.body_id, [])
         if len(bfaces) < 2:
             continue
-        root_face = min(bfaces, key=lambda f: _face_radial_dist(f, cx, cy))
-        outer_face = max(bfaces, key=lambda f: _face_radial_dist(f, cx, cy))
+        root_face, outer_face = _select_blade_face_pair(model, bfaces, cx, cy)
         blade_entries.append(
             {
                 "body_id": blade.body_id,

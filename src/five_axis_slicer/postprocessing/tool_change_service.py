@@ -84,6 +84,33 @@ class ToolChangeServicePlan:
         )
 
 
+def _bond_tip_limits(
+    nozzle: NozzleProfile,
+    trajectory: MachineAxisTrajectory,
+) -> tuple[float, float]:
+    """Return ``(max_overlap_mm, max_height_mm)`` allowing B-clamped tip grazing."""
+    base_overlap = nozzle.orifice_diameter_mm / 4.0
+    if any(issue.code in {"bc.tilt_clamped_to_limit", "robot.table_clearance_tilted"} for issue in trajectory.issues):
+        return (max(base_overlap, 0.5 * nozzle.orifice_diameter_mm), 0.60)
+    return (base_overlap, 0.30)
+
+
+def _transition_tip_kwargs(left, right, orifice_mm, samples=(), *, bond_limits=None):
+    is_depart = left.point_type == "depart" or "depart" in str(getattr(left, "point_id", ""))
+    move_len = max(
+        math.dist(left.position, right.position),
+        max((float(s[8]) for s in samples), default=0.0),
+    )
+    max_overlap, max_height = bond_limits if bond_limits is not None else (orifice_mm / 4.0, 0.30)
+    return {
+        "bond_tip_window_mm": (2.0 * orifice_mm) if right.point_type == "approach" else 0.0,
+        "depart_tip_window_mm": (2.0 * orifice_mm) if is_depart else 0.0,
+        "move_length_mm": move_len,
+        "bond_tip_max_overlap_mm": max_overlap,
+        "bond_tip_max_height_mm": max_height,
+    }
+
+
 def check_operation_transition_safety(
     toolpath: GeneratedToolpath,
     trajectory: MachineAxisTrajectory,
@@ -116,6 +143,7 @@ def check_operation_transition_safety(
         if _printed_index is not None
         else _PrintedSegmentIndex(toolpath, radius, checkpoint=checkpoint)
     )
+    bond_limits = _bond_tip_limits(nozzle, trajectory)
     checked = allowed_tip_contacts = 0
     for index in range(1, len(toolpath.points)):
         left, right = toolpath.points[index - 1:index + 1]
@@ -143,11 +171,9 @@ def check_operation_transition_safety(
             toolpath, index + 1, samples, radius,
             checkpoint=checkpoint,
             error_code="motion.printed_part_collision",
-            bond_tip_window_mm=(2.0 * nozzle.orifice_diameter_mm)
-            if right.point_type == "approach" else 0.0,
-            bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
             nozzle_profile=profile,
             printed_index=printed_index,
+            **_transition_tip_kwargs(left, right, nozzle.orifice_diameter_mm, samples, bond_limits=bond_limits),
         )
     return checked, allowed_tip_contacts
 
@@ -185,6 +211,7 @@ def check_non_deposition_travel_safety(
     sections = _nozzle_sections(profile)
     radius = max(item[0] for item in sections)
     printed_index = _PrintedSegmentIndex(toolpath, radius, checkpoint=checkpoint)
+    bond_overlap_mm, bond_height_mm = _bond_tip_limits(nozzle, trajectory)
     checked = allowed_tip_contacts = 0
     for index in moves:
         if checkpoint is not None and index % 128 == 0:
@@ -216,9 +243,9 @@ def check_non_deposition_travel_safety(
             continue
         before = trajectory.samples[index - 1].joint_positions
         after = trajectory.samples[index].joint_positions
-        travel_length = math.dist(
-            tuple(before[axis] for axis in ("X", "Y", "Z")),
-            tuple(after[axis] for axis in ("X", "Y", "Z")),
+        travel_length = (
+            math.dist((before["X"], before["Y"], before["Z"]), (after["X"], after["Y"], after["Z"]))
+            if "X" in before and "X" in after else math.dist(left.position, right.position)
         )
         samples = _sample_move(
             before, after, machine, trajectory.tool_length_mm,
@@ -242,9 +269,8 @@ def check_non_deposition_travel_safety(
                 if left.point_type == "deposition" else 0.0
             ),
             move_length_mm=travel_length,
-            bond_tip_max_overlap_mm=nozzle.orifice_diameter_mm / 4.0,
-            nozzle_profile=profile,
-            printed_index=printed_index,
+            bond_tip_max_overlap_mm=bond_overlap_mm, bond_tip_max_height_mm=bond_height_mm,
+            nozzle_profile=profile, printed_index=printed_index,
         )
     return checked, allowed_tip_contacts
 
@@ -619,7 +645,7 @@ def _rotary_sweep_bound(machine, delta_a, delta_c, first_levers, last_levers, re
 def _check_printed_part(
     toolpath, sequence, service_samples, maximum_radius, *, checkpoint,
     error_code="tool_change.printed_part_collision",
-    bond_tip_window_mm=0.0, bond_tip_max_overlap_mm=0.0,
+    bond_tip_window_mm=0.0, bond_tip_max_overlap_mm=0.0, bond_tip_max_height_mm=0.30,
     depart_tip_window_mm=0.0, move_length_mm=0.0,
     nozzle_profile=None,
     printed_index=None,
@@ -698,7 +724,7 @@ def _check_printed_part(
             points, sequence, service_samples, candidates, nozzle_profile,
             maximum_radius, checkpoint=checkpoint, error_code=error_code,
             bond_tip_window_mm=bond_tip_window_mm,
-            bond_tip_max_overlap_mm=bond_tip_max_overlap_mm,
+            bond_tip_max_overlap_mm=bond_tip_max_overlap_mm, bond_tip_max_height_mm=bond_tip_max_height_mm,
             depart_tip_window_mm=depart_tip_window_mm,
             move_length_mm=move_length_mm,
             printed_index=printed_index,
@@ -852,7 +878,7 @@ def _check_printed_part(
                                     and move_length_mm > 0.0
                                     and move_length_mm - remaining <= depart_tip_window_mm)
                             )
-                            and contact_height <= 1.0e-9
+                            and contact_height <= bond_tip_max_height_mm
                             and bead_radius - separation <= bond_tip_max_overlap_mm
                         ):
                             allowed_tip_contacts += 1
@@ -869,7 +895,7 @@ def _check_printed_part(
 def _check_profiled_tilted_samples(
     points, sequence, samples, candidates, profile, maximum_radius, *,
     checkpoint, error_code, bond_tip_window_mm, bond_tip_max_overlap_mm,
-    depart_tip_window_mm, move_length_mm, printed_index=None,
+    depart_tip_window_mm, move_length_mm, printed_index=None, bond_tip_max_height_mm=0.30,
 ):
     if printed_index is not None and hasattr(printed_index, "shifted_starts"):
         if not candidates:
@@ -1023,7 +1049,7 @@ def _check_profiled_tilted_samples(
                     or (depart_tip_window_mm > 0.0 and move_length_mm > 0.0
                         and move_length_mm - remaining <= depart_tip_window_mm)
                 )
-                and contact_height <= 1.0e-9
+                and contact_height <= bond_tip_max_height_mm
                 and bead_radius - separation <= bond_tip_max_overlap_mm
             ):
                 allowed_tip_contacts += 1

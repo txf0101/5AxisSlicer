@@ -146,3 +146,154 @@ def test_glossary_gifs_concise_copy_and_all_8_locale_translations() -> None:
         for code in _JSON_LOCALES:
             tr_desc = translate_en_text(entry.desc_en, code)
             assert tr_desc != entry.desc_en, f"Missing {code} desc for: {entry.desc_en}"
+
+
+def test_progress_hud_and_templates_all_10_locales() -> None:
+    from five_axis_slicer.i18n_catalog import load_locale_table
+    from five_axis_slicer.ux.progress_i18n import (
+        PROGRESS_DYNAMIC_SPECS,
+        PROGRESS_STATIC_MAP,
+        localize_progress_text,
+    )
+    from five_axis_slicer.ux.slice_progress_hud import SliceProgressHUD
+
+    _qapp()
+    for code in _JSON_LOCALES:
+        table = load_locale_table(code)
+        for en_key in PROGRESS_STATIC_MAP:
+            assert en_key in table, f"Missing static key in {code}: {en_key}"
+            assert table[en_key] != en_key, f"Untranslated static key in {code}: {en_key}"
+        for en_tpl, fields in PROGRESS_DYNAMIC_SPECS:
+            assert en_tpl in table, f"Missing dynamic key in {code}: {en_tpl}"
+            assert table[en_tpl] != en_tpl, f"Untranslated dynamic key in {code}: {en_tpl}"
+            sample = {f: f"<{f}>" for f in fields}
+            rendered = table[en_tpl].format(**sample)
+            for f in fields:
+                assert f"<{f}>" in rendered, f"Placeholder {{{f}}} broken in {code}: {en_tpl}"
+
+    samples = [
+        ("⚙ [1/5] Geometry Slicing & Toolpath Generation", "Blade body_001 (1/3): computing 331 layer walls & infill..."),
+        ("⚙ [1/5] 几何分层与刀路生成", "叶片 body_001 (1/3)：正在计算 331 层内外壁与填充..."),
+        ("⚙ [2/5] 5-Axis Kinematics Solver (XYZAC)", "Solving A/C rotary & XYZ linear axes for 12,345 points..."),
+        ("⚙ [3/5] Air-Move Planning & Collision Check", "Air-move collision check: 120 / 480 segments (L12)"),
+        ("⚙ [4/5] G-code Compilation & Readback Check", "Encoding G-code: 1,000 / 2,000 pts"),
+        ("⚙ [5/5] 3D Toolpath Preview & Validation Report", "Building GPU toolpath preview buffer (2,000 pts)..."),
+        ("⚙ [1/5] Writing main G-code (main.gcode)...", "Writing main.gcode: 1.2 / 4.5 MB..."),
+        ("⚙ [2/5] Streaming toolpath data (toolpath.json)...", "Streaming toolpath.json: 25,000 / 50,000 pts..."),
+        ("⚙ [3/5] Streaming preview data (preview.json)...", "Streaming preview.json: 25,000 / 50,000 segs..."),
+        ("⚙ [4/5] Writing machine axis table (machine_axes.csv)...", "Writing machine_axes.csv: 25,000 / 50,000 rows..."),
+        ("⚙ [5/5] Committing export directory...", "Publishing export bundle to fan_5axis_export..."),
+    ]
+
+    hud = SliceProgressHUD()
+    try:
+        for code, _name in SUPPORTED_LANGUAGES:
+            hud.set_language(code)
+            hud.start_slicing("Freeform")
+            if code in _NON_CJK_LOCALES:
+                assert _collect_cjk_leaks(hud) == [], f"CJK leak start_slicing({code})"
+            for stage, detail in samples:
+                hud.set_real_progress(13, stage, detail)
+                st_txt = hud.stage_label.text()
+                dt_txt = hud.detail_label.text()
+                if code in _NON_CJK_LOCALES:
+                    assert not _CJK_RE.search(st_txt), f"CJK leak stage ({code}): {st_txt}"
+                    assert not _CJK_RE.search(dt_txt), f"CJK leak detail ({code}): {dt_txt}"
+                if code in _JSON_LOCALES:
+                    assert st_txt != localize_progress_text(stage, "en"), f"EN fallback ({code}): {stage}"
+            for tick in (15, 60, 140):
+                hud._has_real_progress = False
+                hud._running = True
+                hud._stage_tick = tick - 1
+                hud._on_tick()
+                if code in _NON_CJK_LOCALES:
+                    assert _collect_cjk_leaks(hud) == [], f"CJK leak tick={tick} ({code})"
+            hud.finish_success("[Freeform] Slicing complete! Toolpath rendered in 3D viewport")
+            hud.finish_error("Slicing cancelled by user")
+            hud.start_export("fan.gcode")
+            hud.finish_export_success("Export complete: fan.gcode", "Saved to: fan.gcode")
+            hud.finish_export_error("Export cancelled", "Existing files preserved.")
+            if code in _NON_CJK_LOCALES:
+                assert _collect_cjk_leaks(hud) == [], f"CJK leak finish/export ({code})"
+
+        # Live mid-run language switch updates currently visible stage & detail immediately.
+        hud.set_language("zh")
+        hud.set_real_progress(
+            13,
+            "⚙ [1/5] 几何分层与刀路生成",
+            "叶片 body_001 (1/3)：正在计算 331 层内外壁与填充...",
+        )
+        assert "几何分层与刀路生成" in hud.stage_label.text()
+        hud.set_language("en")
+        assert hud.stage_label.text() == "⚙ [1/5] Geometry Slicing & Toolpath Generation"
+        assert "Blade body_001 (1/3): computing 331 layer walls & infill..." in hud.detail_label.text()
+        hud.set_language("fr")
+        assert not _CJK_RE.search(hud.stage_label.text())
+        assert "Pale body_001 (1/3)" in hud.detail_label.text()
+        hud.set_language("ja")
+        assert "ブレード body_001 (1/3)" in hud.detail_label.text()
+        hud.set_language("zh_TW")
+        assert "葉片 body_001 (1/3)" in hud.detail_label.text()
+        full_wb_zh = localize_progress_text(
+            "✓ [Freeform (5-Axis Blades / Conformal)] Slicing complete! Toolpath rendered in 3D viewport",
+            "zh",
+        )
+        assert "自由曲面工作台" in full_wb_zh and "Freeform" not in full_wb_zh
+    finally:
+        hud.close()
+
+
+def test_sim_status_bar_export_runner_and_tube_picker_i18n() -> None:
+    from five_axis_slicer.simulation.quick_sim_engine import QuickSimReport
+    from five_axis_slicer.ux.background_runner import run_export_with_hud
+    from five_axis_slicer.ux.slice_progress_hud import SliceProgressHUD
+    from five_axis_slicer.ux.step5_simulation_page import SimStatusBar
+    from five_axis_slicer.ux.tube_picker import TubeGeometryPickerWidget
+
+    _qapp()
+    pass_rep = QuickSimReport(120, 0, 0, 0, (), frozenset(), 0.25, "pass", (-15.0, 15.0), (0.0, 180.0))
+    fail_rep = QuickSimReport(120, 1, 2, 3, (), frozenset(), 0.40, "fail", (-30.0, 30.0), (0.0, 360.0))
+
+    bar_parent = QWidget()
+    bar = SimStatusBar(bar_parent, on_cancel=lambda: None)
+    try:
+        for code, _name in SUPPORTED_LANGUAGES:
+            bar.set_language(code)
+            bar.set_idle()
+            bar.start_running()
+            for sc in ("extract", "singularity", "collision", "done"):
+                bar.update_stage(50, sc)
+                if code in _NON_CJK_LOCALES:
+                    assert _collect_cjk_leaks(bar) == [], f"CJK leak SimStatusBar[{sc}] ({code})"
+            bar.finish_report(pass_rep)
+            if code in _NON_CJK_LOCALES:
+                assert _collect_cjk_leaks(bar) == [], f"CJK leak SimStatusBar pass ({code})"
+            bar.finish_report(fail_rep)
+            if code in _NON_CJK_LOCALES:
+                assert _collect_cjk_leaks(bar) == [], f"CJK leak SimStatusBar fail ({code})"
+    finally:
+        bar.close()
+        bar_parent.close()
+
+    hud = SliceProgressHUD()
+    try:
+        res = run_export_with_hud(
+            lambda _c, _p: "ok", parent=hud, target_name="fan.gcode", hud=hud, language="fr"
+        )
+        assert res == "ok"
+        assert _collect_cjk_leaks(hud) == []
+        assert "Export terminé" in hud.stage_label.text()
+    finally:
+        hud.close()
+
+    parent_w = QWidget()
+    picker = TubeGeometryPickerWidget(parent_w, on_selection_changed=lambda *_a: None)
+    try:
+        picker.set_language("en")
+        picker.set_model(None)
+        assert _collect_cjk_leaks(picker) == []
+        picker.auto_detect_and_apply()
+        assert _collect_cjk_leaks(picker) == []
+    finally:
+        picker.close()
+        parent_w.close()

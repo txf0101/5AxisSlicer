@@ -110,17 +110,22 @@ def test_stepper_detects_wrong_workbench_and_switches_preserving_model():
         assert rec.workbench_key == "freeform"
 
         window.model = model
-        # User mistakenly enters Tube workbench!
+        # User manually switches to another workbench on a STEP model: no nagging yellow banner.
         window.enter_workbench("tube")
         assert window.current_workbench_key == "tube"
         assert "✓" in stepper._buttons["model"].text()
-        assert not stepper._banner.isHidden()
-        assert stepper._target_workbench == "freeform"
-
-        # Clicking the banner's one-click switch button jumps to Freeform and keeps model!
-        stepper._banner_action.click()
-        assert window.current_workbench_key == "freeform"
+        assert stepper._banner.isHidden()
         assert window.model is model
+
+        # For a mesh-only model (blocking mismatch), the banner still offers one-click switch to planar.
+        mesh = TriangleMesh("part", (((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 5.0)),), (0.0, 0.0, 0.0), (10.0, 10.0, 5.0))
+        window.model = mesh
+        window.enter_workbench("tube")
+        assert not stepper._banner.isHidden()
+        assert stepper._target_workbench == "planar"
+        stepper._banner_action.click()
+        assert window.current_workbench_key == "planar"
+        assert window.model is mesh
         assert stepper._banner.isHidden()
     finally:
         window.close()
@@ -171,12 +176,9 @@ def test_real_mainwindow_five_step_linear_workflow_and_switch():
         assert not stepper.slicing_bar.isHidden()
         assert all(p.isHidden() for p in window._setup_panels.values())
 
-        # If user manually switches to wrong workbench (curve), mismatch banner offers 1-click recovery
+        # User manually switches to another workbench (curve): keep their choice with no yellow banner.
         window.enter_workbench("curve")
-        assert not stepper._banner.isHidden()
-        assert stepper._target_workbench == "freeform"
-        stepper._banner_action.click()
-        assert window.current_workbench_key == "freeform"
+        assert window.current_workbench_key == "curve"
         assert window.model is model
         assert stepper._banner.isHidden()
 
@@ -496,3 +498,108 @@ def test_ten_languages_dropdown_system_fallback_and_full_coverage():
         win.set_language("zh")
     finally:
         win.close()
+
+
+def test_export_source_skips_eager_transpile_and_safety_check_is_async_cached(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from PyQt5.QtCore import QTimer
+    from five_axis_slicer.postprocessing import firmware_post
+    from five_axis_slicer.simulation.quick_sim_engine import QuickSimReport
+    from five_axis_slicer.ux import step5_repair_panel
+    from five_axis_slicer.ux.slice_progress_hud import SliceProgressHUD
+
+    _qapp()
+    monkeypatch.setattr(
+        firmware_post,
+        "transpile_gcode_for_hardware",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not transpile on main thread")),
+    )
+    raw = "G21\nG90\nM83\nG1 X1 Y2 Z3 A0 C0 E0.1 F1800\n"
+    fake_res = SimpleNamespace(gcode=raw, exportable=False)
+    fake_target = (None, None, "op1", fake_res)
+    win = QWidget()
+    win.language = "en"
+    win.current_workbench_key = "freeform"
+    win.slice_progress_hud = SliceProgressHUD(win)
+    win.freeform_page = SimpleNamespace(viewer=SimpleNamespace(gcode_preview=object()))
+    win.tube_page = None
+    win.hardware_output_config = None
+    try:
+        src = step5_repair_panel.resolve_export_gcode_source(win, fake_target)
+        assert src is not None and src[0] == raw
+
+        sim_calls = [0]
+        ticks = [0]
+        timer = QTimer()
+        timer.setInterval(20)
+        timer.timeout.connect(lambda: ticks.__setitem__(0, ticks[0] + 1))
+        timer.start()
+
+        def _slow_sim(*_a, progress=None, **_kw):
+            sim_calls[0] += 1
+            for pct, code in ((25, "extract"), (60, "collision"), (100, "done")):
+                if progress is not None:
+                    progress(pct, code)
+                time.sleep(0.04)
+            return QuickSimReport(10, 0, 0, 0, (), frozenset(), 0.12, "pass", (0.0, 0.0), (0.0, 0.0))
+
+        monkeypatch.setattr(step5_repair_panel, "run_quick_simulation", _slow_sim)
+        assert step5_repair_panel.check_and_confirm_export_safety(win) is True
+        assert sim_calls[0] == 1
+        assert ticks[0] >= 3
+        # Second call hits cache without re-running simulation.
+        assert step5_repair_panel.check_and_confirm_export_safety(win) is True
+        assert sim_calls[0] == 1
+        timer.stop()
+    finally:
+        win.close()
+
+
+def test_recommender_distinguishes_helical_mandrel_freeform_from_bent_tube():
+    from types import SimpleNamespace
+
+    # Synthetic coaxial cylinder + wrapping B-spline helix -> freeform.
+    mandrel_model = SimpleNamespace(
+        bodies=[
+            SimpleNamespace(body_id="b1", volume=36000.0, bounds=(-16.0, -16.0, 0.0, 16.0, 16.0, 62.0)),
+            SimpleNamespace(body_id="b2", volume=5000.0, bounds=(-22.0, -21.0, 1.0, 22.0, 21.0, 46.0)),
+        ],
+        faces=[
+            SimpleNamespace(body_id="b1", surface_type="cylinder"),
+            SimpleNamespace(body_id="b1", surface_type="cylinder"),
+            SimpleNamespace(body_id="b1", surface_type="plane"),
+            SimpleNamespace(body_id="b2", surface_type="bsplinesurface"),
+            SimpleNamespace(body_id="b2", surface_type="plane"),
+        ],
+    )
+    assert recommend_workbench_for_step(mandrel_model).workbench_key == "freeform"  # type: ignore[arg-type]
+
+    # Synthetic flat bottom flange + stacked B-spline swept pipe -> tube.
+    stacked_pipe_model = SimpleNamespace(
+        bodies=[
+            SimpleNamespace(body_id="b1", volume=9000.0, bounds=(-24.0, -24.0, 0.0, 24.0, 24.0, 5.0)),
+            SimpleNamespace(body_id="b2", volume=12000.0, bounds=(-12.0, -12.0, 5.0, 35.0, 12.0, 75.0)),
+        ],
+        faces=[
+            SimpleNamespace(body_id="b1", surface_type="cylinder"),
+            SimpleNamespace(body_id="b1", surface_type="plane"),
+            SimpleNamespace(body_id="b2", surface_type="cylinder"),
+            SimpleNamespace(body_id="b2", surface_type="bsplinesurface"),
+            SimpleNamespace(body_id="b2", surface_type="plane"),
+        ],
+    )
+    assert recommend_workbench_for_step(stacked_pipe_model).workbench_key == "tube"  # type: ignore[arg-type]
+
+    # Real STEP benchmarks when present.
+    cases = (
+        ("example/benchmarks/04_helical_rotary_mandrel.step", "freeform"),
+        ("model-of-machine/螺旋结构模型.STEP", "freeform"),
+        ("example/benchmarks/01_sbend_spatial_tube.step", "tube"),
+        ("example/pipe2/弯管新.stp", "tube"),
+    )
+    for rel, expected in cases:
+        p = Path(rel)
+        if p.is_file():
+            got = recommend_workbench_for_step(load_step(p)).workbench_key
+            assert got == expected, f"{rel}: expected {expected}, got {got}"

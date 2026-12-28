@@ -13,8 +13,11 @@ re-running geometry slicing:
 
 from __future__ import annotations
 
+import io
 import math
+from pathlib import Path
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -184,6 +187,22 @@ def _update_modal_from_words(words: dict[str, float], state: _ModalState) -> Non
     state.seen_motion = True
 
 
+def _format_pure_ef_line(
+    cmd: str,
+    words: dict[str, float],
+    comment: str,
+    state: _ModalState,
+    config: HardwareOutputConfig,
+) -> str:
+    parts = [cmd]
+    if "E" in words:
+        parts.append(f"E{_convert_e_value(words['E'], state, config.extrusion_mode):.6f}")
+    if "F" in words:
+        parts.append(f"F{words['F']:.1f}")
+    line = " ".join(parts)
+    return f"{line} ; {comment.strip()}" if comment.strip() else line
+
+
 def _format_robot_motion_line(
     cmd: str,
     words: dict[str, float],
@@ -193,26 +212,26 @@ def _format_robot_motion_line(
     machine_profile: Any | None,
 ) -> str:
     """Emit industrial 6-axis Robot AM Cartesian TCP + RPY (A/B/C deg) + joint comment."""
+    if not any(k in words for k in ("X", "Y", "Z", "U", "V", "W", "A", "B", "C")):
+        return _format_pure_ef_line(cmd, words, comment, state, config)
+
     from ..kinematics.robot_arm import (
-        build_tool_frame,
-        extract_robot_geometry,
-        robot_arm_fk_matrices,
-        robot_arm_fk_tcp,
-        solve_robot_arm_pose,
-        tool_rpy_deg,
+        build_tool_frame, extract_robot_geometry, robot_arm_fk_matrices,
+        robot_arm_fk_tcp, solve_robot_arm_pose, tool_rpy_deg,
     )
     import numpy as np
 
     geom = extract_robot_geometry(machine_profile)
     has_uvw = any(k in words for k in ("U", "V", "W"))
     if has_uvw or state.src_arch == "robotic_arm_6axis":
+        prev_j4, prev_j5, prev_j6 = (
+            state.robot_joints_deg if len(state.robot_joints_deg) == 3 else (0.0, 0.0, 0.0)
+        )
+        j4_d, j5_d, j6_d = words.get("A", prev_j4), words.get("B", prev_j5), words.get("C", prev_j6)
+        state.robot_joints_deg = (j4_d, j5_d, j6_d)
         j_rad = {
-            "J1": math.radians(state.u),
-            "J2": math.radians(state.v),
-            "J3": math.radians(state.w),
-            "J4": math.radians(words.get("A", 0.0)),
-            "J5": math.radians(words.get("B", 0.0)),
-            "J6": math.radians(words.get("C", 0.0)),
+            "J1": math.radians(state.u), "J2": math.radians(state.v), "J3": math.radians(state.w),
+            "J4": math.radians(j4_d), "J5": math.radians(j5_d), "J6": math.radians(j6_d),
         }
         tip, _down = robot_arm_fk_tcp(j_rad, geom, state.src_tool_len_mm)
         r_tool = robot_arm_fk_matrices(j_rad, geom)["tool_flange"][:3, :3]
@@ -222,11 +241,7 @@ def _format_robot_motion_line(
         tip = (state.x, state.y, state.z)
         a_r, c_r = math.radians(state.tilt), math.radians(state.platter)
         # Convert AC canonical tilt/azimuth to downward vector in workpiece frame.
-        down = np.array([
-            math.sin(c_r) * math.sin(a_r),
-            math.cos(c_r) * math.sin(a_r),
-            -math.cos(a_r),
-        ], dtype=np.float64)
+        down = np.array([math.sin(c_r) * math.sin(a_r), math.cos(c_r) * math.sin(a_r), -math.cos(a_r)], dtype=np.float64)
         r_tool = build_tool_frame(np.array(tip, dtype=np.float64), down, geom)
         rx_d, ry_d, rz_d = tool_rpy_deg(r_tool)
         j_rad, _, _ = solve_robot_arm_pose(tip, (float(down[0]), float(down[1]), float(down[2])), geom, tool_length_mm=state.src_tool_len_mm)
@@ -356,6 +371,45 @@ def _should_skip_line(head: str, stripped: str, state: _ModalState, config: Hard
     return False
 
 
+def _parse_motion_words(body: str) -> dict[str, float]:
+    """Fast space-delimited G-code word parser with regex fallback."""
+    words: dict[str, float] = {}
+    for tok in body.split():
+        if len(tok) < 2:
+            return {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(body)}
+        try:
+            words[tok[0]] = float(tok[1:])
+        except ValueError:
+            return {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(body)}
+    return words
+
+
+def _can_emit_verbatim_motion(
+    raw: str,
+    code: str,
+    words: dict[str, float],
+    state: _ModalState,
+    config: HardwareOutputConfig,
+    arch: str,
+    prev_t: float,
+    prev_p: float,
+) -> bool:
+    identity = (
+        arch not in ("head_table_bc", "robotic_arm_6axis")
+        and config.firmware_key != "robot_6axis_am"
+        and (config.extrusion_mode, state.src_e_mode) == ("relative", "relative")
+        and (config.rotary_word_1, config.rotary_word_2, config.rotary_sign_1, config.rotary_sign_2)
+        == ("A", "C", 1.0, 1.0)
+    )
+    if not (state.seen_motion and identity) or "B" in words or code != code.upper() or not raw.startswith("G"):
+        return False
+    if state.src_feed_mode == "G93":
+        return False
+    if not config.normalize_5axis_feedrate or "F" not in words:
+        return True
+    return abs(state.tilt - prev_t) < 1e-6 and abs(state.platter - prev_p) < 1e-6
+
+
 def _transpile_line(
     raw: str,
     state: _ModalState,
@@ -363,6 +417,8 @@ def _transpile_line(
     arch: str,
     machine_profile: Any | None = None,
 ) -> str | None:
+    if not raw or raw[0] == ";":
+        return raw
     code, sep, comment = raw.partition(";")
     stripped = code.strip().upper()
     if not stripped:
@@ -379,7 +435,11 @@ def _transpile_line(
     if stripped.startswith(("M106", "M107")):
         return _format_fan_line(stripped, config.firmware_key)
     if head in ("G0", "G1"):
-        words = {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(stripped[len(head) :])}
+        prev_t, prev_p = state.tilt, state.platter
+        words = _parse_motion_words(stripped[len(head) :])
+        if _can_emit_verbatim_motion(raw, code, words, state, config, arch, prev_t, prev_p):
+            _update_modal_from_words(words, state)
+            return raw
         return _transform_motion_line(
             head, words, comment if sep else "", state, config, arch, machine_profile
         )
@@ -390,7 +450,7 @@ def _sniff_source_metadata(gcode_text: str) -> tuple[str, float]:
     """Extract source ``MACHINE_ARCHITECTURE`` and ``TOOL_LENGTH_MM`` from header comments."""
     src_arch = ""
     tool_len = 12.5
-    for line in gcode_text.splitlines()[:40]:
+    for line in gcode_text[:8192].splitlines()[:40]:
         s = line.strip()
         if not s.startswith(";"):
             continue
@@ -411,6 +471,13 @@ def _sniff_source_metadata(gcode_text: str) -> tuple[str, float]:
     return src_arch, tool_len
 
 
+def _check_export_cancel(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        from .indexed_tube import GenerationCancelled
+
+        raise GenerationCancelled("Export cancelled")
+
+
 def transpile_gcode_for_hardware(
     gcode_text: str,
     machine_profile: Any | None,
@@ -424,12 +491,65 @@ def transpile_gcode_for_hardware(
     src_arch, src_tool_len = _sniff_source_metadata(gcode_text)
     state = _ModalState(src_arch=src_arch, src_tool_len_mm=src_tool_len)
     out: list[str] = _build_header(machine_profile, config, arch, tool_length_mm=src_tool_len)
-    for raw in gcode_text.splitlines():
-        emitted = _transpile_line(raw, state, config, arch, machine_profile)
+    append = out.append
+    for raw_line in io.StringIO(gcode_text):
+        emitted = _transpile_line(raw_line.rstrip("\r\n"), state, config, arch, machine_profile)
         if emitted is not None:
-            out.append(emitted)
+            append(emitted)
     out.extend(_build_footer(config, state))
     return "\n".join(out) + "\n"
+
+
+def write_transpiled_gcode_streaming(
+    path: Path,
+    gcode_text: str,
+    machine_profile: Any | None,
+    config: HardwareOutputConfig,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+    progress_callback: Callable[[int, str, str], None] | None = None,
+    stage_title: str = "⚙ [1/5] Writing ready-to-print G-code file...",
+    base_pct: int = 2,
+    span_pct: int = 14,
+) -> None:
+    """Stream-transpile G-code straight to disk in O(1) RAM with cancel & progress."""
+    from .artifact_io import write_gcode_streaming
+
+    arch = infer_machine_architecture(machine_profile, config)
+    if _is_canonical_identity(config, arch) or gcode_text[:128].lstrip().startswith("; FIRMWARE_DIALECT "):
+        write_gcode_streaming(
+            path, gcode_text, cancelled=cancelled, progress_callback=progress_callback,
+            stage_title=stage_title, base_pct=base_pct, span_pct=span_pct,
+        )
+        return
+    src_arch, src_tool_len = _sniff_source_metadata(gcode_text)
+    state = _ModalState(src_arch=src_arch, src_tool_len_mm=src_tool_len)
+    total_chars = max(1, len(gcode_text))
+    total_mb = total_chars / (1024.0 * 1024.0)
+    if progress_callback is not None:
+        progress_callback(base_pct, stage_title, f"Writing {path.name} (~{total_mb:.1f} MB)...")
+    buf: list[str] = _build_header(machine_profile, config, arch, tool_length_mm=src_tool_len)
+    consumed = 0
+    with path.open("w", encoding="utf-8", newline="\n", buffering=1024 * 1024) as stream:
+        for idx, raw_line in enumerate(io.StringIO(gcode_text), start=1):
+            consumed += len(raw_line)
+            emitted = _transpile_line(raw_line.rstrip("\r\n"), state, config, arch, machine_profile)
+            if emitted is not None:
+                buf.append(emitted)
+            if len(buf) >= 4000:
+                stream.write("\n".join(buf) + "\n")
+                buf.clear()
+            if idx % 25_000 == 0:
+                _check_export_cancel(cancelled)
+                if progress_callback is not None:
+                    frac = min(1.0, consumed / total_chars)
+                    pct = base_pct + int(span_pct * frac)
+                    progress_callback(pct, stage_title, f"Writing {path.name}: {frac * total_mb:.1f} / {total_mb:.1f} MB...")
+        buf.extend(_build_footer(config, state))
+        if buf:
+            stream.write("\n".join(buf) + "\n")
+    if progress_callback is not None:
+        progress_callback(base_pct + span_pct, stage_title, f"{path.name} written ({total_mb:.1f} MB)")
 
 
 def build_sample_gcode_preview(
@@ -455,4 +575,8 @@ def build_sample_gcode_preview(
     return transpile_gcode_for_hardware(sample, machine_profile, config).strip()
 
 
-__all__ = ["build_sample_gcode_preview", "transpile_gcode_for_hardware"]
+__all__ = [
+    "build_sample_gcode_preview",
+    "transpile_gcode_for_hardware",
+    "write_transpiled_gcode_streaming",
+]

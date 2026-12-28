@@ -592,6 +592,83 @@ def apply_tcp_preserving_tilt_clamp(
     )
 
 
+def _slice_raw(raw: _RawArrays, start: int, stop: int) -> _RawArrays:
+    return _RawArrays(
+        raw.starts[start:stop], raw.ends[start:stop], raw.rot_s[start:stop], raw.rot_e[start:stop],
+        raw.lines[start:stop], raw.layers[start:stop], raw.moves[start:stop], raw.roles[start:stop],
+        raw.feeds[start:stop], raw.delta_es[start:stop], raw.widths[start:stop], raw.heights[start:stop],
+        raw.mach_s[start:stop], raw.mach_e[start:stop], raw.flags[start:stop], raw.seg_idx[start:stop],
+    )
+
+
+def _subdivide_raw_row(
+    raw: _RawArrays, idx: int, prev_rot3: np.ndarray, curr_rot3: np.ndarray, n_sub: int
+) -> _RawArrays:
+    fracs = np.linspace(0.0, 1.0, n_sub + 1, dtype=np.float32)
+    f0, f1 = fracs[:-1, None], fracs[1:, None]
+    p0, p1 = raw.starts[idx][None, :], raw.ends[idx][None, :]
+    starts = (p0 + (p1 - p0) * f0).astype(np.float32)
+    ends = (p0 + (p1 - p0) * f1).astype(np.float32)
+    rot_s = np.repeat(raw.rot_s[idx][None, :], n_sub, axis=0).copy()
+    rot_e = np.repeat(raw.rot_e[idx][None, :], n_sub, axis=0).copy()
+    r0, r1 = prev_rot3[None, :], curr_rot3[None, :]
+    rot_s[:, :3] = (r0 + (r1 - r0) * f0).astype(np.float32)
+    rot_e[:, :3] = (r0 + (r1 - r0) * f1).astype(np.float32)
+    ms, me = raw.mach_s[idx], raw.mach_e[idx]
+    if np.all(np.isfinite(ms)) and np.all(np.isfinite(me)):
+        mach_s = (ms[None, :] + (me - ms)[None, :] * f0).astype(np.float32)
+        mach_e = (ms[None, :] + (me - ms)[None, :] * f1).astype(np.float32)
+    else:
+        mach_s = np.full((n_sub, 3), np.nan, dtype=np.float32)
+        mach_e = np.full((n_sub, 3), np.nan, dtype=np.float32)
+    return _RawArrays(
+        starts, ends, rot_s, rot_e,
+        np.repeat(raw.lines[idx], n_sub).astype(np.int32),
+        np.repeat(raw.layers[idx], n_sub).astype(np.int32),
+        np.repeat(raw.moves[idx], n_sub).astype(np.uint8),
+        np.repeat(raw.roles[idx], n_sub).astype(np.uint8),
+        np.repeat(raw.feeds[idx], n_sub).astype(np.float32),
+        np.full(n_sub, float(raw.delta_es[idx]) / n_sub, dtype=np.float32),
+        np.repeat(raw.widths[idx], n_sub).astype(np.float32),
+        np.repeat(raw.heights[idx], n_sub).astype(np.float32),
+        mach_s, mach_e,
+        np.repeat(raw.flags[idx], n_sub).astype(np.uint8),
+        np.repeat(raw.seg_idx[idx], n_sub).astype(np.int32),
+    )
+
+
+def subdivide_preview_rotary_jumps(
+    preview: GCodePreview, *, max_rotary_step_deg: float = 10.0
+) -> tuple[GCodePreview, int]:
+    """Subdivide large rotary jumps directly on NumPy timeline arrays without re-parsing text."""
+    raw = _extract_raw_arrays(preview)
+    n = int(raw.starts.shape[0])
+    if n < 2:
+        return preview, 0
+    max_step = max(0.5, float(max_rotary_step_deg))
+    rot_e3 = np.nan_to_num(raw.rot_e[:, :3], nan=0.0).astype(np.float32, copy=False)
+    dmax = np.max(np.abs(rot_e3[1:] - rot_e3[:-1]), axis=1)
+    jumps = np.flatnonzero(dmax > max_step) + 1
+    if jumps.size == 0:
+        return preview, 0
+    chunks: list[_RawArrays] = []
+    cursor = 0
+    for j_val in jumps:
+        j = int(j_val)
+        if j > cursor:
+            chunks.append(_slice_raw(raw, cursor, j))
+        n_sub = max(2, math.ceil(float(dmax[j - 1]) / max_step))
+        chunks.append(_subdivide_raw_row(raw, j, rot_e3[j - 1], rot_e3[j], n_sub))
+        cursor = j + 1
+    if cursor < n:
+        chunks.append(_slice_raw(raw, cursor, n))
+    merged = _RawArrays(*(np.concatenate([getattr(c, f) for c in chunks], axis=0) for f in (
+        "starts", "ends", "rot_s", "rot_e", "lines", "layers", "moves", "roles",
+        "feeds", "delta_es", "widths", "heights", "mach_s", "mach_e", "flags", "seg_idx",
+    )))
+    return _rebuild_preview(preview, merged), int(jumps.size)
+
+
 __all__ = [
     "RepairOutcome",
     "RotaryLimitDiagnosis",
@@ -600,4 +677,5 @@ __all__ = [
     "apply_tcp_preserving_tilt_clamp",
     "diagnose_rotary_limits",
     "ensure_canonical_gcode_text",
+    "subdivide_preview_rotary_jumps",
 ]

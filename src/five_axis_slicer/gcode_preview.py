@@ -42,7 +42,7 @@ LAYER_RE = re.compile(r"^Layer(?:\s*:\s*|\s+)(-?\d+)(?!\d|\.\d)", re.IGNORECASE)
 TYPE_RE = re.compile(r"^TYPE\s*:\s*(.+)$", re.IGNORECASE)
 WIDTH_RE = re.compile(rf"^WIDTH\s*:\s*({NUMBER_RE})", re.IGNORECASE)
 HEIGHT_RE = re.compile(rf"^HEIGHT\s*:\s*({NUMBER_RE})", re.IGNORECASE)
-CACHE_VERSION = "gcode-preview-v10-layer-markers-indexed-tcp-material"
+CACHE_VERSION = "gcode-preview-v11-multi-arch-header-reconstruct"
 # Older preview caches may contain silently ignored rotary axes.  They are
 # intentionally invalidated at this safety boundary and rebuilt from source.
 LEGACY_CACHE_VERSIONS: tuple[str, ...] = ()

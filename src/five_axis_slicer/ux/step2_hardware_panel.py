@@ -34,8 +34,6 @@ from PyQt5.QtWidgets import (
 )
 
 from ..manufacturing.machine_catalog import (
-    ARCHITECTURE_LABELS_EN,
-    ARCHITECTURE_LABELS_ZH,
     FIRMWARE_DIALECT_KEYS,
     FIRMWARE_SPECS,
     ROTARY_PAIR_PRESETS,
@@ -482,17 +480,24 @@ class Step2FirmwareAndPreviewSection:
         lay = QVBoxLayout(card)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
-        self.arch_summary = QLabel(card)
-        self.arch_summary.setWordWrap(True)
-        self.arch_summary.setStyleSheet(
-            "background: #EEF4F5; border: 1px solid #9CB9BF; padding: 5px 7px; font-size: 11px; color: #145562;"
-        )
         self.preview_text = QPlainTextEdit(card)
         self.preview_text.setReadOnly(True)
         self.preview_text.setStyleSheet(
-            "font-family: Consolas, monospace; font-size: 11px; background: #1E242B; color: #E4ECF2; border: 1px solid #5B6672;"
+            "QPlainTextEdit {"
+            "  font-family: Consolas, 'Courier New', monospace;"
+            "  font-size: 11px;"
+            "  background-color: #FFFFFF;"
+            "  color: #111418;"
+            "  border-top: 2px solid #7C828A;"
+            "  border-left: 2px solid #7C828A;"
+            "  border-right: 2px solid #E5E7EB;"
+            "  border-bottom: 2px solid #E5E7EB;"
+            "  border-radius: 0px;"
+            "  padding: 4px 6px;"
+            "  selection-background-color: #1C7383;"
+            "  selection-color: #FFFFFF;"
+            "}"
         )
-        lay.addWidget(self.arch_summary)
         lay.addWidget(self.preview_text, 1)
         return card
 
@@ -588,20 +593,14 @@ class Step2FirmwareAndPreviewSection:
         cfg = self.current_config()
         machine = self._active_machine_fn()
         nozzle = self._active_nozzle_fn()
-        material = self._active_material_fn()
         arch = infer_machine_architecture(machine, cfg)
         self.pivot_spin.setEnabled(arch == "head_table_bc")
-        arch_label = (ARCHITECTURE_LABELS_EN if is_en else ARCHITECTURE_LABELS_ZH).get(arch, arch)
-        fw_spec = FIRMWARE_SPECS[cfg.firmware_key]
-        fw_label = fw_spec.title_en if is_en else fw_spec.title_zh
         cad_text = (
             (f"Custom ({cfg.custom_link_count})" if is_en else f"自定义（{cfg.custom_link_count} 部件）")
             if cfg.has_custom_cad
             else ("Parametric" if is_en else "内置模型")
         )
         self.cad_badge.setText(cad_text)
-        mat_tag = f" · {getattr(material, 'material', '')} {cfg.nozzle_temp_c:.0f}/{cfg.bed_temp_c:.0f}°C" if material else f" · {cfg.nozzle_temp_c:.0f}/{cfg.bed_temp_c:.0f}°C"
-        self.arch_summary.setText(f"{arch_label} · {fw_label}{mat_tag}")
         self.preview_text.setPlainText(build_sample_gcode_preview(machine, cfg))
         self.machine_preview_card.update_machine(
             arch=arch,

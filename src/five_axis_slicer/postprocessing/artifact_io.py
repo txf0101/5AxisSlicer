@@ -50,7 +50,7 @@ def write_gcode_streaming(
     *,
     cancelled: CancelCheck | None = None,
     progress_callback: ProgressCallback | None = None,
-    stage_title: str = "⚙ [1/5] 正在写入 G-code 文件...",
+    stage_title: str = "⚙ [1/5] Writing G-code file...",
     base_pct: int = 5,
     span_pct: int = 15,
 ) -> None:
@@ -62,7 +62,7 @@ def write_gcode_streaming(
         progress_callback,
         base_pct,
         stage_title,
-        f"正在写入 {path.name}（约 {total_mb:.1f} MB）...",
+        f"Writing {path.name} (~{total_mb:.1f} MB)...",
     )
     with path.open("w", encoding="utf-8", newline="\n", buffering=_CHUNK_BYTES) as stream:
         if total_chars <= chunk_size:
@@ -80,13 +80,13 @@ def write_gcode_streaming(
                     progress_callback,
                     pct,
                     stage_title,
-                    f"正在写入 {path.name}：{written / (1024.0 * 1024.0):.1f} / {total_mb:.1f} MB...",
+                    f"Writing {path.name}: {written / (1024.0 * 1024.0):.1f} / {total_mb:.1f} MB...",
                 )
     _emit(
         progress_callback,
         base_pct + span_pct,
         stage_title,
-        f"{path.name} 写入完成（{total_mb:.1f} MB）",
+        f"{path.name} written ({total_mb:.1f} MB)",
     )
 
 
@@ -96,7 +96,7 @@ def write_toolpath_json_streaming(
     *,
     cancelled: CancelCheck | None = None,
     progress_callback: ProgressCallback | None = None,
-    stage_title: str = "⚙ [2/5] 正在流式写入刀路数据 (toolpath.json)...",
+    stage_title: str = "⚙ [2/5] Streaming toolpath data (toolpath.json)...",
     base_pct: int = 20,
     span_pct: int = 30,
 ) -> None:
@@ -121,7 +121,7 @@ def write_toolpath_json_streaming(
         progress_callback,
         base_pct,
         stage_title,
-        f"准备流式写入 toolpath.json（共 {total_points:,} 个刀路点）...",
+        f"Preparing to stream toolpath.json ({total_points:,} pts)...",
     )
     with path.open("w", encoding="utf-8", newline="\n", buffering=_CHUNK_BYTES) as stream:
         stream.write("{\n")
@@ -180,7 +180,7 @@ def write_toolpath_json_streaming(
                         progress_callback,
                         pct,
                         stage_title,
-                        f"正在流式写入 toolpath.json：{idx + 1:,} / {total_points:,} 点...",
+                        f"Streaming toolpath.json: {idx + 1:,} / {total_points:,} pts...",
                     )
             if buf:
                 stream.write("".join(buf))
@@ -198,7 +198,7 @@ def write_toolpath_json_streaming(
         progress_callback,
         base_pct + span_pct,
         stage_title,
-        f"toolpath.json 写入完成（{total_points:,} 点）",
+        f"toolpath.json written ({total_points:,} pts)",
     )
 
 
@@ -209,7 +209,7 @@ def write_preview_json_streaming(
     schema: Literal["full", "compact", "indexed"] = "compact",
     cancelled: CancelCheck | None = None,
     progress_callback: ProgressCallback | None = None,
-    stage_title: str = "⚙ [3/5] 正在流式写入预览数据 (preview.json)...",
+    stage_title: str = "⚙ [3/5] Streaming preview data (preview.json)...",
     base_pct: int = 50,
     span_pct: int = 25,
 ) -> None:
@@ -230,7 +230,7 @@ def write_preview_json_streaming(
         progress_callback,
         base_pct,
         stage_title,
-        f"准备流式写入 preview.json（共 {total_segs:,} 条预览段）...",
+        f"Preparing to stream preview.json ({total_segs:,} segs)...",
     )
     layer_numbers: dict[str, int] = {}
     with path.open("w", encoding="utf-8", newline="\n", buffering=_CHUNK_BYTES) as stream:
@@ -297,7 +297,7 @@ def write_preview_json_streaming(
                         progress_callback,
                         pct,
                         stage_title,
-                        f"正在流式写入 preview.json：{seg_idx + 1:,} / {total_segs:,} 段...",
+                        f"Streaming preview.json: {seg_idx + 1:,} / {total_segs:,} segs...",
                     )
             if buf:
                 stream.write("".join(buf))
@@ -310,7 +310,7 @@ def write_preview_json_streaming(
         progress_callback,
         base_pct + span_pct,
         stage_title,
-        f"preview.json 写入完成（{total_segs:,} 段）",
+        f"preview.json written ({total_segs:,} segs)",
     )
 
 
@@ -322,7 +322,7 @@ def write_csv_streaming(
     *,
     cancelled: CancelCheck | None = None,
     progress_callback: ProgressCallback | None = None,
-    stage_title: str = "⚙ [4/5] 正在写入机床轴轨迹表 (machine_axes.csv)...",
+    stage_title: str = "⚙ [4/5] Writing machine axis table (machine_axes.csv)...",
     base_pct: int = 76,
     span_pct: int = 18,
 ) -> None:
@@ -331,7 +331,7 @@ def write_csv_streaming(
         progress_callback,
         base_pct,
         stage_title,
-        f"准备写入 machine_axes.csv（共 {total_rows:,} 行）...",
+        f"Preparing to write machine_axes.csv ({total_rows:,} rows)...",
     )
     with path.open("w", encoding="utf-8", newline="", buffering=_CHUNK_BYTES) as stream:
         writer = csv.writer(stream)
@@ -345,13 +345,13 @@ def write_csv_streaming(
                     progress_callback,
                     pct,
                     stage_title,
-                    f"正在写入 machine_axes.csv：{idx + 1:,} / {total_rows:,} 行...",
+                    f"Writing machine_axes.csv: {idx + 1:,} / {total_rows:,} rows...",
                 )
     _emit(
         progress_callback,
         base_pct + span_pct,
         stage_title,
-        f"machine_axes.csv 写入完成（{total_rows:,} 行）",
+        f"machine_axes.csv written ({total_rows:,} rows)",
     )
 
 

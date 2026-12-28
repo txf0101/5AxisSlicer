@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .hardware_prefs import load_hardware_output_dict, save_hardware_output_dict
 from .machine import BuildSurface, JointSpec, MachineProfile, MountDatum, PostAxisMap
 
 ARCHITECTURE_KINDS: tuple[str, ...] = (
@@ -87,8 +89,8 @@ FIRMWARE_SPECS: dict[str, FirmwareDialectSpec] = {
     ),
     "robot_6axis_am": FirmwareDialectSpec(
         key="robot_6axis_am",
-        title_zh="六轴机械臂增材方言 (Robot 6-Axis AM)",
-        title_en="Robot 6-Axis AM G-code",
+        title_zh="LinuxCNC / ROS2 六轴机械臂",
+        title_en="LinuxCNC / ROS2 6-Axis Arm",
         summary_zh="$BASE/$TOOL 坐标系 / TCP+RPY (X Y Z A B C) + 关节角注释 (; JOINTS_DEG)",
         summary_en="$BASE/$TOOL frames / TCP+RPY (X Y Z A B C) + joint telemetry (; JOINTS_DEG)",
         default_rotary_words=("A", "C"),
@@ -99,8 +101,8 @@ FIRMWARE_SPECS: dict[str, FirmwareDialectSpec] = {
     ),
     "own_ac_reference": FirmwareDialectSpec(
         key="own_ac_reference",
-        title_zh="标准离线核验方言 (Own-AC)",
-        title_en="Reference Offline Dialect (Own-AC)",
+        title_zh="LinuxCNC / ISO 6983 标准五轴 (RS-274)",
+        title_en="LinuxCNC / ISO 6983 5-Axis (RS-274)",
         summary_zh="严格保留 G21/G90/M83/G94/M2 原始核验输出，供论文与回读对比",
         summary_en="Unmodified canonical G21/G90/M83/G94/M2 output for strict readback",
         default_rotary_words=("A", "C"),
@@ -232,7 +234,12 @@ class HardwareOutputConfig:
 
 
 def load_hardware_output_config() -> HardwareOutputConfig:
-    """Load persisted hardware/firmware config from QSettings, falling back to defaults."""
+    """Load persisted hardware/firmware config from JSON store, falling back to QSettings."""
+    stored = load_hardware_output_dict()
+    if stored:
+        return HardwareOutputConfig.from_json(stored)
+    if os.environ.get("FIVE_AXIS_HARDWARE_STORE", "").strip():
+        return HardwareOutputConfig()
     try:
         from PyQt5.QtCore import QSettings
 
@@ -247,12 +254,16 @@ def load_hardware_output_config() -> HardwareOutputConfig:
 
 
 def save_hardware_output_config(config: HardwareOutputConfig) -> None:
-    """Persist hardware/firmware config to QSettings."""
+    """Persist hardware/firmware config to JSON store (and mirror to QSettings when unisolated)."""
+    payload = config.to_json()
+    save_hardware_output_dict(payload)
+    if os.environ.get("FIVE_AXIS_HARDWARE_STORE", "").strip():
+        return
     try:
         from PyQt5.QtCore import QSettings
 
         settings = QSettings(_SETTINGS_ORG, _SETTINGS_APP)
-        settings.setValue(_SETTINGS_KEY, json.dumps(config.to_json(), ensure_ascii=False))
+        settings.setValue(_SETTINGS_KEY, json.dumps(payload, ensure_ascii=False))
         settings.sync()
     except Exception:
         pass
@@ -384,7 +395,7 @@ def head_table_bc_profile() -> MachineProfile:
             _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), lo=-150.0, hi=150.0, vel=150.0, acc=2500.0),
             _lin_joint("Y", "x_carriage", "y_carriage", (0.0, 1.0, 0.0), lo=-150.0, hi=150.0, vel=150.0, acc=2500.0),
             _lin_joint("Z", "y_carriage", "z_head", (0.0, 0.0, 1.0), lo=-40.0, hi=280.0, vel=20.0, acc=400.0),
-            _rot_joint("B", "z_head", "tool", (0.0, 1.0, 0.0), motion_side="tool", lo_deg=-60.0, hi_deg=60.0, vel_deg=60.0),
+            _rot_joint("B", "z_head", "tool", (0.0, 1.0, 0.0), motion_side="tool", lo_deg=-95.0, hi_deg=95.0, vel_deg=60.0),
             _rot_joint("C", "machine", "c_table", (0.0, 0.0, 1.0), motion_side="workpiece", lo_deg=-360.0, hi_deg=360.0, vel_deg=120.0),
         ),
         mount_datums=(MountDatum("build_plate_mount", "Rotary platter center", "c_table", build_surface_id=plate.surface_id),),
@@ -517,6 +528,28 @@ def infer_machine_architecture(
     return _infer_from_joints(getattr(machine_profile, "joints", ()) or ())
 
 
+def resolve_builtin_machine_profile(
+    profile_id: str | None = None,
+    architecture: str | None = None,
+) -> MachineProfile | None:
+    """Resolve a built-in MachineProfile from explicit profile ID or architecture key."""
+    from collections.abc import Callable
+    from .own_printer import OWN_AC_ID, own_ac_profile
+
+    mid = str(profile_id or "").strip()
+    if mid == OWN_AC_ID:
+        return own_ac_profile()
+    arch = str(architecture or "").strip().lower()
+    factories: dict[str, Callable[[], MachineProfile]] = {
+        "corexy_ac": corexy_ac_profile,
+        "i3_ac": i3_ac_profile,
+        "head_table_bc": head_table_bc_profile,
+        "robotic_arm_6axis": robotic_arm_6axis_profile,
+    }
+    factory = factories.get(arch)
+    return factory() if factory is not None else None
+
+
 __all__ = [
     "ARCHITECTURE_KINDS",
     "ARCHITECTURE_LABELS_EN",
@@ -531,6 +564,7 @@ __all__ = [
     "i3_ac_profile",
     "infer_machine_architecture",
     "load_hardware_output_config",
+    "resolve_builtin_machine_profile",
     "robotic_arm_6axis_profile",
     "save_hardware_output_config",
 ]

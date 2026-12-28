@@ -151,7 +151,7 @@ def generate_radial_solid_fill(
     )
     results = tuple(item.toolpath() for item in builders)
     if progress is not None:
-        progress(0.98, "正在核算叶片体积与根部贴合精度...")
+        progress(0.98, "Verifying blade volume and root fit accuracy...")
     return results, _radial_fill_audit(model, selections, blades, builders, results, parameters)
 
 
@@ -170,7 +170,7 @@ def _prepare_blade(
     base_frac = 0.70 * (blade_index / max(1, blade_total))
     span_frac = 0.70 / max(1, blade_total)
     if progress is not None:
-        progress(base_frac, f"叶片 {selection.body_id} ({blade_index + 1}/{blade_total})：正在提取圆柱截面...")
+        progress(base_frac, f"Blade {selection.body_id} ({blade_index + 1}/{blade_total}): extracting cylindrical sections...")
     layers, bridge_count, supported_radius, root_radius, outer_radius = _manufacturing_layers(
         model,
         selection,
@@ -181,14 +181,14 @@ def _prepare_blade(
             if progress is None
             else lambda i, n, r: progress(
                 base_frac + span_frac * 0.35 * (i / max(1, n)),
-                f"叶片 {selection.body_id} ({blade_index + 1}/{blade_total})：截面分层 {i}/{n} 层 (R={r:.1f} mm)",
+                f"Blade {selection.body_id} ({blade_index + 1}/{blade_total}): slicing section {i}/{n} (R={r:.1f} mm)",
             )
         ),
     )
     if progress is not None:
         progress(
             base_frac + span_frac * 0.40,
-            f"叶片 {selection.body_id} ({blade_index + 1}/{blade_total})：正在计算 {len(layers)} 层内外壁与填充...",
+            f"Blade {selection.body_id} ({blade_index + 1}/{blade_total}): computing {len(layers)} layer walls & infill...",
         )
     plans = radial_feature_fill(
         layers,
@@ -227,7 +227,7 @@ def _build_radial_builders(blades, operation_prefix, parameters, cancelled, *, p
                 bid = blades[blade_index][0].body_id
                 progress(
                     0.70 + 0.26 * ((job_idx + 1) / max(1, total_jobs)),
-                    f"同步生成刀路：{bid} 第 {layer_index + 1} 层（总进度 {job_idx + 1}/{total_jobs} 层，R={radius:.1f} mm）",
+                    f"Sync toolpath: {bid} layer {layer_index + 1} ({job_idx + 1}/{total_jobs} layers, R={radius:.1f} mm)",
                 )
             builder.add_layer(blade_index, layer_index, blades[blade_index][2][layer_index])
         return (builder,)
@@ -243,7 +243,7 @@ def _build_radial_builders(blades, operation_prefix, parameters, cancelled, *, p
             if progress is not None and (done_layers % step_report == 0 or done_layers == total_layers):
                 progress(
                     0.70 + 0.26 * (done_layers / max(1, total_layers)),
-                    f"逐片生成刀路：{selection.body_id} 第 {layer_index + 1}/{len(plans)} 层",
+                    f"Sequential toolpath: {selection.body_id} layer {layer_index + 1}/{len(plans)}",
                 )
             builder.add_layer(blade_index, layer_index, plan)
         builders.append(builder)

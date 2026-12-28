@@ -8,13 +8,14 @@ from typing import Any
 
 from ..kinematics.robot_arm import rpy_deg_to_up_axis
 
-_SUPPORTED = frozenset(
-    {
-        "arch.corexy_ac.v1",
-        "arch.i3_ac.v1",
-        "arch.head_table_bc.v1",
-        "arch.robotic_arm_6axis.v1",
-    }
+MULTI_ARCH_PREVIEW_TRANSFORMS: dict[str, str] = {
+    "arch.corexy_ac.v1": "corexy_ac_inverse",
+    "arch.i3_ac.v1": "i3_ac_inverse",
+    "arch.head_table_bc.v1": "head_table_bc_inverse",
+    "arch.robotic_arm_6axis.v1": "robot_6axis_tcp_rpy",
+}
+MULTI_ARCH_KEYS: frozenset[str] = frozenset(
+    {"corexy_ac", "i3_ac", "head_table_bc", "robotic_arm_6axis"}
 )
 
 
@@ -79,7 +80,7 @@ def reconstruct_multi_arch_motion(
     motion_cls: type[Any],
 ) -> Any | None:
     """Reconstruct workpiece motion for ``arch.*`` exported NC headers, else None."""
-    if semantics_id not in _SUPPORTED:
+    if semantics_id not in MULTI_ARCH_PREVIEW_TRANSFORMS:
         return None
     if semantics_id == "arch.robotic_arm_6axis.v1":
         sp, sa = _reconstruct_point_robot(start, rot_start)

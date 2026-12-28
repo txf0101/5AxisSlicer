@@ -249,13 +249,14 @@ def _build_or_fetch_rig(
     rz: tuple[tuple[float, float], ...],
     layout: MachineLayout,
     cache_key: tuple[Any, ...],
+    robot_geom: Any = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     cached = _RIG_CACHE.get(cache_key)
     if cached is not None:
         _RIG_CACHE.move_to_end(cache_key)
         return cached
     if arch == "robotic_arm_6axis":
-        raw = build_robot_arm_rig(layout, rz)
+        raw = build_robot_arm_rig(layout, rz, geom=robot_geom)
     elif arch == "head_table_bc":
         raw = build_head_table_bc_parts(
             table_r, pivot_z, 0.0, 0.0, rz, pivot_arm, part_h=part_h, layout=layout
@@ -292,13 +293,14 @@ class MachineOverlayRenderer:
         self._table_diameter_mm: float | None = None
         self._travel_xyz_mm: tuple[float, float, float] | None = None
         self._has_slip_ring: bool = False
-        self._last_rig_key: tuple[str, tuple[float, ...]] | None = None
+        self._last_rig_key: tuple[Any, ...] | None = None
         self._last_rz_key: tuple[tuple[float, float], ...] | None = None
         self._layout: MachineLayout = compute_machine_layout(
             self._table_radius, self._pivot_z, self._part_h, _DEFAULT_NOZZLE_RZ
         )
         self._tcp_part = np.zeros(3, dtype=np.float64)
         self._a_deg = self._c_deg = 0.0
+        self._b_deg: float | None = None
         self._alert = False
         self._workpiece_xf = np.eye(4, dtype=np.float32)
         self._cradle_xf = np.eye(4, dtype=np.float32)
@@ -413,10 +415,12 @@ class MachineOverlayRenderer:
         a_deg: float,
         c_deg: float,
         *,
+        b_deg: float | None = None,
         alert: bool = False,
     ) -> None:
         self._tcp_part = np.asarray(tcp_part, dtype=np.float64).reshape((3,))
         self._a_deg, self._c_deg, self._alert = float(a_deg), float(c_deg), bool(alert)
+        self._b_deg = None if b_deg is None else float(b_deg)
         t_to, t_from = _translate(0.0, 0.0, self._pivot_z), _translate(0.0, 0.0, -self._pivot_z)
         p_hom = np.array([*self._tcp_part, 1.0], dtype=np.float32)
         if self.architecture == "robotic_arm_6axis":
@@ -432,20 +436,25 @@ class MachineOverlayRenderer:
         from .kinematics.robot_arm import (
             extract_robot_geometry,
             robot_arm_fk_matrices,
+            rpy_deg_to_up_axis,
             solve_robot_arm_pose,
         )
 
         if self._robot_geom is None:
             self._robot_geom = extract_robot_geometry(None)
         geom = self._robot_geom
-        tilt_r = math.radians(self._a_deg)
-        az_r = math.radians(self._c_deg)
-        # Convert preview (tilt, azim) sliders into downward nozzle axis.
-        down = (
-            -math.sin(tilt_r) * math.cos(az_r),
-            -math.sin(tilt_r) * math.sin(az_r),
-            -math.cos(tilt_r),
-        )
+        if self._b_deg is not None:
+            up = rpy_deg_to_up_axis(self._a_deg, self._b_deg, self._c_deg)
+            down = (float(-up[0]), float(-up[1]), float(-up[2]))
+        else:
+            tilt_r = math.radians(self._a_deg)
+            az_r = math.radians(self._c_deg)
+            # Convert preview (tilt, azim) sliders into downward nozzle axis.
+            down = (
+                -math.sin(tilt_r) * math.cos(az_r),
+                -math.sin(tilt_r) * math.sin(az_r),
+                -math.cos(tilt_r),
+            )
         tip = (float(self._tcp_part[0]), float(self._tcp_part[1]), float(self._tcp_part[2]))
         eff_noz = float(self._layout.noz_top)
         joints, _sing, _oor = solve_robot_arm_pose(tip, down, geom, tool_length_mm=eff_noz)
@@ -513,7 +522,8 @@ class MachineOverlayRenderer:
             travel_xyz_mm=self._travel_xyz_mm,
             has_slip_ring=self._has_slip_ring,
         )
-        rig_key = (self.architecture, _layout_cache_key(self._layout))
+        geom_key = astuple(self._robot_geom) if self._robot_geom is not None else ()
+        rig_key = (self.architecture, _layout_cache_key(self._layout), geom_key)
         rz_key = tuple((round(r, 3), round(z, 3)) for r, z in rz)
         can_swap = self._last_rig_key == rig_key and "nozzle" not in self._custom_meshes
         if can_swap and "nozzle" in self._parts:
@@ -530,7 +540,13 @@ class MachineOverlayRenderer:
             rz,
             self._layout,
             (*rig_key, rz_key),
+            robot_geom=self._robot_geom,
         )
+        empty_v = np.empty((0, 11), dtype=np.float32)
+        empty_e = np.empty((0, 3), dtype=np.float32)
+        for slot in tuple(self._parts.keys()):
+            if slot not in cached:
+                self._set_part_cached(slot, empty_v, empty_e)
         for slot, (norm, edges) in cached.items():
             self._set_part_cached(slot, norm, edges)
         if self._custom_meshes:

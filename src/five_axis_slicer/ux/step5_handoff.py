@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QPushButton
 
 from ..gcode_preview import GCodePreview, parse_gcode_lines
 from ..gcode_source import GCodeSourceIndex, application_cache_dir
+from ..i18n_catalog import is_zh_locale
 
 _WORKBENCH_ORDER: tuple[str, ...] = ("freeform", "planar", "curve", "rotary", "tube")
 _WORKBENCH_NAMES_ZH: dict[str, str] = {
@@ -77,6 +78,11 @@ def _inspect_page_slice(page: Any, wb_key: str) -> _WorkbenchSlicePayload | None
             cand = getattr(result, "gcode_preview", None) or getattr(result, "preview", None)
             if isinstance(cand, GCodePreview):
                 preview = cand
+        traj = getattr(result, "trajectory", None)
+        if preview is not None and traj is not None:
+            from ..manufacturing.preview_multi_arch import apply_trajectory_rotary_to_preview
+
+            apply_trajectory_rotary_to_preview(preview, traj)
         state = controller.product_state(op_id) if hasattr(controller, "product_state") else None
         has_warnings = str(getattr(state, "status", "")) == "warning"
         return _WorkbenchSlicePayload(wb_key, op_id, gcode_text, preview, has_warnings)
@@ -126,7 +132,7 @@ def _payload_signature(model: Any, payload: _WorkbenchSlicePayload | None) -> tu
 
 def _ensure_step5_export_button(window: Any, result_page: Any, on_export: Any) -> None:
     btn = getattr(result_page, "_step5_export_btn", None)
-    is_en = str(getattr(window, "language", "zh")).lower().startswith("en")
+    is_en = not is_zh_locale(getattr(window, "language", "en"))
     label = "↓ Export G-code..." if is_en else "↓ 导出 G-code..."
     if btn is not None:
         btn.setText(label)
@@ -162,7 +168,7 @@ def _apply_slice_to_result_page(
     model: Any,
     payload: _WorkbenchSlicePayload,
 ) -> None:
-    is_en = str(getattr(window, "language", "zh")).lower().startswith("en")
+    is_en = not is_zh_locale(getattr(window, "language", "en"))
     gcode_path = _write_session_gcode(model, payload)
     preview = payload.preview
     if preview is None:
@@ -225,7 +231,7 @@ def sync_step5_from_workbench(window: Any, *, on_export: Any | None = None) -> b
     if payload is not None:
         _apply_slice_to_result_page(window, result_page, model, payload)
     elif getattr(result_page, "_preview", None) is None:
-        is_en = str(getattr(window, "language", "zh")).lower().startswith("en")
+        is_en = not is_zh_locale(getattr(window, "language", "en"))
         result_page.state.status = "warning"
         result_page.state.message = (
             "Generate a toolpath in Step 4 or open a G-code file."
@@ -306,13 +312,13 @@ def _shared_prusa_for_preview(window: Any, workbench_key: str, preview: GCodePre
 
 
 def get_hardware_output_config(window: Any) -> Any:
-    from ..manufacturing.machine_catalog import load_hardware_output_config
+    from .session_state import get_session_state
 
-    cfg = getattr(window, "hardware_output_config", None)
-    if cfg is None:
-        cfg = load_hardware_output_config()
-        window.hardware_output_config = cfg
-    return cfg
+    state = get_session_state(window)
+    existing = getattr(window, "hardware_output_config", None)
+    if existing is not None and existing is not state.hardware_output_config:
+        state.hardware_output_config = existing
+    return state.hardware_output_config
 
 
 def format_gcode_for_active_hardware(window: Any, raw_gcode: str) -> str:

@@ -420,27 +420,87 @@ def _check_table_collisions(
     return issues, alerts
 
 
-def _select_ipw_indices(m: _MotionArrays) -> tuple[np.ndarray, float]:
-    """Select segment indices preserving all travel moves & layer transitions without secant chords."""
-    if m.n <= 250_000:
-        return np.arange(m.n, dtype=np.int64), 0.25
-    stride = max(1, m.n // 16_000)
-    keep = np.zeros(m.n, dtype=bool)
-    keep[::stride] = True
+def _decimate_ipw_stream(
+    pos: np.ndarray,
+    ax: np.ndarray,
+    dep_v: np.ndarray,
+    rad_v: np.ndarray,
+    step_map: np.ndarray,
+    max_chord_mm: float = 1.2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Subsample dense smooth runs while preserving deposition flips and turns."""
+    nv = len(pos)
+    if nv <= 80_000:
+        return pos, ax, dep_v, rad_v, step_map
+    chord = 2.0 if nv > 150_000 else max_chord_mm
+    keep = np.zeros(nv, dtype=bool)
     keep[0] = True
     keep[-1] = True
-    keep |= m.is_dep == 0
-    layer_chg = np.flatnonzero(m.layers[1:] != m.layers[:-1])
-    keep[layer_chg] = True
-    keep[layer_chg + 1] = True
-    idx_arr = np.flatnonzero(keep)
-    if idx_arr.size > 40_000:
-        idx_arr = idx_arr[np.linspace(0, idx_arr.size - 1, 40_000, dtype=np.int64)]
-    return idx_arr, 0.5
+    dep_flip = dep_v[1:] != dep_v[:-1]
+    keep[1:] |= dep_flip
+    keep[:-1] |= dep_flip
+    ax_turn = np.einsum("ij,ij->i", ax[1:], ax[:-1]) < 0.9962
+    keep[1:] |= ax_turn
+    seg = pos[1:] - pos[:-1]
+    seg_len = np.linalg.norm(seg, axis=1)
+    keep[1:] |= seg_len >= chord
+    if nv >= 3:
+        inv_l = 1.0 / np.maximum(seg_len, 1.0e-12)
+        u_dir = seg * inv_l[:, None]
+        dir_turn = np.einsum("ij,ij->i", u_dir[1:], u_dir[:-1]) < 0.9945
+        keep[1:-1] |= dir_turn
+    cum_s = np.cumsum(seg_len)
+    bins = np.floor(cum_s / chord).astype(np.int64)
+    keep[1:] |= np.concatenate(([True], bins[1:] != bins[:-1]))
+    idx = np.flatnonzero(keep)
+    return (
+        np.ascontiguousarray(pos[idx], dtype=np.float64),
+        np.ascontiguousarray(ax[idx], dtype=np.float64),
+        np.ascontiguousarray(dep_v[idx], dtype=np.uint8),
+        np.ascontiguousarray(rad_v[idx], dtype=np.float64),
+        np.ascontiguousarray(step_map[idx], dtype=np.int64),
+    )
+
+
+def _build_ipw_vertex_stream(
+    m: _MotionArrays, down_axes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Build the contiguous vertex polyline expected by C++ ``native_ipw_collisions``.
+
+    In the native kernel, edge ``j -> j+1`` deposits material iff ``dep_v[j+1] != 0``
+    from ``pos[j]`` to ``pos[j+1]``. Passing segment ``(starts, ends)`` directly caused
+    an off-by-one shift that extruded solid spikes along preceding ``G0`` travel moves.
+    """
+    n = m.n
+    pos = np.empty((n + 1, 3), dtype=np.float64)
+    pos[0], pos[1:] = m.starts[0], m.ends
+    ax = np.empty((n + 1, 3), dtype=np.float64)
+    ax[0], ax[1:] = down_axes[0], down_axes
+    dep_v = np.zeros(n + 1, dtype=np.uint8)
+    dep_v[1:] = m.is_dep
+    rad_v = np.empty(n + 1, dtype=np.float64)
+    rad_v[0], rad_v[1:] = m.bead_rad[0], m.bead_rad
+    step_map = np.empty(n + 1, dtype=np.int64)
+    step_map[0], step_map[1:] = 0, np.arange(n, dtype=np.int64)
+    gap_idx = np.flatnonzero(np.any(np.abs(m.starts[1:] - m.ends[:-1]) > 1.0e-6, axis=1)) + 1
+    if gap_idx.size > 0:
+        ins = gap_idx + 1
+        pos = np.insert(pos, ins, m.starts[gap_idx], axis=0)
+        ax = np.insert(ax, ins, down_axes[gap_idx], axis=0)
+        dep_v = np.insert(dep_v, ins, np.zeros(gap_idx.size, dtype=np.uint8), axis=0)
+        rad_v = np.insert(rad_v, ins, m.bead_rad[gap_idx], axis=0)
+        step_map = np.insert(step_map, ins, gap_idx, axis=0)
+    pos, ax, dep_v, rad_v, step_map = _decimate_ipw_stream(pos, ax, dep_v, rad_v, step_map)
+    sample_err = 0.25 if len(pos) <= 60_000 else (0.5 if len(pos) <= 150_000 else 0.75)
+    return pos, ax, dep_v, rad_v, step_map, sample_err
 
 
 def _check_ipw_collisions(
-    m: _MotionArrays, axes: np.ndarray, nozzle_rz: np.ndarray, is_cancelled: CancelFn | None
+    m: _MotionArrays,
+    axes: np.ndarray,
+    nozzle_rz: np.ndarray,
+    is_cancelled: CancelFn | None,
+    progress: ProgressFn | None = None,
 ) -> tuple[list[SimIssue], set[int]]:
     issues: list[SimIssue] = []
     alerts: set[int] = set()
@@ -448,20 +508,23 @@ def _check_ipw_collisions(
     if upper.shape[0] < 2:
         return issues, alerts
 
+    # Negate upward axes: native_ipw_collisions expects downward extrusion vector.
+    down_axes = np.ascontiguousarray(-axes, dtype=np.float64)
+    pos, ax, dep_v, rad_v, step_map, sample_err = _build_ipw_vertex_stream(m, down_axes)
+    total_ckpts = max(1, (len(pos) - 1 + 2047) // 2048)
+    state = [0, 68]
+
     def _ckpt() -> None:
         if is_cancelled is not None and is_cancelled():
             raise QuickSimCancelled("Simulation cancelled")
+        state[0] += 1
+        pct = min(94, 68 + int(26 * state[0] / total_ckpts))
+        if progress is not None and pct > state[1]:
+            state[1] = pct
+            progress(pct, "collision")
 
-    # Negate upward axes: native_ipw_collisions expects downward extrusion vector.
-    down_axes = np.ascontiguousarray(-axes, dtype=np.float64)
-    idx_arr, sample_err = _select_ipw_indices(m)
-    sub_starts = np.ascontiguousarray(m.starts[idx_arr], dtype=np.float64)
-    sub_ends = np.ascontiguousarray(m.ends[idx_arr], dtype=np.float64)
-    sub_axes = np.ascontiguousarray(down_axes[idx_arr], dtype=np.float64)
     native_out = native_ipw_collisions(
-        sub_starts, sub_axes, sub_ends, sub_axes,
-        np.ascontiguousarray(m.is_dep[idx_arr], dtype=np.uint8),
-        np.ascontiguousarray(m.bead_rad[idx_arr], dtype=np.float64),
+        pos, ax, pos, ax, dep_v, rad_v,
         np.ascontiguousarray(upper, dtype=np.float64),
         np.empty((0, 6), dtype=np.float64), np.empty((0,), dtype=np.uint8),
         sample_err, True, False, _ckpt,
@@ -470,12 +533,12 @@ def _check_ipw_collisions(
         return issues, alerts
     last_ipw = -20
     for _kind, right_idx, target_idx, _seg_idx in native_out[1]:
-        step = int(idx_arr[min(int(right_idx), len(idx_arr) - 1)])
+        step = int(step_map[min(int(right_idx), len(step_map) - 1)])
         alerts.add(step)
         if step - last_ipw < 12:
             continue
         last_ipw = step
-        hit_step = int(idx_arr[min(int(target_idx), len(idx_arr) - 1)])
+        hit_step = int(step_map[min(int(target_idx), len(step_map) - 1)])
         issues.append(SimIssue(
             step_index=step, line_number=int(m.lines[step]), layer=int(m.layers[step]),
             kind="collision", severity="error",
@@ -493,11 +556,12 @@ def _check_table_and_ipw_collisions(
     axes: np.ndarray,
     nozzle_rz: np.ndarray,
     is_cancelled: CancelFn | None,
+    progress: ProgressFn | None = None,
 ) -> tuple[list[SimIssue], set[int]]:
     if m.n < 2:
         return [], set()
     t_issues, t_alerts = _check_table_collisions(m, axes, nozzle_rz)
-    i_issues, i_alerts = _check_ipw_collisions(m, axes, nozzle_rz, is_cancelled)
+    i_issues, i_alerts = _check_ipw_collisions(m, axes, nozzle_rz, is_cancelled, progress)
     return [*t_issues, *i_issues], t_alerts | i_alerts
 
 
@@ -567,7 +631,9 @@ def run_quick_simulation(
     )
     _emit(68, "collision")
     nozzle_rz = _nozzle_profile_array(nozzle_profile)
-    coll_issues, alerts2 = _check_table_and_ipw_collisions(motion, axes, nozzle_rz, is_cancelled)
+    coll_issues, alerts2 = _check_table_and_ipw_collisions(
+        motion, axes, nozzle_rz, is_cancelled, progress
+    )
     _emit(100, "done")
     return _make_sim_report(
         motion,

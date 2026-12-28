@@ -112,7 +112,7 @@ def postprocess_own_ac(
         if checkpoint is not None and (index & 2047) == 0:
             checkpoint()
         if progress is not None and (index % report_step == 0 or index + 1 == total_pts):
-            progress((index + 1) / max(1, total_pts), f"正在编码 G-code：{index + 1:,} / {total_pts:,} 点")
+            progress((index + 1) / max(1, total_pts), f"Encoding G-code: {index + 1:,} / {total_pts:,} pts")
         ev_list = events.get(index)
         if ev_list:
             _emit_events(
@@ -235,7 +235,7 @@ def readback_own_ac(
         )
     lines = gcode.splitlines()
     if progress is not None:
-        progress(0.10, f"正在核对 G-code 指令流（共 {len(lines):,} 行）...")
+        progress(0.10, f"Verifying G-code command stream ({len(lines):,} lines)...")
     # Single pass over lines to extract command_lines, point_markers, and event_markers.
     command_lines: list[str] = []
     point_markers: list[tuple[int, list[str]]] = []
@@ -272,7 +272,7 @@ def readback_own_ac(
     )
     issues = _command_stream_issues(command_lines, expected_commands, controller)
     if progress is not None:
-        progress(0.55, f"正在逐点回读核对坐标与挤出量（共 {len(toolpath.points):,} 点）...")
+        progress(0.55, f"Readback checking coordinates & extrusion ({len(toolpath.points):,} pts)...")
     expected_events = _expected_events(toolpath)
     if [(parts[0], parts[1]) for parts in event_markers] != [
         (event.event_id, event.event_type) for event in expected_events

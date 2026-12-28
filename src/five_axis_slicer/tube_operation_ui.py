@@ -381,7 +381,7 @@ def export(page: Any) -> None:
             parent=page,
             target_name=Path(destination).name or destination,
             hud=hud,
-            language=getattr(page, "language", "zh"),
+            language=getattr(win, "language", getattr(page, "language", "zh")),
         )
         if hasattr(page, "refresh"):
             page.refresh()

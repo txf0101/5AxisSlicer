@@ -496,6 +496,14 @@ def _file_coordinate_policy(
     present_words: set[str],
     active_words: set[str],
 ) -> tuple[str, tuple[ValidationIssue, ...]]:
+    from .manufacturing.preview_multi_arch import MULTI_ARCH_PREVIEW_TRANSFORMS
+
+    multi_tf = MULTI_ARCH_PREVIEW_TRANSFORMS.get(stats.controller_semantics or "")
+    if multi_tf is not None:
+        if stats.validation_issues:
+            return MACHINE_COORDINATE_TRANSFORM, tuple(stats.validation_issues)
+        return multi_tf, ()
+
     required_words = active_words | (present_words & {"U", "V", "W"})
     if not required_words and not (
         stats.controller_semantics == OWN_AC_PREVIEW_SEMANTICS and stats.tool_length_mm

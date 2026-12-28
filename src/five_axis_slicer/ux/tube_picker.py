@@ -693,11 +693,18 @@ class TubeGeometryPickerWidget(QGroupBox):
         self.substrate_combo.setEnabled(has_multi)
         self._updating = False
         if model is None:
+            is_en = self._language == "en"
             self._port_candidates = []
             self.inlet_combo.clear()
             self.outlet_combo.clear()
-            self.ports_summary_label.setText("尚未导入弯管模型。")
-            self.status_label.setText("导入弯管模型后点上方【自动识别】即可完成选区。")
+            self.ports_summary_label.setText(
+                "No curved tube model loaded yet." if is_en else "尚未导入弯管模型。"
+            )
+            self.status_label.setText(
+                "Load a tube model and click [Auto-Detect] above to complete selection."
+                if is_en
+                else "导入弯管模型后点上方【自动识别】即可完成选区。"
+            )
             return
         if auto_populate and bodies:
             self.auto_detect_and_apply(highlight=True)
@@ -707,13 +714,26 @@ class TubeGeometryPickerWidget(QGroupBox):
             self._updating = False
 
     def auto_detect_and_apply(self, *, highlight: bool = False) -> TubeDetectionResult | None:
+        is_en = self._language == "en"
         if self._model is None:
-            self.status_label.setText("请先在第 1 步导入弯管 STEP 模型。")
+            self.status_label.setText(
+                "Import a curved tube STEP model in Step 1 first."
+                if is_en
+                else "请先在第 1 步导入弯管 STEP 模型。"
+            )
             return None
         detection = detect_tube_geometry(self._model)
         if detection is None:
-            self.ports_summary_label.setText("未能在当前模型中识别到有效的圆管端面端口。")
-            self.status_label.setText("请检查模型是否包含空心管体，或在下方手动选择端口边。")
+            self.ports_summary_label.setText(
+                "Could not detect valid circular tube end ports in this model."
+                if is_en
+                else "未能在当前模型中识别到有效的圆管端面端口。"
+            )
+            self.status_label.setText(
+                "Check that the model contains a hollow tube body, or pick port edges manually below."
+                if is_en
+                else "请检查模型是否包含空心管体，或在下方手动选择端口边。"
+            )
             return None
 
         self._updating = True
@@ -755,7 +775,11 @@ class TubeGeometryPickerWidget(QGroupBox):
             substrate_body_id=str(sub_id) if sub_id else None,
         )
         if detection is None:
-            self.status_label.setText("所选实体未找到有效的起止圆形端口，请重新选择管体。")
+            self.status_label.setText(
+                "No valid circular start/end ports found on the selected body; choose another tube body."
+                if self._language == "en"
+                else "所选实体未找到有效的起止圆形端口，请重新选择管体。"
+            )
             return
         self._updating = True
         self._populate_port_combos(detection.tube_body_id, detection)

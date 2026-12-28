@@ -74,7 +74,10 @@ def _layer_cache_meta(
 
 
 def plan_feature_fill(
-    layers: tuple[PlanarSliceLayer, ...], parameters: FeatureFillParameters
+    layers: tuple[PlanarSliceLayer, ...],
+    parameters: FeatureFillParameters,
+    *,
+    enable_local_skin: bool = True,
 ) -> tuple[FeatureLayerPlan, ...]:
     """Partition every layer into walls, solid skin, and remaining infill.
 
@@ -131,7 +134,7 @@ def plan_feature_fill(
 
     skin_masks = (
         local_skin_masks(layers, parameters, bottom | top, active_indices=active_skin_indices)
-        if active_skin_indices
+        if active_skin_indices and enable_local_skin
         else [None] * len(layers)
     )
     skin_cache = _LocalSkinCache()

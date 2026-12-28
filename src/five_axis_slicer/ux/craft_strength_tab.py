@@ -226,12 +226,29 @@ def sync_tube_craft_values(page: Any, vals: dict[str, Any]) -> None:
         max_pass.setValue(float(bead_w))
 
 
+def sync_craft_to_all_workbenches(window: Any, params: dict[str, Any]) -> None:
+    """Propagate normalized craft parameters across all mounted workbenches (including Tube)."""
+    vals = dict(params)
+    if "print_speed_mm_s" in vals and "feedrate_mm_min" not in vals:
+        vals["feedrate_mm_min"] = float(vals["print_speed_mm_s"]) * 60.0
+    if "travel_speed_mm_s" in vals and "travel_feedrate_mm_min" not in vals:
+        vals["travel_feedrate_mm_min"] = float(vals["travel_speed_mm_s"]) * 60.0
+    for wb_key in ("planar", "curve", "freeform", "rotary"):
+        wb_page = getattr(window, f"{wb_key}_page", None)
+        if wb_page is not None:
+            sync_craft_to_workbench(wb_page, window, vals)
+    tube_page = getattr(window, "tube_page", None)
+    if tube_page is not None:
+        sync_tube_craft_values(tube_page, vals)
+
+
 __all__ = [
     "apply_strength_params",
     "build_strength_tab",
     "connect_strength_signals",
     "read_strength_params",
     "retranslate_strength_tab",
+    "sync_craft_to_all_workbenches",
     "sync_craft_to_workbench",
     "sync_tube_craft_values",
 ]

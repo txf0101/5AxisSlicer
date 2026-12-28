@@ -859,11 +859,10 @@ class PlanarPage(_PlanarPageView):
             op_info = PLANAR_STRATEGY_INFO.get(
                 operation.operation_type, PLANAR_STRATEGY_INFO["planar_zigzag"]
             )
-            op_label = op_info[0 if self.language == "zh" else 1]
             hud.set_stage(
                 18,
-                f"⚙ [2/5] 正在后台计算【{op_label}】平面分层刀路...",
-                f"实体: {self.body_combo.currentText()} | 窗口保持响应，可随时取消...",
+                f"⚙ [2/5] Computing [{op_info[1]}] planar layered toolpath...",
+                f"Body: {self.body_combo.currentText()} | UI stays responsive; click Cancel anytime...",
             )
         op_id = operation.operation_id
         precomputed_preview: tuple[tuple[str, int], GCodePreview] | None = None
@@ -930,7 +929,7 @@ class PlanarPage(_PlanarPageView):
                 parent=self,
                 target_name=Path(destination).name or destination,
                 hud=hud,
-                language=self.language,
+                language=getattr(win, "language", self.language),
             )
         except GenerationCancelled:
             return

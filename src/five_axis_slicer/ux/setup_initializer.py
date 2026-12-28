@@ -12,6 +12,14 @@ from dataclasses import replace
 import math
 from typing import Any
 
+from ..manufacturing.hardware_prefs import load_hardware_selection
+from ..manufacturing.preset_catalog import (
+    build_nozzle_envelope,
+    list_step2_machines,
+    list_step2_materials,
+    list_step2_nozzles,
+)
+from ..manufacturing.resources import MaterialRecommendations
 from ..manufacturing.setup import (
     BUILD_CS_NODE,
     MACHINE_NODE,
@@ -62,46 +70,102 @@ def _safe_current_machine(controller: Any) -> Any | None:
         return None
 
 
+def _pick_by_id(candidates: list[Any], target_id: str, id_attr: str) -> Any | None:
+    if not candidates:
+        return None
+    if target_id:
+        for item in candidates:
+            if str(getattr(item, id_attr, "")) == target_id:
+                return item
+    return candidates[0]
+
+
+def _step2_candidates(kind: str, controller: Any, loader: Any) -> list[Any]:
+    if hasattr(controller, "setup"):
+        items = list(loader(controller))
+        if items:
+            return items
+    return list(controller.available_resource_profiles(kind))
+
+
+def _restore_machine(controller: Any, cur_machine: Any | None, saved_id: str) -> None:
+    if cur_machine is not None and getattr(cur_machine, "reference_only", False) and not saved_id:
+        controller.select_machine(_calibrated_machine(cur_machine))
+        return
+    machines = _step2_candidates("machine", controller, list_step2_machines)
+    chosen = _pick_by_id(machines, saved_id, "profile_id")
+    if chosen is not None:
+        controller.select_machine(_calibrated_machine(chosen))
+    elif cur_machine is not None and getattr(cur_machine, "reference_only", False):
+        controller.select_machine(_calibrated_machine(cur_machine))
+
+
+def _restore_nozzle(controller: Any, saved_id: str, saved_length: float | None) -> None:
+    nozzles = _step2_candidates("nozzle", controller, list_step2_nozzles)
+    base = _pick_by_id(nozzles, saved_id, "resource_id")
+    if base is None:
+        return
+    base_len = float(getattr(base, "length_mm", None) or 12.5)
+    length = float(saved_length) if (saved_length is not None and saved_length > 0) else base_len
+    orifice = float(getattr(base, "orifice_diameter_mm", 0.4))
+    base_env = getattr(base, "outer_profile_rz_mm", ())
+    if not base_env or abs(base_len - length) > 0.05:
+        env = build_nozzle_envelope(orifice, length)
+    else:
+        env = base_env
+    complete = replace(
+        base,
+        interface=getattr(base, "interface", None) or "M6",
+        length_mm=length,
+        outer_profile_rz_mm=env,
+    )
+    controller.select_nozzle(complete)
+
+
+def _restore_material(
+    controller: Any,
+    saved_id: str,
+    saved_noz_temp: float | None,
+    saved_bed_temp: float | None,
+) -> None:
+    materials = _step2_candidates("material", controller, list_step2_materials)
+    base_mat = _pick_by_id(materials, saved_id, "resource_id")
+    if base_mat is None:
+        return
+    if (saved_noz_temp is not None or saved_bed_temp is not None) and hasattr(
+        base_mat, "recommendations"
+    ):
+        rec = base_mat.recommendations
+        noz_t = float(saved_noz_temp) if saved_noz_temp is not None else float(rec.nozzle_temperature_c)
+        bed_t = float(saved_bed_temp) if saved_bed_temp is not None else float(rec.build_plate_temperature_c)
+        base_mat = replace(base_mat, recommendations=MaterialRecommendations(noz_t, bed_t))
+    confirmed = (
+        replace(base_mat, review_confirmed=True)
+        if hasattr(base_mat, "review_confirmed")
+        else base_mat
+    )
+    controller.select_material(confirmed)
+
+
 def ensure_default_hardware(controller: Any) -> None:
     """Ensure Machine, complete Nozzle (with R-Z envelope), and reviewed Material are VALID.
-    确保机床、带合法长度与包络的默认喷嘴、已确认的默认材料全部处于真实 VALID 状态。
+    Restores the user's last-used hardware selections from JSON prefs when available.
+    确保机床、带合法长度与包络的喷嘴、已确认材料全部处于真实 VALID 状态，并优先恢复上次选择。
     """
     states = controller.validation_report().node_states
     cur_machine = _safe_current_machine(controller)
+    prefs = load_hardware_selection()
     if states.get(MACHINE_NODE) != NodeState.VALID or getattr(cur_machine, "reference_only", False):
-        if cur_machine is not None and getattr(cur_machine, "reference_only", False):
-            controller.select_machine(_calibrated_machine(cur_machine))
-        else:
-            machines = controller.available_resource_profiles("machine")
-            if machines:
-                controller.select_machine(_calibrated_machine(machines[0]))
-
+        _restore_machine(controller, cur_machine, prefs.machine_profile_id)
     if states.get(NOZZLE_NODE) != NodeState.VALID:
-        nozzles = controller.available_resource_profiles("nozzle")
-        if nozzles:
-            base = nozzles[0]
-            length = float(getattr(base, "length_mm", None) or 12.5)
-            env = getattr(base, "outer_profile_rz_mm", ()) or default_envelope_for_nozzle(
-                float(getattr(base, "orifice_diameter_mm", 0.4)), length
-            )
-            complete = replace(
-                base,
-                interface=getattr(base, "interface", None) or "M6",
-                length_mm=length,
-                outer_profile_rz_mm=env,
-            )
-            controller.select_nozzle(complete)
-
+        _restore_nozzle(controller, prefs.nozzle_profile_id, prefs.nozzle_length_mm)
     if states.get(MATERIAL_NODE) != NodeState.VALID:
-        materials = controller.available_resource_profiles("material")
-        if materials:
-            base_mat = materials[0]
-            confirmed = (
-                replace(base_mat, review_confirmed=True)
-                if hasattr(base_mat, "review_confirmed")
-                else base_mat
-            )
-            controller.select_material(confirmed)
+        _restore_material(
+            controller,
+            prefs.material_profile_id,
+            prefs.nozzle_temp_c,
+            prefs.bed_temp_c,
+        )
 
 
 def auto_initialize_model_setup(window: Any, model: CadModel | None = None) -> None:

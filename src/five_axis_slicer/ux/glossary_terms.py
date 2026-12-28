@@ -471,7 +471,7 @@ TERM_GLOSSARY: tuple[GlossaryEntry, ...] = (
     ),
     GlossaryEntry(
         ("固件后处理器", "Firmware:"),
-        "固件方言后处理器",
+        "固件后处理器",
         "将刀路转换为 Klipper、Duet/RRF 或 Marlin 语法（免重切片）。",
         "Firmware Post-Processor",
         "Outputs Klipper, Duet/RRF, or Marlin syntax without re-slicing.",

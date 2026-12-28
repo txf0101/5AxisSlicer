@@ -95,6 +95,13 @@ def recommend_workbench_for_step(model: CadModel) -> WorkbenchRecommendation:
             "Freeform 5-axis layer-synchronous mode prints blades without support.",
             alternatives=("rotary", "planar"),
         )
+    if _looks_like_substrate_and_conformal_feature(bodies, faces, face_types):
+        return WorkbenchRecommendation(
+            "freeform",
+            "检测到中心基体 + 外围螺旋/自由曲面特征，推荐【自由曲面工作台】在基体表面共形或五轴分层生长，避免悬空特征加支撑。",
+            "Detected central substrate + wrapping helical/freeform feature; Freeform Workbench prints it conformally without support.",
+            alternatives=("rotary", "planar"),
+        )
     if body_count >= 5 and (face_types.get("sphere", 0) > 0 or face_types.get("bsplinesurface", 0) > 20):
         return WorkbenchRecommendation(
             "freeform",
@@ -280,6 +287,84 @@ def _box_center_xy(box: Any) -> tuple[float, float]:
     return (box[0] + box[3]) * 0.5, (box[1] + box[4]) * 0.5
 
 
+def _body_bounds_tuple(body: Any) -> tuple[float, float, float, float, float, float] | None:
+    box = getattr(body, "bounds", None)
+    if box is None:
+        return None
+    lo = getattr(box, "minimum", None)
+    hi = getattr(box, "maximum", None)
+    if lo is not None and hi is not None:
+        return (float(lo[0]), float(lo[1]), float(lo[2]), float(hi[0]), float(hi[1]), float(hi[2]))
+    return (float(box[0]), float(box[1]), float(box[2]), float(box[3]), float(box[4]), float(box[5]))
+
+
+def _body_face_types(faces: Sequence[Any]) -> dict[str, dict[str, int]]:
+    per_body: dict[str, dict[str, int]] = {}
+    for face in faces:
+        bid = str(getattr(face, "body_id", "") or "")
+        kind = str(getattr(face, "surface_type", "") or "").lower()
+        counts = per_body.setdefault(bid, {})
+        counts[kind] = counts.get(kind, 0) + 1
+    return per_body
+
+
+def _bodies_z_overlap_ratio(b1: tuple[float, ...], b2: tuple[float, ...]) -> float:
+    overlap = max(0.0, min(b1[5], b2[5]) - max(b1[2], b2[2]))
+    min_h = max(1e-6, min(b1[5] - b1[2], b2[5] - b2[2]))
+    return overlap / min_h
+
+
+def _is_wrapping_feature(
+    core_bb: tuple[float, ...], feat_bb: tuple[float, ...]
+) -> bool:
+    if _bodies_z_overlap_ratio(core_bb, feat_bb) < 0.25:
+        return False
+    core_dx, core_dy = core_bb[3] - core_bb[0], core_bb[4] - core_bb[1]
+    feat_dx, feat_dy = feat_bb[3] - feat_bb[0], feat_bb[4] - feat_bb[1]
+    core_span = max(core_dx, core_dy, 1e-6)
+    feat_span = max(feat_dx, feat_dy)
+    cx_diff = abs((feat_bb[0] + feat_bb[3]) * 0.5 - (core_bb[0] + core_bb[3]) * 0.5)
+    cy_diff = abs((feat_bb[1] + feat_bb[4]) * 0.5 - (core_bb[1] + core_bb[4]) * 0.5)
+    return feat_span > core_span * 1.02 or math.hypot(cx_diff, cy_diff) <= 0.5 * core_span
+
+
+def _is_core_face_set(ft: dict[str, int]) -> bool:
+    return any(ft.get(k, 0) >= 1 for k in ("cylinder", "cone", "sphere"))
+
+
+def _split_core_and_features(
+    bodies: Sequence[Any], per_body: dict[str, dict[str, int]]
+) -> tuple[list[Any], list[Any]]:
+    cores: list[Any] = []
+    features: list[Any] = []
+    for body in bodies:
+        bid = str(getattr(body, "body_id", getattr(body, "id", "")) or "")
+        ft = per_body.get(bid, {})
+        if ft.get("bsplinesurface", 0) >= 1:
+            features.append(body)
+        elif _is_core_face_set(ft):
+            cores.append(body)
+    return cores, features
+
+
+def _looks_like_substrate_and_conformal_feature(
+    bodies: Sequence[Any], faces: Sequence[Any], face_types: dict[str, int]
+) -> bool:
+    """Detect a central mandrel/substrate body wrapped by helical or freeform feature body(ies)."""
+    if not (2 <= len(bodies) <= 4):
+        return False
+    if face_types.get("torus", 0) > 0 or face_types.get("bsplinesurface", 0) < 1:
+        return False
+    cores, features = _split_core_and_features(bodies, _body_face_types(faces))
+    if len(cores) != 1 or not features:
+        return False
+    core_bb = _body_bounds_tuple(cores[0])
+    if core_bb is None:
+        return False
+    feat_bbs = [_body_bounds_tuple(feat) for feat in features]
+    return all(bb is not None and _is_wrapping_feature(core_bb, bb) for bb in feat_bbs)
+
+
 def _looks_like_tube(bodies: Sequence[Any], face_types: dict[str, int]) -> bool:
     """Detect curved/straight hollow pipe assemblies (1-2 bodies with cylindrical/toroidal walls).
     识别弯管/直管装配（1~2 个实体且含圆柱/圆环/B样条管壁特征）。
@@ -289,7 +374,13 @@ def _looks_like_tube(bodies: Sequence[Any], face_types: dict[str, int]) -> bool:
     cyl = face_types.get("cylinder", 0)
     torus = face_types.get("torus", 0)
     bspline = face_types.get("bsplinesurface", 0)
-    return (torus >= 2) or (cyl >= 2 and (torus >= 1 or (len(bodies) == 2 and bspline >= 1)))
+    if (torus >= 2) or (cyl >= 2 and torus >= 1):
+        return True
+    if cyl >= 2 and len(bodies) == 2 and bspline >= 1:
+        b0 = _body_bounds_tuple(bodies[0])
+        b1 = _body_bounds_tuple(bodies[1])
+        return b0 is None or b1 is None or _bodies_z_overlap_ratio(b0, b1) <= 0.15
+    return False
 
 
 __all__ = [

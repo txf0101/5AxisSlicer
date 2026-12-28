@@ -141,17 +141,51 @@ def _intersect_edge_cylinder(
     return pts
 
 
+def _rdp_3d(pts: list[Vector3], tol: float) -> list[Vector3]:
+    """Iterative bounded Ramer-Douglas-Peucker preserving global chord error <= tol."""
+    n = len(pts)
+    if n <= 2:
+        return list(pts)
+    keep = [False] * n
+    keep[0] = keep[-1] = True
+    stack: list[tuple[int, int]] = [(0, n - 1)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= 1:
+            continue
+        ax, ay, az = pts[lo]
+        bx, by, bz = pts[hi]
+        abx, aby, abz = bx - ax, by - ay, bz - az
+        l2 = abx * abx + aby * aby + abz * abz
+        max_d, idx = -1.0, lo
+        for i in range(lo + 1, hi):
+            px, py, pz = pts[i]
+            t = ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / l2 if l2 > 1e-18 else 0.0
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            dx, dy, dz = px - (ax + t * abx), py - (ay + t * aby), pz - (az + t * abz)
+            d = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if d > max_d:
+                max_d, idx = d, i
+        if max_d > tol:
+            keep[idx] = True
+            stack.append((lo, idx))
+            stack.append((idx, hi))
+    return [pts[i] for i in range(n) if keep[i]]
+
+
 def _clean_closed_loop(
     chain: list[Vector3],
     *,
-    min_edge_mm: float = 0.03,
-    collinear_tol_mm: float = 0.005,
+    min_edge_mm: float = 0.005,
+    collinear_tol_mm: float = 0.002,
 ) -> tuple[Vector3, ...] | None:
-    """Remove micro-edges and near-collinear vertices so OCCT 2D offset stays well-conditioned."""
+    """Remove duplicate micro-edges and apply bounded RDP so curved fillets stay exact."""
     pts = list(chain[:-1])
     if len(pts) < 3:
         return None
-    # 1. Drop tiny micro-segments shorter than min_edge_mm
     filtered: list[Vector3] = [pts[0]]
     for pt in pts[1:]:
         if math.dist(filtered[-1], pt) >= min_edge_mm:
@@ -160,27 +194,13 @@ def _clean_closed_loop(
         filtered.pop()
     if len(filtered) < 3:
         return None
-    # 2. Drop near-collinear intermediate vertices (cross-product height < collinear_tol_mm)
-    simplified: list[Vector3] = []
-    m = len(filtered)
-    for i in range(m):
-        a = filtered[(i - 1) % m]
-        b = filtered[i]
-        c = filtered[(i + 1) % m]
-        ab = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-        ac = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-        ac_len = math.sqrt(ac[0] * ac[0] + ac[1] * ac[1] + ac[2] * ac[2])
-        if ac_len > 1e-9:
-            cx = ab[1] * ac[2] - ab[2] * ac[1]
-            cy = ab[2] * ac[0] - ab[0] * ac[2]
-            cz = ab[0] * ac[1] - ab[1] * ac[0]
-            height = math.sqrt(cx * cx + cy * cy + cz * cz) / ac_len
-            if height < collinear_tol_mm:
-                continue
-        simplified.append(b)
-    if len(simplified) < 3:
-        simplified = filtered
-    simplified.append(simplified[0])
+    split = max(range(1, len(filtered)), key=lambda i: math.dist(filtered[0], filtered[i]))
+    simplified = (
+        _rdp_3d(filtered[: split + 1], collinear_tol_mm)[:-1]
+        + _rdp_3d(filtered[split:] + [filtered[0]], collinear_tol_mm)
+    )
+    if len(simplified) < 4:
+        simplified = filtered + [filtered[0]]
     return tuple(simplified)
 
 

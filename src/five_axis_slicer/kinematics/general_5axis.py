@@ -86,19 +86,32 @@ def _solve_bc_rotary(
     *,
     preferred_c: float | None = None,
     pole_tol: float = 1.0e-6,
-) -> tuple[dict[str, float], bool]:
+) -> tuple[dict[str, float], bool, bool]:
     """Solve ``Rz(C) @ n_wp == Ry(B) @ (0, 0, -1) = (-sin B, 0, -cos B)``."""
     qx, qy, qz = down_axis
     b_abs = math.acos(_clamp(-qz, -1.0, 1.0))
     if math.sin(b_abs) <= pole_tol:
         c_val = preferred_c if preferred_c is not None else (0.0 if prev is None else prev["C"])
-        return {"B": 0.0, "C": float(c_val)}, prev is not None
+        return {"B": 0.0, "C": float(c_val)}, prev is not None, False
     branches = ((+b_abs, math.atan2(qy, -qx)), (-b_abs, math.atan2(-qy, qx)))
     ref_b = 0.0 if prev is None else float(prev["B"])
     ref_c = preferred_c if preferred_c is not None else (0.0 if prev is None else float(prev["C"]))
     best = _best_bc_candidate(branches, b_joint, c_joint, ref_b, ref_c, preferred_c)
-    chosen = branches[0] if best is None else best
-    return {"B": chosen[0], "C": chosen[1]}, False
+    if best is not None:
+        return {"B": best[0], "C": best[1]}, False, False
+    b_raw, c_base = min(branches, key=lambda pair: abs(pair[0] - ref_b))
+    b_val = _clamp_joint(b_raw, b_joint.soft_limit_min, b_joint.soft_limit_max)
+    c_unwrapped = c_base + 2.0 * math.pi * round((ref_c - c_base) / (2.0 * math.pi))
+    c_val = _clamp_joint(c_unwrapped, c_joint.soft_limit_min, c_joint.soft_limit_max)
+    return {"B": b_val, "C": c_val}, False, True
+
+
+def _clamp_joint(val: float, lo: float | None, hi: float | None) -> float:
+    if lo is not None and val < lo:
+        return lo
+    if hi is not None and val > hi:
+        return hi
+    return val
 
 
 def _solve_general_linear(
@@ -218,20 +231,24 @@ def _solve_general_rotary_step(
     fixed_axis: Vector3,
     prev_j: Mapping[str, float] | None,
     pref_c: float | None,
-) -> tuple[dict[str, float], bool, float]:
+    eff_down: Vector3 | None = None,
+) -> tuple[dict[str, float], bool, float, bool]:
     from .xyzac import _solve_rotary, _unit
 
     if is_bc:
-        rotary, singular = _solve_bc_rotary(
-            _unit(target.nozzle_axis), profile.joint_map["B"], profile.joint_map["C"],
+        nom = _unit(target.nozzle_axis)
+        axis = nom if eff_down is None else eff_down
+        rotary, singular, clamped = _solve_bc_rotary(
+            axis, profile.joint_map["B"], profile.joint_map["C"],
             prev_j, preferred_c=pref_c,
         )
-        return rotary, singular, rotary["B"]
+        tilted = math.dist(axis, nom) > 1.0e-4
+        return rotary, singular, rotary["B"], clamped or tilted
     rotary, singular = _solve_rotary(
         target, profile.joint_map["A"], profile.joint_map["C"], fixed_axis, prev_j,
         preferred_c=pref_c,
     )
-    return rotary, singular, rotary["A"]
+    return rotary, singular, rotary["A"], False
 
 
 def _preferred_c_for_phase(phase: float | None, state: dict[str, float | None]) -> float | None:
@@ -253,25 +270,31 @@ def solve_general_5axis_trajectory(
     angular_velocity_rad_s: float | None = None,
 ) -> Any:
     """Solve exact 5-axis IK for ``head_table_bc`` or workpiece-linear ``i3_ac``."""
+    from .orientation_avoidance import optimize_collision_free_orientations
     from .xyzac import MachineAxisSample, MachineAxisTrajectory, _transform_toolpath_point, _unit
 
     is_bc = is_head_table_bc_profile(profile)
     fixed_axis = _unit(fixed_machine_nozzle_axis)
+    targets = tuple(_transform_toolpath_point(pt, T_workpiece_from_build) for pt in toolpath.points)
+    eff_downs = optimize_collision_free_orientations(targets, architecture="head_table_bc", tool_length_mm=tool_length_mm)[0] if is_bc else None
     samples: list[MachineAxisSample] = []
     issues: list[ValidationIssue] = []
     pstate: dict[str, float | None] = {"phase_ref": None, "c_ref": None, "phase_sign": None}
     prev_j: Mapping[str, float] | None = None
     prev_p: ToolpathPoint | None = None
     prev_phase: float | None = None
-    elapsed = 0.0
-    for idx, point in enumerate(toolpath.points):
+    elapsed, clamped_count, first_clamped_id = 0.0, 0, ""
+    for idx, (point, target) in enumerate(zip(toolpath.points, targets)):
         if checkpoint is not None and (idx & 127) == 0:
             checkpoint()
-        target = _transform_toolpath_point(point, T_workpiece_from_build)
         phase = None if prescribed_angles_rad is None else float(prescribed_angles_rad[point.point_id])
-        rotary, singular, tilt_val = _solve_general_rotary_step(
-            target, profile, is_bc, fixed_axis, prev_j, _preferred_c_for_phase(phase, pstate)
+        rotary, singular, tilt_val, clamped = _solve_general_rotary_step(
+            target, profile, is_bc, fixed_axis, prev_j, _preferred_c_for_phase(phase, pstate),
+            None if eff_downs is None else eff_downs[idx],
         )
+        if clamped:
+            clamped_count += 1
+            first_clamped_id = first_clamped_id or point.point_id
         _update_phase_state(phase, singular, tilt_val, rotary["C"], pstate)
         joints, contact = _solve_general_linear(target.position, profile, rotary, tool_length_mm)
         pos_err, ang_err = _fk_check_general(target, profile, joints, tool_length_mm)
@@ -282,6 +305,8 @@ def solve_general_5axis_trajectory(
         _check_axis_limits(point.point_id, joints, profile, issues)
         samples.append(MachineAxisSample(point.point_id, elapsed, joints, contact, pos_err, ang_err, singular))
         prev_j, prev_p, prev_phase = joints, target, phase
+    if clamped_count > 0:
+        issues.append(ValidationIssue("bc.tilt_clamped_to_limit", IssueSeverity.WARNING, first_clamped_id, {"count": clamped_count}))
     return MachineAxisTrajectory._fast_create(
         f"{toolpath.toolpath_id}-{'bc' if is_bc else 'i3ac'}-v1",
         profile.profile_id, toolpath.toolpath_id, tuple(samples), tuple(issues), float(tool_length_mm),
