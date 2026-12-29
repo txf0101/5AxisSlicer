@@ -14,7 +14,12 @@ import shutil
 from tempfile import mkdtemp
 from typing import Any
 
-from ..algorithms.curve.chain import CurvePlan, build_curve_plan, project_point_to_face
+from ..algorithms.curve.chain import (
+    CurvePlan,
+    build_curve_plan,
+    project_point_to_face,
+    project_point_to_face_group,
+)
 from ..algorithms.curve.toolpath import generate_curve_toolpath
 from ..kinematics.xyzac import MachineAxisTrajectory, solve_xyzac_trajectory
 from ..manufacturing.coordinates import RigidTransform
@@ -32,6 +37,13 @@ from ..models import CadModel, Vector3
 from ..validation.indexed_tube import CollisionBox, ValidationMetric
 from .gcode_readback import GCodeReadbackReport
 from .indexed_tube import postprocess_indexed_gcode, readback_indexed_gcode
+from .process_gcode import (
+    ProcessGCodeSettings,
+    apply_process_settings,
+    unwrap_checked_process_gcode,
+    wrap_process_gcode,
+)
+from .thermal_program import ThermalProgramParameters, unwrap_checked_thermal_program, wrap_thermal_program
 
 CURVE_PRODUCT_STATE_SCHEMA_VERSION = 1
 CURVE_ALGORITHM_VERSIONS = {
@@ -92,6 +104,8 @@ class CurveProductResult:
     manifest: GeneratedResultManifest
     gcode: str
     readback: GCodeReadbackReport
+    axis_names: tuple[str, ...] = ()
+    thermal_parameters: ThermalProgramParameters | None = None
 
     @property
     def preview_toolpath(self) -> GeneratedToolpath:
@@ -173,6 +187,8 @@ def generate_curve_product(
     obstacles: tuple[CollisionBox, ...] = (),
     check_ipw: bool = False,
     cancelled: CancelCheck | None = None,
+    thermal_parameters: ThermalProgramParameters | None = None,
+    process_settings: ProcessGCodeSettings | None = None,
 ) -> CurveProductResult:
     _checkpoint(cancelled)
     plan = build_curve_plan(
@@ -185,6 +201,8 @@ def generate_curve_product(
     )
     project = _surface_projector(model, operation, T_build_from_source)
     toolpath = generate_curve_toolpath(plan, operation, cancelled=cancelled, project_point=project)
+    if process_settings is not None:
+        toolpath = apply_process_settings(toolpath, process_settings)
     _checkpoint(cancelled)
     trajectory = solve_xyzac_trajectory(
         toolpath,
@@ -199,7 +217,16 @@ def generate_curve_product(
     if not manifest.ready_for_export:
         return _blocked_result(operation, plan, toolpath, trajectory, validation, manifest)
     return _postprocessed_result(
-        operation, machine, nozzle, plan, toolpath, trajectory, validation, manifest
+        operation,
+        machine,
+        nozzle,
+        plan,
+        toolpath,
+        trajectory,
+        validation,
+        manifest,
+        thermal_parameters=thermal_parameters,
+        process_settings=process_settings,
     )
 
 
@@ -208,14 +235,22 @@ def _surface_projector(
     operation: CurveOperationDefinition,
     transform: RigidTransform,
 ) -> Callable[[Vector3], Vector3] | None:
-    if operation.operation_type != "curve_offset_buildup" or not operation.geometry.normal_face:
+    if operation.operation_type != "curve_offset_buildup":
         return None
-    face_id = operation.geometry.normal_face.object_id
+    support_ids = operation.geometry.support_face_ids
+    if not support_ids and not operation.geometry.normal_face:
+        return None
+    face_ids = support_ids or (operation.geometry.normal_face.object_id,)  # type: ignore[union-attr]
     inverse = transform.inverse()
 
     def project(build_point: Vector3) -> Vector3:
         source_point = inverse.transform_point(build_point)
-        return transform.transform_point(project_point_to_face(model, face_id, source_point))
+        projected = (
+            project_point_to_face(model, face_ids[0], source_point)
+            if len(face_ids) == 1
+            else project_point_to_face_group(model, face_ids, source_point)
+        )
+        return transform.transform_point(projected)
 
     return project
 
@@ -272,9 +307,12 @@ def _postprocessed_result(
     trajectory: MachineAxisTrajectory,
     validation: CurveValidationReport,
     manifest: GeneratedResultManifest,
+    *,
+    thermal_parameters: ThermalProgramParameters | None = None,
+    process_settings: ProcessGCodeSettings | None = None,
 ) -> CurveProductResult:
     marker = CURVE_MARKERS[operation.operation_type]
-    gcode = postprocess_indexed_gcode(
+    motion_gcode = postprocess_indexed_gcode(
         toolpath,
         trajectory,
         machine,
@@ -282,8 +320,17 @@ def _postprocessed_result(
         header=f"5AxisSclicer {marker} {operation.name}",
         marker_tag=marker,
     )
+    gcode = motion_gcode
+    checked_gcode = motion_gcode
+    if process_settings is not None:
+        gcode = wrap_process_gcode(gcode, toolpath, process_settings)
+    if thermal_parameters is not None:
+        gcode = wrap_thermal_program(gcode, thermal_parameters)
+        checked_gcode = unwrap_checked_thermal_program(gcode, thermal_parameters)
+    if process_settings is not None:
+        checked_gcode = unwrap_checked_process_gcode(checked_gcode)
     readback = readback_indexed_gcode(
-        gcode, toolpath, trajectory, machine, nozzle, marker_tag=marker
+        checked_gcode, toolpath, trajectory, machine, nozzle, marker_tag=marker
     )
     if not readback.passed:
         manifest = replace(
@@ -301,6 +348,8 @@ def _postprocessed_result(
         manifest,
         gcode,
         readback,
+        tuple(j.joint_id for j in machine.joints),
+        thermal_parameters,
     )
 
 
@@ -573,17 +622,10 @@ def _write_artifacts(
         span_pct=24,
     )
     _write_json(directory / "manifest.json", result.to_json())
-    rows = (
-        (
-            sample.source_point_id,
-            f"{sample.time_s:.9f}",
-            *(f"{sample.joint_positions.get(axis, 0.0):.9f}" for axis in ("X", "Y", "Z", "A", "C")),
-        )
-        for sample in result.trajectory.samples
-    )
+    header, rows = _curve_axes_csv_spec(result)
     write_csv_streaming(
         directory / "machine_axes.csv",
-        ("source_point_id", "time_s", "X", "Y", "Z", "A_rad", "C_rad"),
+        header,
         rows,
         len(result.trajectory.samples),
         cancelled=cancelled,
@@ -591,6 +633,32 @@ def _write_artifacts(
         base_pct=75,
         span_pct=20,
     )
+
+
+def _curve_axes_csv_spec(result: CurveProductResult) -> tuple[tuple[str, ...], Any]:
+    axis_names = (
+        tuple(result.axis_names)
+        if getattr(result, "axis_names", ())
+        else (
+            tuple(result.trajectory.samples[0].joint_positions.keys())
+            if result.trajectory.samples
+            else ("X", "Y", "Z", "A", "C")
+        )
+    )
+    rows = (
+        (
+            sample.source_point_id,
+            f"{sample.time_s:.9f}",
+            *(f"{sample.joint_positions.get(axis, 0.0):.9f}" for axis in axis_names),
+        )
+        for sample in result.trajectory.samples
+    )
+    header = (
+        "source_point_id",
+        "time_s",
+        *(axis if axis in {"X", "Y", "Z"} else f"{axis}_rad" for axis in axis_names),
+    )
+    return header, rows
 
 
 def _write_json(path: Path, value: Any) -> None:

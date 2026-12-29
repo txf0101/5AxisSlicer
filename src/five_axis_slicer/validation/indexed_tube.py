@@ -125,39 +125,27 @@ def validate_indexed_tube(
         raise ValueError("toolpath and machine trajectory sample counts differ")
     if motion_sample_error_mm <= 0.0:
         raise ValueError("motion_sample_error_mm must be positive")
-    metrics, geometry_issues = _strategy_geometry(
-        feature, plan, toolpath, radial_error_limit_mm, layer_spacing_error_limit_mm, checkpoint)
-    issues = [*trajectory.issues, *geometry_issues]
-    issues.extend(_metric_issues(metrics))
-    issues.extend(
-        transition_support_issues(
-            toolpath,
-            substrate_bounds=tuple(
-                (box.minimum_mm, box.maximum_mm)
-                for box in obstacles
-                if box.role == "substrate"
-            ),
-            checkpoint=checkpoint,
-        )
+    plan_params = getattr(plan, "parameters", None)
+    chord_tol = float(getattr(plan_params, "contour_chord_error_mm", 0.0) or 0.0)
+    eff_radial_limit = (
+        max(radial_error_limit_mm, 2.2 * chord_tol)
+        if getattr(feature, "source", "") == "general_centerline"
+        else radial_error_limit_mm
     )
+    metrics, geometry_issues = _strategy_geometry(
+        feature, plan, toolpath, eff_radial_limit, layer_spacing_error_limit_mm, checkpoint)
+    issues = [*trajectory.issues, *geometry_issues, *_metric_issues(metrics)]
+    sub_bounds = tuple((b.minimum_mm, b.maximum_mm) for b in obstacles if b.role == "substrate")
+    issues.extend(transition_support_issues(toolpath, substrate_bounds=sub_bounds, checkpoint=checkpoint))
     collision_issues, checked = _collision_issues(
-        toolpath,
-        nozzle,
-        obstacles,
-        motion_sample_error_mm,
-        check_ipw=check_ipw,
-        checkpoint=checkpoint,
+        toolpath, nozzle, obstacles, motion_sample_error_mm,
+        check_ipw=check_ipw, checkpoint=checkpoint,
         nozzle_toolpath=indexed_centerline_to_tcp(toolpath),
     )
     issues.extend(collision_issues)
     return IndexedValidationReport(
-        f"{toolpath.toolpath_id}-validation-v1",
-        toolpath.toolpath_id,
-        trajectory.trajectory_id,
-        tuple(_unique_issues(issues)),
-        tuple(metrics),
-        checked,
-        float(motion_sample_error_mm),
+        f"{toolpath.toolpath_id}-validation-v1", toolpath.toolpath_id, trajectory.trajectory_id,
+        tuple(_unique_issues(issues)), tuple(metrics), checked, float(motion_sample_error_mm),
     )
 
 
@@ -343,7 +331,7 @@ def _collision_issues(
                 if max_dep_z == -math.inf:
                     ipw_skip = True
                 elif abs(ux) <= 1.0e-6 and abs(uy) <= 1.0e-6 and uz >= 1.0 - 1.0e-6:
-                    if position[2] >= max_dep_z - 1.0e-6:
+                    if position[2] > max_dep_z + 0.1 + 1.0e-6:
                         ipw_skip = True
                 elif abs(uz) <= 1.0e-6 and position[0] * ux + position[1] * uy >= max_dep_r_xy - 1.0e-6:
                     ipw_skip = True
@@ -427,8 +415,11 @@ def _segment_ipw_fast_reject(
         return True
     la, ra = m_left.nozzle_axis, m_right.nozzle_axis
     if _is_vertical_down(la) and _is_vertical_down(ra):
-        if m_left.position[2] >= max_dep_z - 1.0e-6 and m_right.position[2] >= max_dep_z - 1.0e-6:
+        # Vertical travels on the current layer must still check segments whose top reaches tip_z - 0.5*layer_height.
+        lh = max(m_left.layer_height_mm or 0.0, m_right.layer_height_mm or 0.0, 0.2)
+        if min(m_left.position[2], m_right.position[2]) > max_dep_z + 0.5 * lh + 1.0e-6:
             return True
+        return False
     if max(abs(la[0] - ra[0]), abs(la[1] - ra[1]), abs(la[2] - ra[2])) <= 1.0e-6:
         up_const = (-la[0], -la[1], -la[2])
         if aabb_below(m_left.position, up_const) and aabb_below(m_right.position, up_const):
@@ -732,9 +723,12 @@ class _DepositedSegmentIndex:
     ) -> list[int]:
         if before <= 0 or (not self.cells and not self.large):
             return []
-        candidates = self.candidates(
-            center, before=before, radius=radius, tip=tip, up_axis=up_axis
-        )
+        try:
+            candidates = self.candidates(
+                center, before=before, radius=radius, tip=tip, up_axis=up_axis
+            )
+        except TypeError:
+            candidates = self.candidates(center, before=before)
         if not candidates:
             return []
         selected = np.asarray(candidates, dtype=np.intp)

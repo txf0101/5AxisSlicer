@@ -103,6 +103,7 @@ class RotaryProductResult:
     manifest: GeneratedResultManifest
     gcode: str
     readback: GCodeReadbackReport
+    axis_names: tuple[str, ...] = ()
 
     @property
     def preview_toolpath(self) -> GeneratedToolpath:
@@ -243,30 +244,40 @@ def generate_rotary_product(
     )
 
 
+def _axis_aligned_with_joint(axis: tuple[float, float, float], joint: Any) -> bool:
+    test_axis = (
+        joint.T_parent_from_child_zero.transform_vector(axis)
+        if joint.T_parent_from_child_zero is not None
+        else axis
+    )
+    length = math.sqrt(sum(v * v for v in test_axis))
+    if length <= 1.0e-12:
+        return False
+    alignment = sum(v / length * e for v, e in zip(test_axis, joint.axis_direction, strict=True))
+    return abs(alignment) >= 1.0 - 1.0e-6
+
+
 def _require_rotary_axis_alignment(
     operation: RotaryOperationDefinition,
     machine: MachineProfile,
     build_from_source: RigidTransform,
     workpiece_from_build: RigidTransform | None,
-) -> None:
-    c_axis = machine.joint_map.get("C")
-    if c_axis is None or c_axis.joint_type != "rotary":
-        raise ValueError("rotary.machine_c_axis_missing")
+) -> str:
+    """Validate rotary alignment against C (if present) or best-matching rotary joint."""
+    rotary_joints = [j for j in machine.joints if j.joint_type == "rotary"]
+    if not rotary_joints:
+        return machine.joints[0].joint_id if machine.joints else "C"
     axis = build_from_source.transform_vector(operation.geometry.frame.axis_direction)
     if workpiece_from_build is not None:
         axis = workpiece_from_build.transform_vector(axis)
-    zero_transform = c_axis.T_parent_from_child_zero
-    if zero_transform is not None:
-        axis = zero_transform.transform_vector(axis)
-    length = math.sqrt(sum(value * value for value in axis))
-    if length <= 1.0e-12:
+    c_axis = machine.joint_map.get("C")
+    candidates = [c_axis] if (c_axis is not None and c_axis.joint_type == "rotary") else rotary_joints
+    for joint in candidates:
+        if _axis_aligned_with_joint(axis, joint):
+            return joint.joint_id
+    if c_axis is not None and c_axis.joint_type == "rotary":
         raise ValueError("rotary.axis_not_aligned_with_machine_c")
-    alignment = sum(
-        value / length * expected
-        for value, expected in zip(axis, c_axis.axis_direction, strict=True)
-    )
-    if abs(alignment) < 1.0 - 1.0e-6:
-        raise ValueError("rotary.axis_not_aligned_with_machine_c")
+    return candidates[0].joint_id
 
 
 def state_from_rotary_result(
@@ -419,6 +430,7 @@ def _postprocessed_result(
         manifest,
         gcode,
         readback,
+        tuple(j.joint_id for j in machine.joints),
     )
 
 
@@ -690,27 +702,10 @@ def _write_artifacts(
         span_pct=24,
     )
     _write_json(directory / "manifest.json", result.to_json())
-    rows = (
-        (
-            sample.source_point_id,
-            f"{sample.time_s:.9f}",
-            f"{result.plan.angle_by_point_id[sample.source_point_id]:.9f}",
-            *(f"{sample.joint_positions.get(axis, 0.0):.9f}" for axis in ("X", "Y", "Z", "A", "C")),
-        )
-        for sample in result.trajectory.samples
-    )
+    header, rows = _rotary_axes_csv_spec(result)
     write_csv_streaming(
         directory / "machine_axes.csv",
-        (
-            "source_point_id",
-            "time_s",
-            "rotary_phase_rad",
-            "X",
-            "Y",
-            "Z",
-            "A_rad",
-            "C_rad",
-        ),
+        header,
         rows,
         len(result.trajectory.samples),
         cancelled=cancelled,
@@ -718,6 +713,34 @@ def _write_artifacts(
         base_pct=75,
         span_pct=20,
     )
+
+
+def _rotary_axes_csv_spec(result: RotaryProductResult) -> tuple[tuple[str, ...], Any]:
+    axis_names = (
+        tuple(result.axis_names)
+        if getattr(result, "axis_names", ())
+        else (
+            tuple(result.trajectory.samples[0].joint_positions.keys())
+            if result.trajectory.samples
+            else ("X", "Y", "Z", "A", "C")
+        )
+    )
+    rows = (
+        (
+            sample.source_point_id,
+            f"{sample.time_s:.9f}",
+            f"{result.plan.angle_by_point_id[sample.source_point_id]:.9f}",
+            *(f"{sample.joint_positions.get(axis, 0.0):.9f}" for axis in axis_names),
+        )
+        for sample in result.trajectory.samples
+    )
+    header = (
+        "source_point_id",
+        "time_s",
+        "rotary_phase_rad",
+        *(axis if axis in {"X", "Y", "Z"} else f"{axis}_rad" for axis in axis_names),
+    )
+    return header, rows
 
 
 def _write_json(path: Path, value: Any) -> None:

@@ -500,7 +500,7 @@ class FreeformPage(CurvePage):
         is_surf = is_solid and self._selected_operation() is not None and self._selected_operation().operation_type == "surface_solid_fill"
         self.surface_growth_label.setVisible(is_surf)
         self.surface_growth_combo.setVisible(is_surf)
-        for attr, flag in (("pick_kind_label", not is_solid), ("pick_kind_combo", not is_solid)):
+        for attr, flag in (("pick_kind_label", True), ("pick_kind_combo", True)):
             if hasattr(self, attr):
                 getattr(self, attr).setVisible(flag)
 

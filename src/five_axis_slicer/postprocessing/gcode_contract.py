@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import math
 
-from ..manufacturing.resources import NozzleProfile
+from ..manufacturing.fff_physics import (
+    DEFAULT_FILAMENT_DIAMETER_MM,
+    filament_area_mm2 as _physics_filament_area_mm2,
+)
+from ..manufacturing.resources import MaterialProfile, NozzleProfile
 from ..manufacturing.toolpath import GeneratedToolpath, ToolpathEvent
 
 _ANNOTATION_EVENTS = frozenset(
@@ -12,12 +16,47 @@ _ANNOTATION_EVENTS = frozenset(
 )
 
 
-def filament_area_mm2(nozzle: NozzleProfile) -> float:
-    diameter = nozzle.filament_diameter_mm
-    area = math.pi * (diameter * 0.5) ** 2
-    if not math.isfinite(diameter) or diameter <= 0.0 or not math.isfinite(area) or area <= 0.0:
-        raise ValueError("filament diameter must define a finite positive cross section")
-    return area
+def _positive_diameter(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    diameter = float(value)
+    if not math.isfinite(diameter) or diameter <= 0.0:
+        return None
+    return diameter
+
+
+def filament_diameter_mm_for_setup(
+    nozzle: NozzleProfile | None = None,
+    material: MaterialProfile | None = None,
+) -> float:
+    """Resolve active filament diameter: MaterialProfile -> NozzleProfile -> 1.75 mm."""
+    if material is not None:
+        mat_d = _positive_diameter(getattr(material, "filament_diameter_mm", None))
+        if mat_d is not None:
+            return mat_d
+    if nozzle is not None:
+        noz_d = _positive_diameter(getattr(nozzle, "filament_diameter_mm", None))
+        if noz_d is not None:
+            return noz_d
+    return DEFAULT_FILAMENT_DIAMETER_MM
+
+
+def filament_area_mm2_for_setup(
+    nozzle: NozzleProfile | None = None,
+    material: MaterialProfile | None = None,
+) -> float:
+    """Return raw filament cross-section using MaterialProfile -> NozzleProfile -> 1.75 mm."""
+    return _physics_filament_area_mm2(filament_diameter_mm_for_setup(nozzle, material))
+
+
+def filament_area_mm2(
+    nozzle: NozzleProfile,
+    *,
+    material: MaterialProfile | None = None,
+) -> float:
+    if material is not None:
+        return filament_area_mm2_for_setup(nozzle, material)
+    return _physics_filament_area_mm2(nozzle.filament_diameter_mm)
 
 
 def event_extrusion_mm(event: ToolpathEvent) -> float | None:

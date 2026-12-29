@@ -11,8 +11,10 @@ from dataclasses import dataclass
 import math
 
 import cadquery as cq
+from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffset
-from OCP.GeomAbs import GeomAbs_Arc
+from OCP.GCPnts import GCPnts_UniformDeflection
+from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Circle, GeomAbs_Line
 
 from ...models import Vector3
 from ...step_topology import sample_edge_points
@@ -72,11 +74,12 @@ def inset_region(region: PlanarRegion, distance_mm: float) -> tuple[PlanarRegion
         raise PlanarOffsetError(*problem)
     outers = [loop for loop in loops if _area(loop) > 0]
     holes = [loop for loop in loops if _area(loop) < 0]
+    assigned = assign_direct_holes(outers, holes, _contains, _area)
     return tuple(
         PlanarRegion(
             f"{region.region_id}-inset-{index}",
             outer,
-            tuple(hole for hole in holes if _contains(hole[0], outer)),
+            assigned[index - 1],
         )
         for index, outer in enumerate(outers, 1)
     )
@@ -231,14 +234,103 @@ def _offset_holed_face(face, distance_mm):
     return offset_holed_face_fast(face, distance_mm, sys.modules[__name__])
 
 
+def _loop_depth(
+    point: Vector3,
+    target_area: float,
+    all_loops: list[tuple[tuple[Vector3, ...], float]],
+    contains,
+) -> int:
+    return sum(1 for cand, c_area in all_loops if c_area > target_area and contains(point, cand))
+
+
+def _immediate_outer_index(
+    hole: tuple[Vector3, ...],
+    h_area: float,
+    outers: list[tuple[Vector3, ...]],
+    outer_areas: list[float],
+    outer_depths: list[int],
+    all_loops: list[tuple[tuple[Vector3, ...], float]],
+    contains,
+) -> int:
+    h_depth = _loop_depth(hole[0], h_area, all_loops, contains)
+    best_idx, best_area = -1, math.inf
+    for idx, (outer, o_area, o_depth) in enumerate(zip(outers, outer_areas, outer_depths, strict=True)):
+        if o_depth + 1 == h_depth and h_area < o_area < best_area and contains(hole[0], outer):
+            best_idx, best_area = idx, o_area
+    return best_idx
+
+
+def assign_direct_holes(
+    outers: list[tuple[Vector3, ...]],
+    holes: list[tuple[Vector3, ...]],
+    contains_fn=None,
+    area_fn=None,
+) -> tuple[tuple[tuple[Vector3, ...], ...], ...]:
+    """Assign each hole only to its immediate enclosing outer polygon (depth + 1)."""
+    contains = _contains if contains_fn is None else contains_fn
+    area = _area if area_fn is None else area_fn
+    if not outers:
+        return ()
+    buckets: list[list[tuple[Vector3, ...]]] = [[] for _ in outers]
+    outer_areas = [abs(area(outer)) for outer in outers]
+    all_loops = [(lp, abs(area(lp))) for lp in (*outers, *holes)]
+    outer_depths = [_loop_depth(outer[0], o_area, all_loops, contains) for outer, o_area in zip(outers, outer_areas, strict=True)]
+    for hole in holes:
+        idx = _immediate_outer_index(hole, abs(area(hole)), outers, outer_areas, outer_depths, all_loops, contains)
+        if idx >= 0:
+            buckets[idx].append(hole)
+    return tuple(tuple(bucket) for bucket in buckets)
+
+
+def sample_edge_chord_deflection(
+    edge: object,
+    max_deflection_mm: float = 0.01,
+    *,
+    min_points: int = 8,
+    max_points: int = 512,
+) -> list[Vector3]:
+    """Sample a curved OCCT edge by chord deflection (<= 0.01 mm, clamped [8, 512])."""
+    curve = BRepAdaptor_Curve(edge)
+    first = float(curve.FirstParameter())
+    last = float(curve.LastParameter())
+    if not math.isfinite(first) or not math.isfinite(last) or first == last:
+        return []
+    ctype = curve.GetType()
+    if ctype == GeomAbs_Line:
+        return sample_edge_points(edge, 1)
+    if ctype == GeomAbs_Circle:
+        radius = float(curve.Circle().Radius())
+        sweep = abs(last - first)
+        eff_defl = min(max_deflection_mm, 0.0008) if radius < 2.0 else max_deflection_mm
+        if radius > eff_defl and radius > 1.0e-9:
+            cos_half = max(-1.0, min(1.0, 1.0 - eff_defl / radius))
+            step_ang = max(1.0e-4, 2.0 * math.acos(cos_half))
+            n_seg = max(min_points - 1, min(max_points - 1, math.ceil(sweep / step_ang)))
+            return sample_edge_points(edge, n_seg)
+    try:
+        defl = GCPnts_UniformDeflection(curve, max(1.0e-5, float(max_deflection_mm)), first, last)
+        if defl.IsDone() and defl.NbPoints() >= 2:
+            raw = [
+                (float(p.X()), float(p.Y()), float(p.Z()))
+                for p in (defl.Value(i) for i in range(1, defl.NbPoints() + 1))
+            ]
+            if len(raw) <= max_points:
+                return raw
+            return sample_edge_points(edge, max_points - 1)
+    except Exception:
+        pass
+    return sample_edge_points(edge, min(max_points - 1, max(min_points - 1, 24)))
+
+
 def _faces_from_offset_loops(loops):
     outers = [loop for loop in loops if _area(loop) > 0]
     holes = [loop for loop in loops if _area(loop) < 0]
+    assigned = assign_direct_holes(outers, holes, _contains, _area)
     faces = [
         cq.Face.makeFromWires(
-            _wire(outer), [_wire(hole) for hole in holes if _contains(hole[0], outer)]
+            _wire(outer), [_wire(hole) for hole in hole_group]
         )
-        for outer in outers
+        for outer, hole_group in zip(outers, assigned, strict=True)
     ]
     return cq.Compound.makeCompound(faces)
 
@@ -268,27 +360,35 @@ def _wire(loop: tuple[Vector3, ...]) -> cq.Wire:
 
 def _wire_loop(wire: cq.Wire) -> tuple[Vector3, ...]:
     chains = [
-        sample_edge_points(
-            edge.wrapped,
-            1 if edge.geomType() == "LINE" or edge.Length() < 0.25 else min(12, max(2, int(edge.Length() / 0.25))),
-        )
+        sample_edge_chord_deflection(edge.wrapped, max_deflection_mm=0.01)
         for edge in wire.Edges()
     ]
     chains = [chain for chain in chains if len(chain) >= 2]
     if not chains:
         return ()
-    loop = chains.pop(0)
+    loop = list(chains.pop(0))
     while chains:
         end = loop[-1]
-        options = [
-            (math.dist(end, point), index, reverse)
-            for index, chain in enumerate(chains)
-            for point, reverse in ((chain[0], False), (chain[-1], True))
-        ]
-        distance, index, reverse = min(options)
-        if distance > 0.25:
-            raise ValueError(f"offset wire has a {distance:g} mm gap")
-        chain = chains.pop(index)
+        # Fast exact-match path avoids O(N^2) scans on dense chord-sampled wires.
+        matched = -1
+        reverse = False
+        for index, chain in enumerate(chains):
+            if math.dist(end, chain[0]) <= 1.0e-5:
+                matched, reverse = index, False
+                break
+            if math.dist(end, chain[-1]) <= 1.0e-5:
+                matched, reverse = index, True
+                break
+        if matched < 0:
+            options = [
+                (math.dist(end, point), index, rev)
+                for index, chain in enumerate(chains)
+                for point, rev in ((chain[0], False), (chain[-1], True))
+            ]
+            distance, matched, reverse = min(options)
+            if distance > 0.25:
+                raise ValueError(f"offset wire has a {distance:g} mm gap")
+        chain = chains.pop(matched)
         if reverse:
             chain.reverse()
         loop.extend(chain[1:])

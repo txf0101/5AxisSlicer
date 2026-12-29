@@ -114,6 +114,8 @@ def _append_path(
     parameters = operation.parameters
     _append_retract(events, operation, path, len(points))
     first, following = samples[0], samples[1]
+    if path_index > 0 and points:
+        _append_normal_hop(points, operation, path, first)
     points.append(
         ToolpathPoint(
             f"point-{len(points) + 1:07d}",
@@ -142,6 +144,46 @@ def _append_path(
                 path.region_id,
                 duration_s=parameters.dwell_s,
                 context={"sequence_index": len(points)},
+            )
+        )
+
+
+def _append_normal_hop(
+    points: list[ToolpathPoint],
+    operation: CurveOperationDefinition,
+    path: CurvePathDefinition,
+    target: CurveSample,
+) -> None:
+    """Insert retracted normal-hop departure/transit points between multi-pass/layer curves."""
+    parameters = operation.parameters
+    prev = points[-1]
+    prev_n = prev.surface_normal or _negate(prev.nozzle_axis)
+    # Direct normal step-up (e.g. serpentine curve_multi_pass) needs no redundant plunge.
+    delta = _subtract(target.position, prev.position)
+    axial_step = _dot(delta, prev_n)
+    lateral_dist = math.sqrt(max(0.0, _dot(delta, delta) - axial_step * axial_step))
+    if lateral_dist <= parameters.bead_width_mm * 0.5 and abs(axial_step) <= parameters.layer_height_mm * 2.0:
+        return
+    hop_mm = max(1.0, parameters.layer_height_mm * 2.0)
+    depart = _add(prev.position, _scale(prev_n, hop_mm))
+    approach = _add(target.position, _scale(target.surface_normal, hop_mm))
+    hop_feed = min(parameters.travel_feedrate_mm_min, parameters.feedrate_mm_min * 0.5)
+    for pos, normal in ((depart, prev_n), (approach, target.surface_normal)):
+        if math.dist(points[-1].position, pos) <= 1.0e-9:
+            continue
+        points.append(
+            ToolpathPoint(
+                f"point-{len(points) + 1:07d}",
+                pos,
+                _segment_tangent(points[-1].position, pos),
+                _negate(normal),
+                operation.operation_id,
+                operation.operation_type,
+                path.layer_id,
+                path.region_id,
+                "travel",
+                surface_normal=normal,
+                feedrate_mm_min=hop_feed,
             )
         )
 

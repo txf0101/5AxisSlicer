@@ -851,28 +851,23 @@ def _append_plan_point(
     volume_mm3: float,
 ) -> None:
     parameters = operation.parameters
+    tilt, base_n = math.radians(parameters.nozzle_lead_tilt_deg), _scale(sample.normal, -1.0)
+    ax = operation.geometry.frame.axis_direction
+    c, s = math.cos(tilt), math.sin(tilt)
+    nozzle_axis = (
+        _unit((base_n[0] * c + ax[0] * s, base_n[1] * c + ax[1] * s, base_n[2] * c + ax[2] * s), "rotary.nozzle_axis_invalid")
+        if abs(tilt) > _EPSILON
+        else base_n
+    )
     points.append(
         RotaryPlanPoint(
-            point_id=f"point-{len(points) + 1:07d}",
-            position=sample.position,
-            tangent=sample.tangent,
-            surface_normal=sample.normal,
-            nozzle_axis=_scale(sample.normal, -1.0),
-            unwrapped_angle_rad=sample.angle_rad,
-            axial_mm=sample.axial_mm,
-            radius_mm=sample.radius_mm,
-            stage_id=operation.operation_type,
-            layer_id=path.layer_id,
-            region_id=path.region_id,
-            point_type=point_type,
-            extrusion_role=extrusion_role,
-            feedrate_mm_min=feedrate_mm_min,
-            bead_width_mm=(
-                (path.bead_width_mm or parameters.bead_width_mm)
-                if point_type == "deposition"
-                else None
-            ),
-            layer_height_mm=(parameters.layer_height_mm if point_type == "deposition" else None),
+            point_id=f"point-{len(points) + 1:07d}", position=sample.position, tangent=sample.tangent,
+            surface_normal=sample.normal, nozzle_axis=nozzle_axis, unwrapped_angle_rad=sample.angle_rad,
+            axial_mm=sample.axial_mm, radius_mm=sample.radius_mm, stage_id=operation.operation_type,
+            layer_id=path.layer_id, region_id=path.region_id, point_type=point_type,
+            extrusion_role=extrusion_role, feedrate_mm_min=feedrate_mm_min,
+            bead_width_mm=(path.bead_width_mm or parameters.bead_width_mm) if point_type == "deposition" else None,
+            layer_height_mm=parameters.layer_height_mm if point_type == "deposition" else None,
             material_volume_mm3=volume_mm3,
         )
     )
@@ -945,9 +940,7 @@ def _surface_sample(
         _scale(frame.zero_direction, -math.sin(angle)),
         _scale(frame.transverse_direction, math.cos(angle)),
     )
-    slope = (profile.radius_end_mm - profile.radius_start_mm) / (
-        profile.axial_end_mm - profile.axial_start_mm
-    )
+    slope = profile.slope_at(axial)
     dr_dtheta = slope * ds_dtheta
     source_position = _add(
         frame.axis_origin_mm,

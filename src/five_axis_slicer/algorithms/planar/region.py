@@ -313,6 +313,58 @@ def _bounds_corners(minimum: Vector3, maximum: Vector3) -> tuple[Vector3, ...]:
     )
 
 
+def _adaptive_section_segments(
+    shape: object,
+    fallback_segments: int,
+    max_deflection_mm: float = 0.01,
+) -> int:
+    """Compute chord-deflection segment count (<= 0.01 mm, clamped [8, 512]) for curved edges."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    needed = max(8, min(96, int(fallback_segments)))
+    explorer = TopExp_Explorer(shape, TopAbs_EDGE)
+    saw_curve = False
+    while explorer.More():
+        edge = TopoDS.Edge_s(explorer.Current())
+        curve = BRepAdaptor_Curve(edge)
+        ctype = curve.GetType()
+        if ctype != GeomAbs_Line:
+            saw_curve = True
+            first, last = float(curve.FirstParameter()), float(curve.LastParameter())
+            if ctype == GeomAbs_Circle:
+                radius = float(curve.Circle().Radius())
+                if radius > max_deflection_mm and radius > 1.0e-9:
+                    cos_half = max(-1.0, min(1.0, 1.0 - max_deflection_mm / radius))
+                    step_ang = max(1.0e-4, 2.0 * math.acos(cos_half))
+                    needed = max(needed, min(128, math.ceil(abs(last - first) / step_ang)))
+            else:
+                needed = max(needed, 64)
+        explorer.Next()
+    return min(128, max(8, needed)) if saw_curve else max(8, min(96, int(fallback_segments)))
+
+
+def _simplify_collinear(loop: tuple[Vector3, ...], tol: float = 1.0e-7) -> tuple[Vector3, ...]:
+    verts = loop[:-1]
+    if len(verts) <= 3:
+        return loop
+    kept: list[Vector3] = []
+    n = len(verts)
+    for i in range(n):
+        a, b, c = verts[i - 1], verts[i], verts[(i + 1) % n]
+        dx, dy = c[0] - a[0], c[1] - a[1]
+        span = math.hypot(dx, dy)
+        dist = abs(dx * (b[1] - a[1]) - dy * (b[0] - a[0])) / span if span > 1.0e-12 else 0.0
+        if dist > tol:
+            kept.append(b)
+    if len(kept) < 3:
+        return loop
+    return (*kept, kept[0])
+
+
 def _recover_loops(
     shape: object,
     sample_segments: int,
@@ -321,12 +373,14 @@ def _recover_loops(
     allow_bounded_topology_repair: bool = False,
 ) -> list[tuple[Vector3, ...]]:
     try:
-        return recover_section_loops(
+        adaptive = _adaptive_section_segments(shape, sample_segments)
+        raw = recover_section_loops(
             shape,
-            sample_segments,
+            adaptive,
             max_endpoint_correction_mm=max_endpoint_correction_mm,
             allow_bounded_topology_repair=allow_bounded_topology_repair,
         )
+        return [_simplify_collinear(loop) for loop in raw]
     except SectionLoopError as error:
         raise PlanarSectionError(error.code, error.detail) from error
 

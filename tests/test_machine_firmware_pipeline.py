@@ -276,3 +276,70 @@ def test_step2_gcode_preview_win2000_style_and_no_redundant_summary() -> None:
         section.preview_card.deleteLater()
         parent.close()
         app.processEvents()
+
+
+def test_end_of_print_safe_separation_and_homing_for_all_architectures() -> None:
+    import pytest
+    from five_axis_slicer.manufacturing.machine_catalog import robotic_arm_6axis_profile
+
+    sample = "\n".join(
+        [
+            "; TOOL_LENGTH_MM 12.5000",
+            "G21",
+            "G90",
+            "M83",
+            "G94",
+            "G92 E0",
+            "G1 X25.000 Y10.000 Z40.000 A35.000 C120.000 E1.200000 F1800",
+            "G1 X20.000 Y0.000 Z15.000 A20.000 C90.000 E1.000000 F1800",
+            "M400",
+            "M2",
+        ]
+    )
+
+    cases = [
+        (corexy_ac_profile(), HardwareOutputConfig(firmware_key="klipper_5axis"), "A0.0000 C0.0000"),
+        (
+            i3_ac_profile(),
+            HardwareOutputConfig(firmware_key="rrf_duet_5axis", rotary_word_1="U", rotary_word_2="V"),
+            "U0.0000 V0.0000",
+        ),
+        (
+            corexy_ac_profile(),
+            HardwareOutputConfig(firmware_key="marlin_5axis", extrusion_mode="absolute"),
+            "A0.0000 C0.0000",
+        ),
+        (
+            head_table_bc_profile(),
+            HardwareOutputConfig(firmware_key="klipper_5axis", head_pivot_arm_mm=40.0),
+            "B0.0000 C0.0000",
+        ),
+    ]
+    for mach, cfg, rotary_home in cases:
+        out = transpile_gcode_for_hardware(sample, mach, cfg)
+        lines = out.splitlines()
+        i_ret = next(i for i, ln in enumerate(lines) if "end-of-print retract" in ln)
+        i_sep = next(i for i, ln in enumerate(lines) if "safe vertical separation above part" in ln)
+        i_rot = next(i for i, ln in enumerate(lines) if "home rotary axes at safe clearance" in ln)
+        i_xy = next(i for i, ln in enumerate(lines) if "park nozzle at XY home" in ln)
+        assert i_ret < i_sep < i_rot < i_xy
+        assert rotary_home in lines[i_rot]
+        assert "X0.0000 Y0.0000" in lines[i_xy]
+        z_token = next(tok for tok in lines[i_sep].split() if tok.startswith("Z"))
+        assert float(z_token[1:]) >= 75.0
+        if cfg.extrusion_mode == "absolute":
+            e_token = next(tok for tok in lines[i_ret].split() if tok.startswith("E"))
+            assert float(e_token[1:]) == pytest.approx(0.7, abs=1e-4)
+
+    robot_out = transpile_gcode_for_hardware(
+        sample, robotic_arm_6axis_profile(), HardwareOutputConfig(firmware_key="robot_6axis_am")
+    )
+    rlines = robot_out.splitlines()
+    i_ret = next(i for i, ln in enumerate(rlines) if "end-of-print retract" in ln)
+    i_sep = next(i for i, ln in enumerate(rlines) if "safe separation above part" in ln)
+    i_home = next(i for i, ln in enumerate(rlines) if "home robot arm above pedestal" in ln)
+    i_wait = next(i for i, ln in enumerate(rlines) if ln.strip() == "M400")
+    assert i_ret < i_sep < i_home < i_wait
+    assert "A0.000 B0.000 C0.000" in rlines[i_sep]
+    assert "X0.0000 Y0.0000" in rlines[i_home] and "A0.000 B0.000 C0.000" in rlines[i_home]
+    assert "JOINTS_DEG" in rlines[i_sep] and "JOINTS_DEG" in rlines[i_home]

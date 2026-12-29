@@ -10,6 +10,8 @@ from PyQt5.QtCore import QObject, QThread, pyqtSignal, pyqtSlot
 
 from .gcode_preview import GCodeLoadCancelled, GCodePreview, load_gcode
 from .gcode_source import GCodeSourceIndex, GCodeSourceIndexCancelled
+from .mesh_cad_adapter import load_mesh_as_cad_model
+from .mesh_loader import SUPPORTED_MESH_SUFFIXES
 from .models import CadModel
 from .project_io import ProjectLoadCancelled, ProjectLoaded, load_project
 from .result_state import LoadRequest, LoadResult
@@ -147,7 +149,9 @@ class _ResultLoadWorker(QObject):
         if path is None:
             return
         self.progress.emit(self.request.request_id, "model", 0.05)
-        if self.request.length_unit_override is None:
+        if path.suffix.lower() in SUPPORTED_MESH_SUFFIXES:
+            model = load_mesh_as_cad_model(path, cancel_check=self.cancel_event.is_set)
+        elif self.request.length_unit_override is None:
             model = load_step(path, cancel_check=self.cancel_event.is_set)
         else:
             model = load_step(

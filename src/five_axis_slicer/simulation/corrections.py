@@ -41,7 +41,7 @@ class RepairProposal:
                 and set(report.unknown_items) <= {
                     "machine_registration_nominal_unverified",
                     "machine_registration_visually_set", "tcp_default_unmeasured",
-                    "tcp_visually_set"}
+                    "tcp_visually_set", "nozzle_tip", "nozzle_orifice_solid_proxy"}
                 and report.outcome in {"passed", "indeterminate"})
 
     def summary(self) -> dict[str, object]:

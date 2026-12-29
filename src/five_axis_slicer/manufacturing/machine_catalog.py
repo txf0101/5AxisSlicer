@@ -308,6 +308,7 @@ def _rot_joint(
     hi_deg: float,
     vel_deg: float = 90.0,
     acc_deg: float = 180.0,
+    rotation_center_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> JointSpec:
     return JointSpec(
         joint_id=jid,
@@ -317,6 +318,7 @@ def _rot_joint(
         joint_type="rotary",
         motion_side=motion_side,
         axis_direction=axis,
+        rotation_center_mm=rotation_center_mm,
         soft_limit_min=math.radians(lo_deg),
         soft_limit_max=math.radians(hi_deg),
         max_velocity=math.radians(vel_deg),
@@ -377,8 +379,15 @@ def i3_ac_profile() -> MachineProfile:
     ).validate()
 
 
-def head_table_bc_profile() -> MachineProfile:
-    """Built-in B-tilting printhead + C rotary platter machine template."""
+def head_table_bc_profile(pivot_arm_mm: float = 42.0) -> MachineProfile:
+    """Built-in B-tilting printhead + C rotary platter machine template.
+
+    Convention: Joint ``B`` rotates ``tool`` around parent ``z_head`` Y-axis
+    at ``rotation_center_mm = (0.0, 0.0, pivot_arm_mm)``. With nozzle tip at
+    local ``(0, 0, -L)`` in ``tool`` frame, forward kinematics yields
+    ``tip_mach = (X - (P + L)*sin(B), Y, Z + P*(1 - cos(B)) - L*cos(B))``.
+    """
+    arm = float(pivot_arm_mm)
     plate = BuildSurface("head_table_bc_plate", "BC rotary platter", "circle", diameter_mm=220.0, thickness_mm=8.0)
     return MachineProfile(
         profile_id="builtin.machine.head_table_bc.v1",
@@ -395,7 +404,11 @@ def head_table_bc_profile() -> MachineProfile:
             _lin_joint("X", "machine", "x_carriage", (1.0, 0.0, 0.0), lo=-150.0, hi=150.0, vel=150.0, acc=2500.0),
             _lin_joint("Y", "x_carriage", "y_carriage", (0.0, 1.0, 0.0), lo=-150.0, hi=150.0, vel=150.0, acc=2500.0),
             _lin_joint("Z", "y_carriage", "z_head", (0.0, 0.0, 1.0), lo=-40.0, hi=280.0, vel=20.0, acc=400.0),
-            _rot_joint("B", "z_head", "tool", (0.0, 1.0, 0.0), motion_side="tool", lo_deg=-95.0, hi_deg=95.0, vel_deg=60.0),
+            _rot_joint(
+                "B", "z_head", "tool", (0.0, 1.0, 0.0),
+                motion_side="tool", lo_deg=-95.0, hi_deg=95.0, vel_deg=60.0,
+                rotation_center_mm=(0.0, 0.0, arm),
+            ),
             _rot_joint("C", "machine", "c_table", (0.0, 0.0, 1.0), motion_side="workpiece", lo_deg=-360.0, hi_deg=360.0, vel_deg=120.0),
         ),
         mount_datums=(MountDatum("build_plate_mount", "Rotary platter center", "c_table", build_surface_id=plate.surface_id),),

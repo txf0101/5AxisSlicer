@@ -16,6 +16,8 @@ from pathlib import Path
 
 from OCP.TColStd import TColStd_SequenceOfAsciiString
 
+from .mesh_cad_adapter import load_mesh_as_cad_model
+from .mesh_loader import SUPPORTED_MESH_SUFFIXES
 from .models import BodyInfo, CadModel, CadUnitInfo, EdgeInfo, FaceInfo, VertexInfo
 from .step_reader import (
     ProductBodyMetadata as _ProductBodyMetadata,
@@ -119,6 +121,15 @@ def load_step(
     OCP/XCAF calls share a process-wide slot because concurrent transfers are
     unstable in the supported Windows OCP runtime. Waiting remains cancellable.
     """
+
+    source_suffix = Path(path).suffix.lower()
+    if source_suffix in SUPPORTED_MESH_SUFFIXES:
+        try:
+            return load_mesh_as_cad_model(path, cancel_check=cancel_check)
+        except StepLoadCancelled:
+            raise
+        except Exception as exc:
+            raise StepLoadError(str(exc)) from exc
 
     with _step_kernel_slot(cancel_check):
         return _load_step_unlocked(

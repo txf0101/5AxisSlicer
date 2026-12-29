@@ -47,12 +47,16 @@ def _reconstruct_point_bc(
     p: tuple[float, float, float],
     rot: Mapping[str, float],
     tool_length_mm: float,
+    pivot_arm_mm: float = 42.0,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     b_r = math.radians(float(rot.get("B", rot.get("A", 0.0))))
     c_r = math.radians(float(rot.get("C", 0.0)))
     sb, cb = math.sin(b_r), math.cos(b_r)
-    # Tool tip from B-head mount: tip = (x, y, z) + Ry(B) @ (0, 0, -L)
-    tip = (p[0] - tool_length_mm * sb, p[1], p[2] - tool_length_mm * cb)
+    # Exact inverse of MachineProfile FK with B.rotation_center_mm = (0, 0, pivot_arm_mm):
+    # tip_mach = (X - (P + L)*sin(B), Y, Z + P*(1 - cos(B)) - L*cos(B))
+    arm = float(pivot_arm_mm)
+    eff = arm + float(tool_length_mm)
+    tip = (p[0] - eff * sb, p[1], p[2] + arm * (1.0 - cb) - float(tool_length_mm) * cb)
     wp = _rot_z_inv(tip, c_r)
     down = _rot_z_inv((-sb, 0.0, -cb), c_r)
     return wp, down
@@ -78,6 +82,8 @@ def reconstruct_multi_arch_motion(
     semantics_id: str | None,
     tool_length_mm: float,
     motion_cls: type[Any],
+    *,
+    pivot_arm_mm: float = 42.0,
 ) -> Any | None:
     """Reconstruct workpiece motion for ``arch.*`` exported NC headers, else None."""
     if semantics_id not in MULTI_ARCH_PREVIEW_TRANSFORMS:
@@ -87,8 +93,8 @@ def reconstruct_multi_arch_motion(
         ep, ea = _reconstruct_point_robot(end, rot_end)
         tf = "robot_6axis_tcp_rpy"
     elif semantics_id == "arch.head_table_bc.v1":
-        sp, sa = _reconstruct_point_bc(start, rot_start, tool_length_mm)
-        ep, ea = _reconstruct_point_bc(end, rot_end, tool_length_mm)
+        sp, sa = _reconstruct_point_bc(start, rot_start, tool_length_mm, pivot_arm_mm)
+        ep, ea = _reconstruct_point_bc(end, rot_end, tool_length_mm, pivot_arm_mm)
         tf = "head_table_bc_inverse"
     else:
         moving_y = semantics_id == "arch.i3_ac.v1"
@@ -138,7 +144,12 @@ def _rotary_axes_for_sample(joints: Mapping[str, float]) -> list[str]:
     return ["B", "C"] if "B" in joints else ["A", "C"]
 
 
-def apply_trajectory_rotary_to_preview(preview: Any, trajectory: Any | None) -> Any:
+def apply_trajectory_rotary_to_preview(
+    preview: Any,
+    trajectory: Any | None,
+    *,
+    machine_profile: Any | None = None,
+) -> Any:
     """Populate exact solved rotary angles on *preview* from a ``MachineAxisTrajectory``."""
     samples = getattr(trajectory, "samples", None)
     if not samples or len(samples) < 2:
@@ -149,7 +160,7 @@ def apply_trajectory_rotary_to_preview(preview: Any, trajectory: Any | None) -> 
     if is_robot:
         from ..kinematics.robot_arm import extract_robot_geometry
 
-        geom = extract_robot_geometry(None)
+        geom = extract_robot_geometry(machine_profile)
     rot_axes = _rotary_axes_for_sample(first_j)
     ta = getattr(preview, "timeline_arrays", None)
     if ta is not None and ta.count == len(samples) - 1:

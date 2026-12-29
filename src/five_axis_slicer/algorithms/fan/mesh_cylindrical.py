@@ -291,62 +291,98 @@ def mesh_cylindrical_section(
     shape: Any,
     radius_mm: float,
 ) -> list[tuple[Vector3, ...]] | None:
-    """Fast vectorized cylindrical sectioning at *radius_mm*.
+    """Fast vectorized cylindrical sectioning at *radius_mm* (returns None for OCCT fallback)."""
+    mesh = _get_cached_mesh(shape)
+    if len(mesh.tris) == 0:
+        return None
+    if radius_mm > mesh.global_r_max + 1e-6:
+        return []
+    # Triangle min radius can lie inside a flat face edge; fall back to OCCT below global_r_min.
+    if radius_mm < mesh.global_r_min - 1e-6:
+        return None
+    r_query = radius_mm
+    active = (mesh.r_min <= r_query) & (mesh.r_max >= r_query) & (mesh.r_max > mesh.r_min)
+    if not np.any(active):
+        return None
+    sub_tris = mesh.tris[active]
+    v0, v1, v2 = mesh.verts[sub_tris[:, 0]], mesh.verts[sub_tris[:, 1]], mesh.verts[sub_tris[:, 2]]
+    r0, r1, r2 = mesh.r_verts[sub_tris[:, 0]], mesh.r_verts[sub_tris[:, 1]], mesh.r_verts[sub_tris[:, 2]]
+    c01 = ((r0 < r_query) & (r1 >= r_query)) | ((r1 < r_query) & (r0 >= r_query))
+    c12 = ((r1 < r_query) & (r2 >= r_query)) | ((r2 < r_query) & (r1 >= r_query))
+    c20 = ((r2 < r_query) & (r0 >= r_query)) | ((r0 < r_query) & (r2 >= r_query))
+    seg_p0_list: list[np.ndarray] = []
+    seg_p1_list: list[np.ndarray] = []
+    for mask, (va, vb, ra), (vc, vd, rc) in (
+        (c01 & c12 & (~c20), (v0, v1, r0), (v1, v2, r1)),
+        (c12 & c20 & (~c01), (v1, v2, r1), (v2, v0, r2)),
+        (c20 & c01 & (~c12), (v2, v0, r2), (v0, v1, r0)),
+    ):
+        if np.any(mask):
+            seg_p0_list.append(_intersect_edge_cylinder(va[mask], vb[mask], ra[mask], radius_mm))
+            seg_p1_list.append(_intersect_edge_cylinder(vc[mask], vd[mask], rc[mask], radius_mm))
+    if not seg_p0_list:
+        return []
+    return _stitch_segments_to_loops(np.concatenate(seg_p0_list, axis=0), np.concatenate(seg_p1_list, axis=0))
 
-    Returns:
-      - `[]` if the cylinder cleanly misses the shape;
-      - `list[closed_3d_loop]` if all intersection loops stitched cleanly;
-      - `None` if any loop could not be cleanly closed (caller falls back to OCCT).
+
+def mesh_conformal_shell_section(
+    shape: Any,
+    z_profile: np.ndarray | tuple[float, ...] | list[float],
+    r_profile: np.ndarray | tuple[float, ...] | list[float],
+    offset_mm: float = 0.0,
+) -> list[tuple[Vector3, ...]] | None:
+    """Vectorized iso-contouring against a surface of revolution r = r_hub(z) + offset.
+
+    Supports conical, curved (dome/ogive), stepped, and arbitrary axisymmetric shells
+    for both tessellated B-Reps and raw triangle meshes.
     """
     mesh = _get_cached_mesh(shape)
     if len(mesh.tris) == 0:
         return None
-    if radius_mm < mesh.global_r_min - 1e-6 or radius_mm > mesh.global_r_max + 1e-6:
-        return []
-
-    # Nudge R by 1e-7 if it lands identically on a mesh vertex radius to avoid tangent degeneracy.
-    r_query = radius_mm
-    active = (mesh.r_min <= r_query) & (mesh.r_max >= r_query) & (mesh.r_max > mesh.r_min)
+    z_p = np.asarray(z_profile, dtype=np.float64)
+    r_p = np.asarray(r_profile, dtype=np.float64)
+    if len(z_p) < 2 or len(z_p) != len(r_p):
+        raise ValueError("z_profile and r_profile must have equal length >= 2")
+    # Signed radial distance f(v) = r(v) - (r_hub(z(v)) + offset_mm)
+    target_r = np.maximum(1.0e-3, np.interp(mesh.verts[:, 2], z_p, r_p) + float(offset_mm))
+    f_vals = mesh.r_verts - target_r
+    tri_f = f_vals[mesh.tris]
+    f_min = tri_f.min(axis=1)
+    f_max = tri_f.max(axis=1)
+    active = (f_min <= 0.0) & (f_max >= 0.0) & (f_max > f_min)
     if not np.any(active):
         return []
-
     sub_tris = mesh.tris[active]
-    v0 = mesh.verts[sub_tris[:, 0]]
-    v1 = mesh.verts[sub_tris[:, 1]]
-    v2 = mesh.verts[sub_tris[:, 2]]
-    r0 = mesh.r_verts[sub_tris[:, 0]]
-    r1 = mesh.r_verts[sub_tris[:, 1]]
-    r2 = mesh.r_verts[sub_tris[:, 2]]
+    v0, v1, v2 = mesh.verts[sub_tris[:, 0]], mesh.verts[sub_tris[:, 1]], mesh.verts[sub_tris[:, 2]]
+    s0, s1, s2 = f_vals[sub_tris[:, 0]], f_vals[sub_tris[:, 1]], f_vals[sub_tris[:, 2]]
+    c01 = ((s0 < 0.0) & (s1 >= 0.0)) | ((s1 < 0.0) & (s0 >= 0.0))
+    c12 = ((s1 < 0.0) & (s2 >= 0.0)) | ((s2 < 0.0) & (s1 >= 0.0))
+    c20 = ((s2 < 0.0) & (s0 >= 0.0)) | ((s0 < 0.0) & (s2 >= 0.0))
 
-    c01 = ((r0 < r_query) & (r1 >= r_query)) | ((r1 < r_query) & (r0 >= r_query))
-    c12 = ((r1 < r_query) & (r2 >= r_query)) | ((r2 < r_query) & (r1 >= r_query))
-    c20 = ((r2 < r_query) & (r0 >= r_query)) | ((r0 < r_query) & (r2 >= r_query))
+    def _interp(a: np.ndarray, b: np.ndarray, fa: np.ndarray, fb: np.ndarray) -> np.ndarray:
+        denom = np.where(np.abs(fb - fa) > 1e-24, fb - fa, 1.0)
+        t = np.clip(-fa / denom, 0.0, 1.0)
+        pts = a + t[:, None] * (b - a)
+        r_proj = np.maximum(1.0e-3, np.interp(pts[:, 2], z_p, r_p) + float(offset_mm))
+        xy = np.hypot(pts[:, 0], pts[:, 1])
+        scale = np.where(xy > 1e-12, r_proj / xy, 1.0)
+        pts[:, 0] *= scale
+        pts[:, 1] *= scale
+        return pts
 
-    # Each crossing triangle must have exactly 2 crossing edges -> 1 segment.
-    seg_p0_list: list[np.ndarray] = []
-    seg_p1_list: list[np.ndarray] = []
-
-    m_01_12 = c01 & c12 & (~c20)
-    if np.any(m_01_12):
-        seg_p0_list.append(_intersect_edge_cylinder(v0[m_01_12], v1[m_01_12], r0[m_01_12], radius_mm))
-        seg_p1_list.append(_intersect_edge_cylinder(v1[m_01_12], v2[m_01_12], r1[m_01_12], radius_mm))
-
-    m_12_20 = c12 & c20 & (~c01)
-    if np.any(m_12_20):
-        seg_p0_list.append(_intersect_edge_cylinder(v1[m_12_20], v2[m_12_20], r1[m_12_20], radius_mm))
-        seg_p1_list.append(_intersect_edge_cylinder(v2[m_12_20], v0[m_12_20], r2[m_12_20], radius_mm))
-
-    m_20_01 = c20 & c01 & (~c12)
-    if np.any(m_20_01):
-        seg_p0_list.append(_intersect_edge_cylinder(v2[m_20_01], v0[m_20_01], r2[m_20_01], radius_mm))
-        seg_p1_list.append(_intersect_edge_cylinder(v0[m_20_01], v1[m_20_01], r0[m_20_01], radius_mm))
-
-    if not seg_p0_list:
+    p0_list: list[np.ndarray] = []
+    p1_list: list[np.ndarray] = []
+    for mask, (va, vb, fa, fb), (vc, vd, fc, fd) in (
+        (c01 & c12 & (~c20), (v0, v1, s0, s1), (v1, v2, s1, s2)),
+        (c12 & c20 & (~c01), (v1, v2, s1, s2), (v2, v0, s2, s0)),
+        (c20 & c01 & (~c12), (v2, v0, s2, s0), (v0, v1, s0, s1)),
+    ):
+        if np.any(mask):
+            p0_list.append(_interp(va[mask], vb[mask], fa[mask], fb[mask]))
+            p1_list.append(_interp(vc[mask], vd[mask], fc[mask], fd[mask]))
+    if not p0_list:
         return []
-
-    p0 = np.concatenate(seg_p0_list, axis=0)
-    p1 = np.concatenate(seg_p1_list, axis=0)
-    return _stitch_segments_to_loops(p0, p1)
+    return _stitch_segments_to_loops(np.concatenate(p0_list, axis=0), np.concatenate(p1_list, axis=0))
 
 
-__all__ = ["mesh_cylindrical_section"]
+__all__ = ["mesh_conformal_shell_section", "mesh_cylindrical_section"]

@@ -135,7 +135,6 @@ def generate_solid_fill_product_path(
     elif isinstance(geometry, RadialSolidGeometrySelection):
         from .infill_bridge import radial_infill_kwargs
 
-        _require_source_z_axis(geometry)
         blade_scale = 0.72 if geometry.substrate_body is not None else 0.94
         raw_paths, audit = generate_radial_solid_fill(
             model,
@@ -157,6 +156,8 @@ def generate_solid_fill_product_path(
                 sample_segments=parameters.sample_segments,
                 face_metric_samples=parameters.face_metric_samples,
                 blade_order="blade_sequential" if parameters.growth_order == "body_sequential" else "layer_synchronous",
+                axis_origin_mm=geometry.axis_origin_mm,
+                axis_direction=geometry.axis_direction,
                 **radial_infill_kwargs(),
             ),
             cancelled=cancelled,
@@ -219,18 +220,6 @@ def _combine_operation_paths(
             retract_length_mm=parameters.retract_length_mm,
         )
     )
-
-
-def _require_source_z_axis(geometry: RadialSolidGeometrySelection) -> None:
-    tolerance = 1.0e-9
-    if any(abs(value) > tolerance for value in geometry.axis_origin_mm) or any(
-        abs(actual - expected) > tolerance
-        for actual, expected in zip(geometry.axis_direction, (0.0, 0.0, 1.0), strict=True)
-    ):
-        raise ValueError(
-            "radial_solid_fill currently requires the selected rotation axis to be source +Z "
-            "through the source origin; use the model-to-build transform for machine placement"
-        )
 
 
 def _checkpoint(cancelled: CancelCheck | None) -> None:

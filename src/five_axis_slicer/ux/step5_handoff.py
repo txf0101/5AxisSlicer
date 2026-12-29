@@ -438,6 +438,10 @@ def _apply_step5_handoff(
 
 def open_step5_simulation_page(window: Any, *, on_export: Any | None = None) -> Any:
     """Open the clean Step 5 Simulation page and sync the active workbench's slice result."""
+    from .viewport_ux_helpers import capture_camera_state, apply_camera_state
+
+    prev_page = window.stack.currentWidget() if hasattr(window, "stack") else None
+    prev_cam = capture_camera_state(getattr(prev_page, "viewer", None)) if prev_page is not None else None
     page = preinstall_step5_page(window, on_export=on_export)
     raw_lang = str(getattr(window, "language", "en"))
     is_en = not raw_lang.lower().startswith("zh") or raw_lang == "zh_TW"
@@ -464,6 +468,8 @@ def open_step5_simulation_page(window: Any, *, on_export: Any | None = None) -> 
             )
             page._handoff_sig = sig
             page._handoff_model_id = model_id
+        if prev_cam is not None and getattr(page, "viewer", None) is not getattr(prev_page, "viewer", None):
+            apply_camera_state(page.viewer, prev_cam)
     except Exception as exc:
         msg = f"Simulation handoff error: {type(exc).__name__}: {exc}"
         if hasattr(page, "sim_status_bar"):

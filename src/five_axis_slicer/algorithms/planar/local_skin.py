@@ -48,6 +48,20 @@ def _repair_or_fallback(candidate: cq.Shape, fallback: cq.Shape) -> cq.Shape:
     return fallback
 
 
+def partition_skin_and_sparse(internal: cq.Shape, mask: cq.Shape) -> tuple[cq.Shape, cq.Shape]:
+    """Partition *internal* into strictly disjoint ``(skin, sparse)`` domains.
+
+    Always subtracts the *resolved* ``skin`` shape from ``internal`` so fallback
+    paths can never leave overlapping skin + sparse areas (200% double extrusion).
+    """
+    empty = cq.Compound.makeCompound([])
+    skin = _repair_or_fallback(internal.intersect(mask), internal)
+    if skin is internal:
+        return internal, empty
+    sparse = _repair_or_fallback(internal.cut(skin), empty)
+    return skin, sparse
+
+
 def _exposed(index, changed, layers, keys, shapes):
     current = _domain(index, layers, keys, shapes)
     covered = current

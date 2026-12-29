@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..manufacturing.fff_physics import scale_nozzle_outer_profile
 from ..manufacturing.hardware_plausibility import (
     PlausibilityIssue,
     check_machine_plausibility,
@@ -41,6 +42,7 @@ from .hardware_customizer import (
     NozzlePresetDialog,
     confirm_plausibility_issues,
 )
+from .pivot_calibration_dialog import PivotCalibrationDialog
 from .setup_initializer import apply_hardware_choices, real_setup_flags
 from .step2_hardware_panel import Step2FirmwareAndPreviewSection
 
@@ -155,6 +157,10 @@ class Step2HardwarePage(QWidget):
         )
         form.addRow(self._lbl_status, self.status_label)
 
+        self.pivot_cal_btn = QPushButton("旋转中心四点标定...", self.card)
+        self.pivot_cal_btn.clicked.connect(self._open_pivot_calibration)
+        form.addRow(self.pivot_cal_btn)
+
         self.apply_next_btn = QPushButton("应用硬件并下一步：3. 坐标系装夹 →", self.card)
         self.apply_next_btn.setObjectName("primaryButton")
         self.apply_next_btn.setMinimumHeight(34)
@@ -231,7 +237,9 @@ class Step2HardwarePage(QWidget):
         length = float(self.nozzle_len_spin.value())
         env = base.outer_profile_rz_mm or build_nozzle_envelope(base.orifice_diameter_mm, length)
         if abs(float(base.length_mm or length) - length) > 0.05:
-            env = build_nozzle_envelope(base.orifice_diameter_mm, length)
+            env = scale_nozzle_outer_profile(env, float(base.orifice_diameter_mm), length) or build_nozzle_envelope(
+                base.orifice_diameter_mm, length
+            )
         return replace(base, length_mm=length, outer_profile_rz_mm=env)
 
     def _on_machine_combo_changed(self) -> None:
@@ -251,6 +259,7 @@ class Step2HardwarePage(QWidget):
             self.hw_ext.refresh_preview()
             self._save_hw_config()
             self._persist_hardware_selection()
+            self.sync_active_hardware_to_host()
 
     def _on_nozzle_combo_changed(self) -> None:
         if self._syncing_combos or not hasattr(self, "hw_ext"):
@@ -262,11 +271,13 @@ class Step2HardwarePage(QWidget):
             self._syncing_combos = False
         self.hw_ext.refresh_preview()
         self._persist_hardware_selection()
+        self.sync_active_hardware_to_host()
 
     def _on_nozzle_len_changed(self) -> None:
         if not self._syncing_combos and hasattr(self, "hw_ext"):
             self.hw_ext.refresh_preview()
             self._persist_hardware_selection()
+            self.sync_active_hardware_to_host()
 
     def _on_material_combo_changed(self) -> None:
         if self._syncing_combos or not hasattr(self, "hw_ext"):
@@ -280,12 +291,22 @@ class Step2HardwarePage(QWidget):
             self.hw_ext.set_temperatures(self.noz_temp_spin.value(), self.bed_temp_spin.value())
             self._save_hw_config()
             self._persist_hardware_selection()
+            self.sync_active_hardware_to_host()
 
     def _on_temp_changed(self) -> None:
         if not self._syncing_combos and hasattr(self, "hw_ext"):
             self.hw_ext.set_temperatures(self.noz_temp_spin.value(), self.bed_temp_spin.value())
             self._save_hw_config()
             self._persist_hardware_selection()
+            self.sync_active_hardware_to_host()
+
+    def _open_pivot_calibration(self) -> None:
+        loc = getattr(self, "_locale", self._language)
+        dlg = PivotCalibrationDialog(self, self._selected_machine_profile(), loc)
+        if dlg.exec_() == QDialog.Accepted and dlg.saved_profile is not None:
+            self.refresh_from_host(select_machine_id=dlg.saved_profile.profile_id)
+            self._persist_hardware_selection()
+            self.sync_active_hardware_to_host()
 
     def _edit_machine_preset(self) -> None:
         loc = getattr(self, "_locale", self._language)
@@ -327,6 +348,64 @@ class Step2HardwarePage(QWidget):
         get_session_state(self._host).update_hardware_output_config(
             cfg, window=self._host, persist=True
         )
+        if not self._syncing_combos and (self._machines or self._nozzles or self._materials):
+            self.sync_active_hardware_to_host()
+
+    def _material_with_ui_temps(self) -> Any | None:
+        mat = self._selected_material_profile()
+        if mat is None:
+            return None
+        return replace(
+            mat,
+            recommendations=MaterialRecommendations(
+                self.noz_temp_spin.value(), self.bed_temp_spin.value()
+            ),
+            review_confirmed=True,
+        )
+
+    def _sync_material_to_process_settings(self, mat: Any | None) -> None:
+        if mat is None or getattr(self._host, "process_gcode_settings", None) is None:
+            return
+        extra = filament_extra_spec(mat)
+        self._host.process_gcode_settings = replace(
+            self._host.process_gcode_settings,
+            flow_ratio=float(extra.flow_ratio),
+            fan_speed_percent=float(extra.fan_percent),
+            filament_density_g_cm3=float(mat.density_g_cm3),
+        )
+
+    def sync_active_hardware_to_host(self) -> None:
+        """Atomically push active Machine, Nozzle, Material, and Firmware to Setup & all workbenches."""
+        if self._syncing_combos or not hasattr(self._host, "tube_page"):
+            return
+        machine = self._selected_machine_profile()
+        nozzle = self._selected_nozzle_with_length()
+        mat = self._material_with_ui_temps()
+        if machine is None and nozzle is None and mat is None:
+            return
+        self._syncing_combos = True
+        try:
+            self._sync_material_to_process_settings(mat)
+            apply_hardware_choices(
+                self._host,
+                machine_profile=machine,
+                nozzle_profile=nozzle,
+                nozzle_length_mm=self.nozzle_len_spin.value(),
+                material_profile=mat,
+            )
+            _, hw_ok, _ = real_setup_flags(self._host)
+            is_en = self._language == "en"
+            self.status_label.setText(
+                ("✓ Ready" if hw_ok else "✕ Pending apply")
+                if is_en
+                else ("✓ 已就绪" if hw_ok else "✕ 待应用确认")
+            )
+        finally:
+            self._syncing_combos = False
+
+    def hideEvent(self, event: Any) -> None:
+        self.sync_active_hardware_to_host()
+        super().hideEvent(event)
 
     def set_language(self, language: str) -> None:
         from ..i18n_catalog import apply_i18n_to_window, base_ui_language, normalize_language_code
@@ -346,6 +425,9 @@ class Step2HardwarePage(QWidget):
         edit_txt = "Customize..." if is_en else "改参数..."
         for btn in (self.machine_edit_btn, self.nozzle_edit_btn, self.material_edit_btn):
             btn.setText(edit_txt)
+        self.pivot_cal_btn.setText(
+            "4-Point Pivot Calibration..." if is_en else "旋转中心四点标定..."
+        )
         self.apply_next_btn.setText("Apply && Next: 3. Coordinates →" if is_en else "应用硬件并下一步：3. 坐标系装夹 →")
         self.hw_ext.set_language(self._locale)
         self._refresh_preserving_edits()
@@ -453,30 +535,9 @@ class Step2HardwarePage(QWidget):
             self, self._collect_plausibility_issues(), self._language
         ):
             return
-        mat = self._selected_material_profile()
-        if mat is not None:
-            mat = replace(
-                mat,
-                recommendations=MaterialRecommendations(self.noz_temp_spin.value(), self.bed_temp_spin.value()),
-                review_confirmed=True,
-            )
-            extra = filament_extra_spec(mat)
-            if getattr(self._host, "process_gcode_settings", None) is not None:
-                self._host.process_gcode_settings = replace(
-                    self._host.process_gcode_settings,
-                    flow_ratio=float(extra.flow_ratio),
-                    fan_speed_percent=float(extra.fan_percent),
-                    filament_density_g_cm3=float(mat.density_g_cm3),
-                )
         self._save_hw_config()
         self._persist_hardware_selection()
-        apply_hardware_choices(
-            self._host,
-            machine_profile=self._selected_machine_profile(),
-            nozzle_profile=self._selected_nozzle_with_length(),
-            nozzle_length_mm=self.nozzle_len_spin.value(),
-            material_profile=mat,
-        )
+        self.sync_active_hardware_to_host()
         self.refresh_from_host()
         self._on_next_step()
 

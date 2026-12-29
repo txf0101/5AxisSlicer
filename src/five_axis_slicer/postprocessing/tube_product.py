@@ -35,6 +35,7 @@ from ..algorithms.tube.geometry import TubeFeature, recognise_tube
 from ..algorithms.tube.indexed import IndexedSlicePlan
 from ..kinematics.xyzac import MachineAxisTrajectory, solve_xyzac_trajectory
 from ..manufacturing.coordinates import RigidTransform
+from ..manufacturing.fff_physics import ColdGraftingInterfaceSpec, solid_line_spacing_mm
 from ..manufacturing.machine import MachineProfile
 from ..manufacturing.resources import NozzleProfile
 from ..manufacturing.setup import (
@@ -101,6 +102,7 @@ class TubeProductResult:
     generation_context: Mapping[str, Any] | None = None
     input_semantic_sha256: str | None = None
     thermal_parameters: ThermalProgramParameters | None = None
+    machine_joint_ids: tuple[str, ...] = ()
 
     @property
     def exportable(self) -> bool:
@@ -201,10 +203,16 @@ class TubeProductService:
     ) -> TubeProductResult:
         input_sha256 = kwargs.pop("input_semantic_sha256", None)
         generation_context = kwargs.pop("generation_context", None)
+        base = generate_tube_product(model, operation, machine, nozzle, **kwargs)
+        merged_context: dict[str, Any] | None = None
+        if base.generation_context is not None or generation_context is not None:
+            merged_context = dict(base.generation_context or {})
+            if generation_context is not None:
+                merged_context.update(generation_context)
         result = replace(
-            generate_tube_product(model, operation, machine, nozzle, **kwargs),
+            base,
             input_semantic_sha256=input_sha256,
-            generation_context=generation_context,
+            generation_context=merged_context,
         )
         if generation_context is not None:
             setup_issues = tuple(
@@ -361,19 +369,14 @@ def _generate_indexed_tube_product(
     radial_error_limit_mm: float,
     cancelled: CancelCheck | None,
 ) -> TubeProductResult:
-    return _indexed_result(
-        generate_indexed_product(
-            model,
-            operation,
-            machine,
-            nozzle,
-            source_path=source_path,
-            T_workpiece_from_build=transform,
-            obstacles=obstacles,
-            check_ipw=check_ipw,
-            radial_error_limit_mm=radial_error_limit_mm,
-            cancelled=cancelled,
-        )
+    indexed = generate_indexed_product(
+        model, operation, machine, nozzle, source_path=source_path,
+        T_workpiece_from_build=transform, obstacles=obstacles,
+        check_ipw=check_ipw, radial_error_limit_mm=radial_error_limit_mm, cancelled=cancelled,
+    )
+    return replace(
+        _indexed_result(indexed),
+        generation_context=_substrate_interface_metadata(operation, indexed.feature),
     )
 
 
@@ -394,9 +397,16 @@ def _generate_buildup_product(
     if not isinstance(config, TubeBuildupOperationConfig):
         raise TypeError("tube_buildup requires TubeBuildupOperationConfig")
     parameters, plan, sequence = _plan_buildup_sequence(
-        model, operation, feature, config, planar_base, checkpoint=lambda: _checkpoint(cancelled)
+        model,
+        operation,
+        feature,
+        config,
+        planar_base,
+        nozzle_diameter_mm=nozzle.orifice_diameter_mm,
+        checkpoint=lambda: _checkpoint(cancelled),
     )
     toolpath = _merge_buildup_sequence(operation.operation_id, sequence, parameters)
+    toolpath = _apply_substrate_interface(toolpath, operation)
     _checkpoint(cancelled)
     trajectory = solve_xyzac_trajectory(
         toolpath,
@@ -437,11 +447,18 @@ def _plan_buildup_sequence(
     feature: TubeFeature,
     config: TubeBuildupOperationConfig,
     planar_base: PlanarBaseDefinition | None,
+    *,
+    nozzle_diameter_mm: float | None = None,
     checkpoint: Callable[[], None] | None = None,
 ) -> tuple[TubeBuildupParameters, TubeBuildupPlan, TubeBuildupSequence]:
+    op_params = operation.parameters.to_json()
+    spacing = _resolve_buildup_pass_spacing(
+        config.maximum_pass_spacing_mm, op_params["bead_width_mm"], op_params["layer_height_mm"]
+    )
     parameters = TubeBuildupParameters(
-        **operation.parameters.to_json(),
-        maximum_pass_spacing_mm=config.maximum_pass_spacing_mm,
+        **op_params,
+        maximum_pass_spacing_mm=spacing,
+        nozzle_diameter_mm=nozzle_diameter_mm,
     )
     plan = plan_tube_buildup(feature, parameters)
     tube_path = generate_tube_buildup_toolpath(
@@ -453,7 +470,7 @@ def _plan_buildup_sequence(
         checkpoint=checkpoint,
     )
     base_path = None
-    if config.include_planar_base:
+    if config.include_planar_base and (planar_base is not None or operation.geometry.substrate_body is not None):
         if planar_base is not None:
             base_path = generate_planar_base_toolpath(
                 f"{operation.operation_id}-planar-base", planar_base, parameters
@@ -491,7 +508,9 @@ def _generate_continuous_product(
         feature,
         operation.parameters,
         seam_angle_rad=math.radians(config.seam_angle_deg),
+        nozzle_diameter_mm=nozzle.orifice_diameter_mm,
     )
+    toolpath = _apply_substrate_interface(toolpath, operation)
     _checkpoint(cancelled)
     trajectory = solve_continuous_xyzac_trajectory(
         toolpath,
@@ -542,43 +561,28 @@ def _finish_product(
 ) -> TubeProductResult:
     _checkpoint(cancelled)
     manifest = _manifest(model, source_path, operation, machine, toolpath, validation)
+    joint_ids = tuple(j.joint_id for j in machine.joints)
+    interface_meta = _substrate_interface_metadata(operation, feature)
     if not manifest.ready_for_export:
+        blocked = GCodeReadbackReport(
+            len(toolpath.points), 0, (), (), (), ("export_blocked_by_validation",)
+        )
         return TubeProductResult(
-            operation.operation_type,
-            feature,
-            plan,
-            toolpath,
-            trajectory,
-            validation,
-            manifest,
-            "",
-            GCodeReadbackReport(
-                len(toolpath.points), 0, (), (), (), ("export_blocked_by_validation",)
-            ),
-            operation_toolpaths,
-            sequence,
+            operation.operation_type, feature, plan, toolpath, trajectory, validation,
+            manifest, "", blocked, operation_toolpaths, sequence,
+            generation_context=interface_meta, machine_joint_ids=joint_ids,
         )
     gcode = postprocess_tube_gcode(operation.operation_type, toolpath, trajectory, machine, nozzle)
     readback = readback_tube_gcode(gcode, toolpath, trajectory, machine, nozzle)
     if not readback.passed:
         manifest = replace(
-            manifest,
-            status=GeneratedResultStatus.ERROR,
-            ready_for_export=False,
+            manifest, status=GeneratedResultStatus.ERROR, ready_for_export=False,
             issues=(*manifest.issues, "tube.gcode_readback_failed"),
         )
     return TubeProductResult(
-        operation.operation_type,
-        feature,
-        plan,
-        toolpath,
-        trajectory,
-        validation,
-        manifest,
-        gcode,
-        readback,
-        operation_toolpaths,
-        sequence,
+        operation.operation_type, feature, plan, toolpath, trajectory, validation,
+        manifest, gcode, readback, operation_toolpaths, sequence,
+        generation_context=interface_meta, machine_joint_ids=joint_ids,
     )
 
 
@@ -654,7 +658,65 @@ def _indexed_result(result: IndexedProductResult) -> TubeProductResult:
         result.gcode,
         result.readback,
         (result.toolpath,),
+        machine_joint_ids=getattr(result, "machine_joint_ids", ()),
     )
+
+
+def _resolve_buildup_pass_spacing(
+    spacing_mm: float, bead_width_mm: float, layer_height_mm: float
+) -> float:
+    if spacing_mm <= bead_width_mm:
+        return spacing_mm
+    if math.isclose(spacing_mm, 0.45, abs_tol=1.0e-9) or math.isclose(
+        spacing_mm, 0.6, abs_tol=1.0e-9
+    ):
+        return min(bead_width_mm, solid_line_spacing_mm(bead_width_mm, layer_height_mm))
+    return spacing_mm
+
+
+def _apply_substrate_interface(
+    toolpath: GeneratedToolpath, operation: TubeOperationDefinition
+) -> GeneratedToolpath:
+    if operation.geometry.substrate_body is None or not toolpath.points:
+        return toolpath
+    spec = ColdGraftingInterfaceSpec()
+    first_layer = next(
+        (pt.layer_id for pt in toolpath.points if pt.point_type == "deposition"),
+        None,
+    )
+    if first_layer is None:
+        return toolpath
+    points = tuple(
+        replace(
+            pt,
+            feedrate_mm_min=(
+                pt.feedrate_mm_min * spec.speed_factor
+                if pt.feedrate_mm_min is not None
+                else None
+            ),
+            material_volume_mm3=pt.material_volume_mm3 * spec.flow_ratio,
+        )
+        if pt.point_type == "deposition" and pt.layer_id == first_layer
+        else pt
+        for pt in toolpath.points
+    )
+    return replace(toolpath, points=points)
+
+
+def _substrate_interface_metadata(
+    operation: TubeOperationDefinition, feature: TubeFeature
+) -> dict[str, Any]:
+    if operation.geometry.substrate_body is None:
+        centerline = getattr(feature, "centerline", ())
+        z_start = float(centerline[0].start[2]) if centerline else 0.0
+        return {
+            "virtual_build_plate": {
+                "enabled": True,
+                "z_mm": z_start,
+                "mode": "first_layer_build_plate",
+            }
+        }
+    return {"cold_grafting_interface": ColdGraftingInterfaceSpec().to_json()}
 
 
 def _cad_substrate_toolpath(

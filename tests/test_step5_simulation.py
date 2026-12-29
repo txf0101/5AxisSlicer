@@ -623,3 +623,47 @@ def test_step5_gcode_import_async_loads_preview_and_reenables_controls(tmp_path:
         page.shutdown()
         page.close()
         app.processEvents()
+
+
+def test_i3_ac_detects_printhead_turntable_collision_with_short_nozzle_and_clears_long() -> None:
+    from dataclasses import replace
+    from five_axis_slicer.manufacturing.machine_catalog import i3_ac_profile
+    from five_axis_slicer.manufacturing.preset_catalog import (
+        build_nozzle_envelope,
+        builtin_extra_nozzle_profiles,
+    )
+
+    lines = [
+        "G21",
+        "G90",
+        "M83",
+        "G0 X-8.14 Y24.17 Z13.68 A90.0 C-18.6 F3000",
+        "G1 X-8.50 Y24.17 Z13.68 A90.0 C-18.6 E0.05 F1200",
+        "G1 X-8.14 Y24.17 Z13.68 A90.0 C-18.6 E0.05 F1200",
+    ]
+    preview = parse_gcode_lines(lines)
+    base_noz = builtin_extra_nozzle_profiles()[1]
+    short_noz = replace(
+        base_noz, length_mm=12.5, outer_profile_rz_mm=build_nozzle_envelope(0.4, 12.5)
+    )
+    long_noz = replace(
+        base_noz, length_mm=90.0, outer_profile_rz_mm=build_nozzle_envelope(0.4, 90.0)
+    )
+
+    rep_short = run_quick_simulation(
+        preview,
+        machine_profile=i3_ac_profile(),
+        nozzle_profile=short_noz,
+        architecture="i3_ac",
+    )
+    assert rep_short.collision_count > 0
+    assert any(iss.title_en == "Printhead-Turntable Collision" for iss in rep_short.issues)
+    assert any(iss.title_zh == "打印头/机架与转台碰撞" for iss in rep_short.issues)
+
+    rep_long = run_quick_simulation(
+        preview,
+        machine_profile=i3_ac_profile(),
+        nozzle_profile=long_noz,
+        architecture="i3_ac",
+    )
+    assert rep_long.collision_count == 0

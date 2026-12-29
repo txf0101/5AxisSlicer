@@ -13,9 +13,15 @@ from dataclasses import dataclass
 import math
 from collections.abc import Callable
 
+from ...manufacturing.coordinates import RigidTransform
 from ...manufacturing.toolpath import GeneratedToolpath, ToolpathEvent, ToolpathPoint
 from ...models import CadModel, Vector3
 from .._segment_pairs import nonadjacent_overlap_pairs
+from ..fan.conformal_hub_fill import (
+    is_identity_rigid,
+    local_align_and_restore,
+    safe_spherical_clearance_arc,
+)
 from ..planar.region import PlanarRegion
 from .spherical_domain import SphericalChart, spherical_section
 
@@ -32,6 +38,10 @@ class SphericalFillParameters:
     travel_feedrate_mm_min: float = 3000.0
     retract_length_mm: float = 1.0
     sample_segments: int = 128
+    travel_clearance_mm: float = 1.0
+    axis_origin_mm: Vector3 = (0.0, 0.0, 0.0)
+    axis_direction: Vector3 = (0.0, 0.0, 1.0)
+    T_build_from_source: RigidTransform | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -63,6 +73,28 @@ class SphericalFillAudit:
     raster_only_region_count: int
 
 
+def _prepare_spherical_frame(
+    model: CadModel,
+    body_ids: tuple[str, ...],
+    chart: SphericalChart,
+    parameters: SphericalFillParameters,
+) -> tuple[CadModel, SphericalChart, RigidTransform]:
+    if not body_ids or len(set(body_ids)) != len(body_ids):
+        raise ValueError("unique non-empty body_ids required")
+    unknown = [body_id for body_id in body_ids if body_id not in model.shapes]
+    if unknown:
+        raise ValueError(f"unknown spherical fill bodies: {', '.join(unknown)}")
+    local_model, t_local, t_src_local = local_align_and_restore(
+        model, parameters.axis_origin_mm, parameters.axis_direction
+    )
+    local_chart = (
+        chart
+        if is_identity_rigid(t_local)
+        else SphericalChart(t_local.transform_point(chart.center))
+    )
+    return local_model, local_chart, t_src_local
+
+
 def generate_spherical_solid_fill(
     model: CadModel,
     body_ids: tuple[str, ...],
@@ -73,26 +105,23 @@ def generate_spherical_solid_fill(
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[GeneratedToolpath, SphericalFillAudit]:
     """Section every selected solid at slab mid-radii and fill every domain."""
-    if not body_ids or len(set(body_ids)) != len(body_ids):
-        raise ValueError("unique non-empty body_ids required")
-    unknown = [body_id for body_id in body_ids if body_id not in model.shapes]
-    if unknown:
-        raise ValueError(f"unknown spherical fill bodies: {', '.join(unknown)}")
+    local_model, local_chart, t_src_local = _prepare_spherical_frame(
+        model, body_ids, chart, parameters
+    )
     count = math.ceil(parameters.radial_thickness_mm / parameters.layer_height_mm - 1e-10)
     height = parameters.radial_thickness_mm / count
-    builder = _SphericalBuilder(operation_id, parameters, chart, height)
+    builder = _SphericalBuilder(operation_id, parameters, local_chart, height)
     bodies_per_layer = []
     for layer_index in range(count):
         _checkpoint(cancelled)
-        inner = parameters.substrate_radius_mm + layer_index * height
-        middle = inner + height / 2
-        outer = inner + height
+        middle = parameters.substrate_radius_mm + (layer_index + 0.5) * height
+        outer = parameters.substrate_radius_mm + (layer_index + 1.0) * height
         occupied = 0
         for body_id in body_ids:
             section = spherical_section(
-                model.shapes[body_id],
+                local_model.shapes[body_id],
                 middle,
-                chart=chart,
+                chart=local_chart,
                 sample_segments=parameters.sample_segments,
             )
             if section.regions:
@@ -102,11 +131,15 @@ def generate_spherical_solid_fill(
         bodies_per_layer.append(occupied)
     if not builder.points:
         raise ValueError("spherical fill generated no printable paths")
-    toolpath = GeneratedToolpath(
-        f"{operation_id}-spherical-solid-v1",
-        operation_id,
-        points=tuple(builder.points),
-        events=tuple(builder.events),
+    toolpath = _restore_spherical_toolpath(
+        GeneratedToolpath(
+            f"{operation_id}-spherical-solid-v1",
+            operation_id,
+            points=tuple(builder.points),
+            events=tuple(builder.events),
+        ),
+        t_src_local,
+        parameters.T_build_from_source,
     )
     cad_volume = math.fsum(model.body_map[body_id].volume or 0.0 for body_id in body_ids)
     material = math.fsum(point.material_volume_mm3 for point in builder.points)
@@ -196,7 +229,7 @@ class _SphericalBuilder:
         tangent = _unit(_subtract(positions[1], positions[0]))
         if self.points:
             self._event("retract", layer_id, region_id)
-            self._point(positions[0], tangent, layer_id, region_id, path_id, "travel")
+            self._append_spherical_travel(positions[0], outer_radius, layer_id, region_id, path_id)
         else:
             self._point(positions[0], tangent, layer_id, region_id, path_id, "approach")
         self._event("prime", layer_id, region_id)
@@ -219,6 +252,22 @@ class _SphericalBuilder:
                     length * self.parameters.bead_width_mm * self.layer_height,
                 )
             previous = current
+
+    def _append_spherical_travel(self, target, outer_radius, layer_id, region_id, path_id):
+        prev = self.points[-1].position
+        r_prev = math.dist(prev, self.chart.center)
+        r_next = math.dist(target, self.chart.center)
+        dist = math.dist(prev, target)
+        if dist <= 4.0 * self.parameters.bead_width_mm:
+            self._point(target, _unit(_subtract(target, prev)), layer_id, region_id, path_id, "travel")
+            return
+        r_clear = max(r_prev, r_next, outer_radius) + self.parameters.travel_clearance_mm
+        arc = safe_spherical_clearance_arc(prev, target, self.chart.center, r_clear, max_angle_deg=10.0)
+        cursor = prev
+        for pos in arc[1:]:
+            if math.dist(cursor, pos) > _EPSILON:
+                self._point(pos, _unit(_subtract(pos, cursor)), layer_id, region_id, path_id, "travel")
+                cursor = pos
 
     def _point(
         self, position, tangent, layer_id, region_id, path_id, point_type, role="none", volume=0.0
@@ -334,16 +383,28 @@ def _polygon_inset(region: PlanarRegion, distance: float) -> PlanarRegion | None
     return candidate
 
 
-def _offset_loop(loop, distance, *, material_is_inside):
-    vertices = _simplified_vertices(loop)
-    if len(vertices) < 3:
-        return None
-    area = _signed_area(loop)
-    if abs(area) <= _EPSILON:
-        return None
-    # For an outer, material is toward the polygon interior; for a hole it is
-    # toward the polygon exterior. Account for either source orientation.
-    side = math.copysign(1.0, area) * (1.0 if material_is_inside else -1.0)
+def _metric_normal_step(current, normal_xy, radius: float, distance: float, *, use_stereo: bool) -> float:
+    """Convert desired geodesic offset *distance* to orthographic step along *normal_xy*.
+
+    Near the pole (``sin(phi) < 0.25``) uses isotropic stereographic tangent-plane scaling;
+    otherwise applies exact spherical metric ``ds^2 = (d_rho / cos(phi))^2 + (rho d_theta)^2``.
+    """
+    x, y = current[0], current[1]
+    rho = math.hypot(x, y)
+    if rho <= _EPSILON:
+        return distance
+    sin_phi = min(0.999, rho / radius)
+    cos_phi = math.sqrt(max(1.0e-4, 1.0 - sin_phi * sin_phi))
+    if use_stereo:
+        return distance * 0.5 * (1.0 + cos_phi)
+    er_x, er_y = x / rho, y / rho
+    n_r = normal_xy[0] * er_x + normal_xy[1] * er_y
+    n_t = -normal_xy[0] * er_y + normal_xy[1] * er_x
+    metric_scale = math.sqrt((n_r / max(0.05, cos_phi)) ** 2 + n_t * n_t)
+    return distance / max(_EPSILON, metric_scale)
+
+
+def _offset_vertices_2d(vertices, distance: float, side: float, radius: float, *, use_stereo: bool):
     shifted = []
     for index, current in enumerate(vertices):
         previous = vertices[index - 1]
@@ -352,27 +413,39 @@ def _offset_loop(loop, distance, *, material_is_inside):
         second = _unit2((following[0] - current[0], following[1] - current[1]))
         if first is None or second is None:
             return None
-        first_normal = (-first[1] * side, first[0] * side)
-        second_normal = (-second[1] * side, second[0] * side)
-        left = (current[0] + first_normal[0] * distance, current[1] + first_normal[1] * distance)
-        right = (
-            current[0] + second_normal[0] * distance,
-            current[1] + second_normal[1] * distance,
-        )
-        denominator = _cross2(first, second)
-        if abs(denominator) <= 1.0e-10:
+        n1 = (-first[1] * side, first[0] * side)
+        n2 = (-second[1] * side, second[0] * side)
+        d1 = _metric_normal_step(current, n1, radius, distance, use_stereo=use_stereo)
+        d2 = _metric_normal_step(current, n2, radius, distance, use_stereo=use_stereo)
+        left = (current[0] + n1[0] * d1, current[1] + n1[1] * d1)
+        right = (current[0] + n2[0] * d2, current[1] + n2[1] * d2)
+        denom = _cross2(first, second)
+        if abs(denom) <= 1.0e-10:
             xy = ((left[0] + right[0]) / 2, (left[1] + right[1]) / 2)
         else:
-            delta = (right[0] - left[0], right[1] - left[1])
-            scale = _cross2(delta, second) / denominator
+            scale = _cross2((right[0] - left[0], right[1] - left[1]), second) / denom
             xy = (left[0] + first[0] * scale, left[1] + first[1] * scale)
         if math.dist((current[0], current[1]), xy) > distance * 4.0:
-            # Bound acute/re-entrant mitres with a bevel. The subsequent
-            # topology checks still reject crossings and collapsed loops.
             xy = ((left[0] + right[0]) / 2, (left[1] + right[1]) / 2)
         shifted.append((xy[0], xy[1], current[2]))
     shifted.append(shifted[0])
-    result = tuple(shifted)
+    return tuple(shifted)
+
+
+def _offset_loop(loop, distance, *, material_is_inside):
+    """Metric-corrected tangent-plane / geodesic offset for uniform wall width on a sphere."""
+    radius = max(abs(loop[0][2]), 1.0e-3)
+    vertices = _simplified_vertices(loop)
+    if len(vertices) < 3:
+        return None
+    area = _signed_area(loop)
+    if abs(area) <= _EPSILON:
+        return None
+    use_stereo = min(math.hypot(p[0], p[1]) / radius for p in vertices) < 0.25
+    side = math.copysign(1.0, area) * (1.0 if material_is_inside else -1.0)
+    result = _offset_vertices_2d(vertices, distance, side, radius, use_stereo=use_stereo)
+    if result is None:
+        return None
     result_area = _signed_area(result)
     if result_area * area <= 0 or _self_intersects(result):
         return None
@@ -381,6 +454,23 @@ def _offset_loop(loop, distance, *, material_is_inside):
     if not material_is_inside and abs(result_area) <= abs(area) + _EPSILON:
         return None
     return result
+
+
+def _restore_spherical_toolpath(
+    toolpath: GeneratedToolpath,
+    t_src_local: RigidTransform,
+    t_build_src: RigidTransform | None,
+) -> GeneratedToolpath:
+    if is_identity_rigid(t_src_local) and is_identity_rigid(t_build_src):
+        return toolpath
+    from ...postprocessing.toolpath_sequence import transform_toolpath
+
+    out = toolpath
+    if not is_identity_rigid(t_src_local):
+        out = transform_toolpath(out, t_src_local, coordinate_frame="source")
+    if not is_identity_rigid(t_build_src) and t_build_src is not None:
+        out = transform_toolpath(out, t_build_src, coordinate_frame="workpiece_build")
+    return out
 
 
 def _simplified_vertices(loop):

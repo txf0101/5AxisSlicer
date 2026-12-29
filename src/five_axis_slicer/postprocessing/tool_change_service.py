@@ -323,9 +323,9 @@ def plan_tool_change_service(
             raise ValueError("tool_change.invalid_boundary")
         before = trajectory.samples[sequence - 1].joint_positions
         after = trajectory.samples[sequence].joint_positions
-        if before["Z"] - trajectory.tool_length_mm >= station.clearance_z_mm:
+        if before.get("Z", -math.inf) - trajectory.tool_length_mm >= station.clearance_z_mm:
             raise ValueError("tool_change.clearance_below_departure")
-        if after["Z"] - trajectory.tool_length_mm >= station.clearance_z_mm:
+        if after.get("Z", -math.inf) - trajectory.tool_length_mm >= station.clearance_z_mm:
             raise ValueError("tool_change.clearance_below_return")
         group = {
             event.event_type: event
@@ -399,13 +399,17 @@ def plan_tool_change_service(
     return ToolChangeServicePlan(moves, checked, nozzle.is_ready)
 
 
+def _rotary_pair_dicts(before, after):
+    axes = tuple(ax for ax in before if ax not in ("X", "Y", "Z") and ax in after)
+    return {a: before[a] for a in axes}, {a: after[a] for a in axes}
+
+
 def _service_route(
     before, after, station: ToolChangeStation, tool_length, *,
     depart_mode="direct", approach_mode="vertical", lateral_offset=20.0,
 ):
     safe = station.clearance_z_mm + tool_length
-    old_rotary = {axis: before[axis] for axis in ("A", "C")}
-    new_rotary = {axis: after[axis] for axis in ("A", "C")}
+    old_rotary, new_rotary = _rotary_pair_dicts(before, after)
 
     def move(label, x, y, z, rotary=old_rotary, feed=None):
         return ServiceMove(
@@ -425,12 +429,10 @@ def _service_route(
     if depart_mode != "direct":
         axis, direction = depart_mode.split("_")
         offset = lateral_offset if direction == "plus" else -lateral_offset
-        departure[axis.upper()] += offset
-        cut_moves.append(move(
-            "safe_depart_lateral", departure["X"], departure["Y"], departure["Z"],
-        ))
+        departure[axis.upper()] = departure.get(axis.upper(), 0.0) + offset
+        cut_moves.append(move("safe_depart_lateral", departure.get("X", 0.0), departure.get("Y", 0.0), departure.get("Z", 0.0)))
     cut_moves.extend((
-        move("safe_depart", departure["X"], departure["Y"], safe),
+        move("safe_depart", departure.get("X", 0.0), departure.get("Y", 0.0), safe),
         above("cutter_above", station.cutter_xyz_mm),
         at("cutter", station.cutter_xyz_mm),
     ))

@@ -71,6 +71,7 @@ class IndexedProductResult:
     manifest: GeneratedResultManifest
     gcode: str
     readback: GCodeReadbackReport
+    machine_joint_ids: tuple[str, ...] = ()
 
     @property
     def exportable(self) -> bool:
@@ -221,28 +222,19 @@ def generate_indexed_product(
     if not manifest.ready_for_export:
         # A checked Error has a manifest but has no postprocessable artefact.
         return IndexedProductResult(
-            feature,
-            plan,
-            toolpath,
-            trajectory,
-            validation,
-            manifest,
-            "",
-            _blocked_readback(toolpath),
+            feature, plan, toolpath, trajectory, validation, manifest, "",
+            _blocked_readback(toolpath), tuple(j.joint_id for j in machine.joints),
         )
-    gcode = postprocess_indexed_gcode(
-        toolpath, trajectory, machine, nozzle, indexed_tip_preview=True
-    )
+    gcode = postprocess_indexed_gcode(toolpath, trajectory, machine, nozzle, indexed_tip_preview=True)
     readback = readback_indexed_gcode(gcode, toolpath, trajectory, machine, nozzle)
     if not readback.passed:
         manifest = replace(
-            manifest,
-            status=GeneratedResultStatus.ERROR,
-            ready_for_export=False,
+            manifest, status=GeneratedResultStatus.ERROR, ready_for_export=False,
             issues=(*manifest.issues, "tube.gcode_readback_failed"),
         )
     return IndexedProductResult(
-        feature, plan, toolpath, trajectory, validation, manifest, gcode, readback
+        feature, plan, toolpath, trajectory, validation, manifest, gcode, readback,
+        tuple(j.joint_id for j in machine.joints),
     )
 
 
@@ -602,17 +594,14 @@ def _write_artifacts(
         span_pct=24,
     )
     _write_json(directory / "manifest.json", result.to_json())
+    axis_names = _machine_axis_columns(result)
     rows = (
-        (
-            sample.source_point_id,
-            sample.time_s,
-            *(sample.joint_positions.get(name, "") for name in ("X", "Y", "Z", "A", "C")),
-        )
-        for sample in result.trajectory.samples
+        (s.source_point_id, s.time_s, *(s.joint_positions.get(n, "") for n in axis_names))
+        for s in result.trajectory.samples
     )
     write_csv_streaming(
         directory / "machine_axes.csv",
-        ("point_id", "time_s", "X", "Y", "Z", "A", "C"),
+        ("point_id", "time_s", *axis_names),
         rows,
         len(result.trajectory.samples),
         cancelled=cancelled,
@@ -620,6 +609,17 @@ def _write_artifacts(
         base_pct=75,
         span_pct=20,
     )
+
+
+def _machine_axis_columns(result: IndexedProductResult) -> tuple[str, ...]:
+    declared = getattr(result, "machine_joint_ids", ())
+    if declared:
+        return tuple(str(name) for name in declared)
+    if result.trajectory.samples:
+        keys = tuple(result.trajectory.samples[0].joint_positions.keys())
+        if keys:
+            return keys
+    return ("X", "Y", "Z", "A", "C")
 
 
 def _source_fingerprint(model: CadModel, source_path: str | Path | None) -> SourceFingerprint:

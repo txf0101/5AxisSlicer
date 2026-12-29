@@ -7,7 +7,8 @@ from dataclasses import dataclass
 
 from ...models import Vector3
 from ..parallel import parallel_map
-from .infill_patterns import generate_pattern_infill, normalize_infill_pattern
+from .infill_patterns import Polyline3, generate_pattern_polylines, normalize_infill_pattern
+from .medial_thin_wall import MedialThinWallPath
 from .offset import PlanarOffsetError, inset_region, inset_region_multi
 from .region import PlanarRegion, PlanarSliceLayer
 from .zigzag import _hatch_segments
@@ -27,6 +28,7 @@ class FeatureFillParameters:
     infill_pattern: str = "rectilinear"
     infill_angle_deg: float = 0.0
     infill_overlap_fraction: float = 0.0
+    layer_height_mm: float | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.bead_width_mm) or self.bead_width_mm <= 0.0:
@@ -41,6 +43,8 @@ class FeatureFillParameters:
                 raise ValueError(f"{name} must be a non-negative integer")
         if not math.isfinite(self.infill_overlap_fraction) or not 0.0 <= self.infill_overlap_fraction <= 0.6:
             raise ValueError("infill_overlap_fraction must be between 0.0 and 0.6")
+        if self.layer_height_mm is not None and (not math.isfinite(self.layer_height_mm) or self.layer_height_mm <= 0.0):
+            raise ValueError("layer_height_mm must be finite and positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +57,10 @@ class FeatureRegionPlan:
     infill_segments: tuple[Segment3, ...]
     infill_fraction: float
     local_skin_segments: tuple[Segment3, ...] = ()
+    source_region: PlanarRegion | None = None
+    infill_polylines: tuple[Polyline3, ...] = ()
+    thin_wall_paths: tuple[MedialThinWallPath, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,47 +173,57 @@ def _local_plans(plans, mask, parameters, angle, z_mm, fraction, skin_cache=None
     return [_apply_local_skin(plan, mask, parameters, angle, z_mm, skin_cache, layer_index=layer_index) for plan in plans]
 
 
+def _compute_skin_sparse_xy(plan, ikey, mask, parameters, angle, layer_index, z_mm, skin_cache):
+    skin_regs, sparse_regs = _cached_skin_regions(plan, ikey, mask, z_mm, skin_cache)
+    dense_xy = tuple(
+        ((a[0], a[1]), (b[0], b[1]))
+        for region in skin_regs
+        for a, b in _angled_hatch(region, parameters.bead_width_mm, angle)
+    )
+    if parameters.infill_fraction <= 0:
+        return (), dense_xy, ()
+    sparse_polys_xy = tuple(
+        tuple((pt[0], pt[1]) for pt in poly)
+        for region in sparse_regs
+        for poly in _sparse_region_polylines(region, parameters, parameters.infill_fraction, angle, layer_index, z_mm)
+        if len(poly) >= 2
+    )
+    sparse_xy = tuple((a, b) for poly in sparse_polys_xy for a, b in zip(poly, poly[1:], strict=False))
+    return sparse_xy, dense_xy, sparse_polys_xy
+
+
 def _apply_local_skin(plan, mask, parameters, angle, z_mm, skin_cache=None, *, layer_index: int = 0):
     from dataclasses import replace
 
     if not plan.internal_regions:
         return plan
-    if skin_cache is None:
-        skin_cache = _LocalSkinCache()
+    cache = skin_cache if skin_cache is not None else _LocalSkinCache()
     ikey = tuple(_region_xy_key(region) for region in plan.internal_regions)
     pat = normalize_infill_pattern(parameters.infill_pattern)
     gz = round(z_mm, 3) if pat == "gyroid" else 0.0
     hkey = (ikey, id(mask), angle, parameters.bead_width_mm, parameters.infill_fraction, pat, gz)
-    cached_segs = skin_cache.hatches.get(hkey)
+    cached_segs = cache.hatches.get(hkey)
     if cached_segs is None:
-        skin_regs, sparse_regs = _cached_skin_regions(plan, ikey, mask, z_mm, skin_cache)
-        dense_xy = tuple(
-            ((a[0], a[1]), (b[0], b[1]))
-            for region in skin_regs
-            for a, b in _angled_hatch(region, parameters.bead_width_mm, angle)
+        sparse_xy, dense_xy, sparse_polys_xy = _compute_skin_sparse_xy(
+            plan, ikey, mask, parameters, angle, layer_index, z_mm, cache
         )
-        if parameters.infill_fraction > 0:
-            sparse_xy = tuple(
-                ((a[0], a[1]), (b[0], b[1]))
-                for region in sparse_regs
-                for a, b in _sparse_region_segments(region, parameters, parameters.infill_fraction, angle, layer_index, z_mm)
-            )
-        else:
-            sparse_xy = ()
         cached_segs = (sparse_xy, dense_xy)
-        skin_cache.hatches[hkey] = cached_segs
+        cache.hatches[hkey] = cached_segs
+        cache.hatches[(hkey, "polys")] = sparse_polys_xy  # type: ignore[assignment]
     sparse_xy, dense_xy = cached_segs
+    sparse_polys_raw = cache.hatches.get((hkey, "polys"), ())
+    sparse_segs = tuple(((a[0], a[1], z_mm), (b[0], b[1], z_mm)) for a, b in sparse_xy)
+    sparse_polys = tuple(tuple((pt[0], pt[1], z_mm) for pt in poly) for poly in sparse_polys_raw)
     return replace(
         plan,
-        infill_segments=tuple(((a[0], a[1], z_mm), (b[0], b[1], z_mm)) for a, b in sparse_xy),
+        infill_segments=sparse_segs,
+        infill_polylines=sparse_polys if sparse_polys else sparse_segs,
         local_skin_segments=tuple(((a[0], a[1], z_mm), (b[0], b[1], z_mm)) for a, b in dense_xy),
     )
 
 
 def _cached_skin_regions(plan, ikey, mask, z_mm, skin_cache):
-    import cadquery as cq
-
-    from .local_skin import _repair_or_fallback
+    from .local_skin import partition_skin_and_sparse
     from .support_geometry import layer_shape, shape_regions
 
     bkey = (ikey, id(mask))
@@ -216,8 +234,7 @@ def _cached_skin_regions(plan, ikey, mask, z_mm, skin_cache):
     if internal is None:
         internal = layer_shape(PlanarSliceLayer(plan.layer_id, z_mm, plan.internal_regions))
         skin_cache.internal_shapes[ikey] = internal
-    skin = _repair_or_fallback(internal.intersect(mask), internal)
-    sparse = _repair_or_fallback(internal.cut(mask), cq.Compound.makeCompound([]))
+    skin, sparse = partition_skin_and_sparse(internal, mask)
     result = (
         shape_regions(skin, 0.0, f"{plan.region_id}-skin"),
         shape_regions(sparse, 0.0, f"{plan.region_id}-sparse"),
@@ -275,6 +292,66 @@ def _filter_short_sparse_segments(segments: list[Segment3], bead_width_mm: float
     ]
 
 
+def _flatten_polylines_3d(polylines: list[Polyline3]) -> list[Segment3]:
+    return [(a, b) for poly in polylines for a, b in zip(poly, poly[1:], strict=False)]
+
+
+def _flatten_sparse_segments(
+    polylines: list[Polyline3],
+    parameters: FeatureFillParameters,
+    fraction: float,
+    is_skin: bool,
+) -> list[Segment3]:
+    flat = _flatten_polylines_3d(polylines)
+    if not is_skin and fraction < 1.0 and normalize_infill_pattern(parameters.infill_pattern) != "gyroid":
+        return _filter_short_sparse_segments(flat, parameters.bead_width_mm)
+    return flat
+
+
+def _sparse_region_polylines(
+    island: PlanarRegion,
+    parameters: FeatureFillParameters,
+    fraction: float,
+    angle_deg: float,
+    layer_index: int,
+    z_mm: float,
+) -> list[Polyline3]:
+    pat = normalize_infill_pattern(parameters.infill_pattern)
+    if fraction >= 1.0:
+        from ...manufacturing.fff_physics import solid_line_spacing_mm
+
+        spacing = (
+            solid_line_spacing_mm(parameters.bead_width_mm, parameters.layer_height_mm)
+            if parameters.layer_height_mm is not None and parameters.layer_height_mm > 0.0
+            else parameters.bead_width_mm
+        )
+        return list(_angled_hatch(island, spacing, angle_deg))
+    if not _is_viable_sparse_island(island, parameters.bead_width_mm):
+        return []
+    if pat == "rectilinear" and parameters.infill_angle_deg == 0.0:
+        spacing = parameters.bead_width_mm / fraction
+        return list(_angled_hatch(island, spacing, angle_deg))
+    raw_polys = generate_pattern_polylines(
+        island,
+        bead_width_mm=parameters.bead_width_mm,
+        infill_fraction=fraction,
+        pattern=pat,
+        base_angle_deg=parameters.infill_angle_deg,
+        alternate_angle_deg=parameters.alternate_angle_deg,
+        layer_index=layer_index,
+        z_mm=z_mm,
+        layer_height_mm=parameters.layer_height_mm,
+    )
+    if pat == "gyroid":
+        return raw_polys
+    min_len = max(1.0, 2.4 * parameters.bead_width_mm)
+    return [
+        poly
+        for poly in raw_polys
+        if sum(math.dist(a, b) for a, b in zip(poly, poly[1:], strict=False)) >= min_len
+    ]
+
+
 def _sparse_region_segments(
     island: PlanarRegion,
     parameters: FeatureFillParameters,
@@ -283,28 +360,12 @@ def _sparse_region_segments(
     layer_index: int,
     z_mm: float,
 ) -> list[Segment3]:
-    pat = normalize_infill_pattern(parameters.infill_pattern)
-    if fraction >= 1.0:
-        return list(_angled_hatch(island, parameters.bead_width_mm, angle_deg))
-    if not _is_viable_sparse_island(island, parameters.bead_width_mm):
-        return []
-    if pat == "rectilinear" and parameters.infill_angle_deg == 0.0:
-        spacing = parameters.bead_width_mm / fraction
-        raw = list(_angled_hatch(island, spacing, angle_deg))
-    else:
-        raw = generate_pattern_infill(
-            island,
-            bead_width_mm=parameters.bead_width_mm,
-            infill_fraction=fraction,
-            pattern=pat,
-            base_angle_deg=parameters.infill_angle_deg,
-            alternate_angle_deg=parameters.alternate_angle_deg,
-            layer_index=layer_index,
-            z_mm=z_mm,
-        )
-    if pat == "gyroid":
-        return raw
-    return _filter_short_sparse_segments(raw, parameters.bead_width_mm)
+    segs = _flatten_polylines_3d(
+        _sparse_region_polylines(island, parameters, fraction, angle_deg, layer_index, z_mm)
+    )
+    if fraction < 1.0 and normalize_infill_pattern(parameters.infill_pattern) != "gyroid":
+        return _filter_short_sparse_segments(segs, parameters.bead_width_mm)
+    return segs
 
 
 def _plan_region(
@@ -319,20 +380,29 @@ def _plan_region(
     layer_index: int = 0,
 ) -> FeatureRegionPlan:
     walls, internal = partition
+    polylines: list[Polyline3] = []
     segments: list[Segment3] = []
+    thin_paths: tuple[MedialThinWallPath, ...] = ()
+    warnings: list[str] = []
     if internal and fraction > 0.0:
         for island in internal:
-            segments.extend(
-                _sparse_region_segments(island, parameters, fraction, angle_deg, layer_index, layer.z_mm)
-            )
+            polys = _sparse_region_polylines(island, parameters, fraction, angle_deg, layer_index, layer.z_mm)
+            polylines.extend(polys)
+            segments.extend(_flatten_sparse_segments(polys, parameters, fraction, is_skin))
     if not internal:
         feature_type = "thin_wall"
         if not walls:
-            from .thin_wall_fill import thin_wall_centerline_segments
+            from .thin_wall_fill import thin_wall_medial_paths
 
-            segments.extend(
-                thin_wall_centerline_segments(region, parameters.bead_width_mm, layer.z_mm)
+            thin_paths, sliver_warnings = thin_wall_medial_paths(
+                region, parameters.bead_width_mm, layer.z_mm
             )
+            warnings.extend(w.code for w in sliver_warnings)
+            for mpath in thin_paths:
+                pts = tuple(mp.position for mp in mpath.points)
+                if len(pts) >= 2:
+                    polylines.append(pts)
+                    segments.extend(zip(pts, pts[1:], strict=False))
     elif fraction <= 0.0:
         feature_type = "shell_only"
     elif fraction >= 1.0:
@@ -347,6 +417,10 @@ def _plan_region(
         internal,
         tuple(segments),
         fraction,
+        source_region=region,
+        infill_polylines=tuple(polylines),
+        thin_wall_paths=thin_paths,
+        warnings=tuple(warnings),
     )
 
 
@@ -439,6 +513,15 @@ def _relocate_plan(template, layer, source_region):
         )
         for index, region in enumerate(template.internal_regions, 1)
     )
+    from dataclasses import replace as _replace
+
+    moved_thin = tuple(
+        MedialThinWallPath(
+            source_region.region_id,
+            tuple(_replace(pt, z=layer.z_mm) for pt in mp.points),
+        )
+        for mp in template.thin_wall_paths
+    )
     return FeatureRegionPlan(
         layer.layer_id,
         source_region.region_id,
@@ -450,6 +533,10 @@ def _relocate_plan(template, layer, source_region):
             for left, right in template.infill_segments
         ),
         template.infill_fraction,
+        source_region=source_region,
+        infill_polylines=tuple(move_loop(poly) for poly in template.infill_polylines),
+        thin_wall_paths=moved_thin,
+        warnings=template.warnings,
     )
 
 

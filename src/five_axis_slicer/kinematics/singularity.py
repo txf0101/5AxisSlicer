@@ -314,20 +314,88 @@ def _compute_smoothed_c_values(
             if abs(c_new - c_values[idx]) > 1.0e-12:
                 c_values[idx] = c_new
                 modified.add(idx)
-        _propagate_turn_shift(c_values, modified, end, turn_shift, c_axis)
+        _propagate_turn_shift(c_values, modified, end, turn_shift, c_axis, points=points)
     return c_values, modified
 
 
 def _propagate_turn_shift(
-    c_values: list[float], modified: set[int], end: int, turn_shift: float, c_axis
+    c_values: list[float],
+    modified: set[int],
+    end: int,
+    turn_shift: float,
+    c_axis,
+    points: tuple[ToolpathPoint, ...] | None = None,
 ) -> None:
     if abs(turn_shift) <= 1.0e-9 or end >= len(c_values):
         return
-    if not all(_within_soft_limits(c_values[j] + turn_shift, c_axis) for j in range(end, len(c_values))):
-        return
-    for j in range(end, len(c_values)):
+    if all(_within_soft_limits(c_values[j] + turn_shift, c_axis) for j in range(end, len(c_values))):
+        stop = len(c_values)
+    else:
+        stop = _turn_shift_stop_index(c_values, end, turn_shift, c_axis, points)
+    for j in range(end, stop):
         c_values[j] += turn_shift
         modified.add(j)
+
+
+def _turn_shift_stop_index(
+    c_values: list[float],
+    end: int,
+    turn_shift: float,
+    c_axis,
+    points: tuple[ToolpathPoint, ...] | None,
+) -> int:
+    """Retain turn shift up to the last non-extrusion boundary before a soft-limit hit."""
+    last_travel: int | None = None
+    viol_idx = len(c_values)
+    for j in range(end, len(c_values)):
+        if not _within_soft_limits(c_values[j] + turn_shift, c_axis):
+            viol_idx = j
+            break
+        if points is not None and j < len(points) and points[j].point_type != "deposition":
+            last_travel = j
+    return last_travel if last_travel is not None else viol_idx
+
+
+def has_near_pole_whip(
+    samples: list[MachineAxisSample],
+    cone_angle_deg: float = 3.0,
+    whip_threshold_deg: float = 20.0,
+) -> bool:
+    """Return True when any step inside ``|A| < cone_angle_deg`` jumps ``C`` excessively."""
+    cone_rad = math.radians(cone_angle_deg)
+    whip_rad = math.radians(whip_threshold_deg)
+    for left, right in zip(samples, samples[1:]):
+        a0, a1 = abs(left.joint_positions.get("A", 0.0)), abs(right.joint_positions.get("A", 0.0))
+        if a0 < cone_rad or a1 < cone_rad:
+            dc = abs(right.joint_positions.get("C", 0.0) - left.joint_positions.get("C", 0.0))
+            if dc > whip_rad:
+                return True
+    return False
+
+
+def maybe_mitigate_near_pole(
+    toolpath: GeneratedToolpath,
+    trajectory: MachineAxisTrajectory,
+    profile: MachineProfile,
+    config: SingularityMitigationConfig | None,
+    *,
+    tool_length_mm: float = 0.0,
+    fixed_machine_nozzle_axis: Vector3 = (0.0, 0.0, -1.0),
+    T_workpiece_from_build: RigidTransform | None = None,
+) -> MachineAxisTrajectory:
+    """Apply explicit config, or auto-mitigate when near-pole C whip occurs."""
+    if config is None or not config.enabled:
+        return trajectory
+    active = config
+    return apply_singularity_mitigation(
+        toolpath,
+        trajectory,
+        profile,
+        active,
+        tool_length_mm=tool_length_mm,
+        fixed_machine_nozzle_axis=fixed_machine_nozzle_axis,
+        T_workpiece_from_build=T_workpiece_from_build,
+    )
 
 
 def _smooth_cone_c_axis(
@@ -486,6 +554,8 @@ def _within_soft_limits(value: float, axis) -> bool:
 __all__ = [
     "SingularityMitigationConfig",
     "apply_singularity_mitigation",
+    "has_near_pole_whip",
+    "maybe_mitigate_near_pole",
     "solve_xyzac_trajectory_with_singularity_mitigation",
     "subdivide_xyzac_large_rotary_steps",
 ]

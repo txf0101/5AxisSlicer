@@ -124,6 +124,74 @@ def _recommend_operation_type(body: Any) -> str:
     return "planar_zigzag"
 
 
+def compute_build_cs_from_reference_face(
+    face_normal: Any,
+    *,
+    align_to: str = "-z",
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return orthonormal ``(z_axis, x_axis)`` in source frame for a Build CS from *face_normal*."""
+    n = _normalize_vec3(face_normal)
+    if n is None:
+        return (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
+    z_axis = (-n[0], -n[1], -n[2]) if align_to.lower() == "-z" else n
+    ref = (1.0, 0.0, 0.0) if abs(z_axis[0]) < 0.9 else (0.0, 1.0, 0.0)
+    dot = ref[0] * z_axis[0] + ref[1] * z_axis[1] + ref[2] * z_axis[2]
+    proj = (ref[0] - dot * z_axis[0], ref[1] - dot * z_axis[1], ref[2] - dot * z_axis[2])
+    x_axis = _normalize_vec3(proj) or (1.0, 0.0, 0.0)
+    return z_axis, x_axis
+
+
+def apply_planar_reference_face_to_controller(
+    controller: Any,
+    payload: dict[str, Any] | None,
+    *,
+    align_to: str = "+z",
+) -> bool:
+    """Update *controller*'s ``BUILD_CS_NODE`` from *payload*'s selected reference face normal."""
+    if controller is None or not payload:
+        return False
+    from ..manufacturing.setup import BUILD_CS_NODE
+
+    bdir = payload.get("build_direction")
+    if bdir is None:
+        return False
+    z_axis, x_axis = compute_build_cs_from_reference_face(bdir, align_to=align_to)
+    controller.begin_coordinate_draft(BUILD_CS_NODE)
+    controller.set_numeric_origin(BUILD_CS_NODE, (0.0, 0.0, 0.0), input_frame="source", confirmed=True)
+    controller.set_numeric_direction(BUILD_CS_NODE, "z", z_axis, input_frame="source", confirmed=True)
+    controller.set_numeric_direction(BUILD_CS_NODE, "x", x_axis, input_frame="source", confirmed=True)
+    controller.apply_coordinate_draft(BUILD_CS_NODE)
+    return True
+
+
+def _build_all_part_bodies(ranked: list[Any], shape_ids: list[str] | None = None) -> list[str]:
+    if ranked:
+        return [str(b.body_id) for b in ranked]
+    return list(shape_ids or ())
+
+
+def _fallback_planar_payload(shape_ids: list[str], body_id: str | None) -> dict[str, Any]:
+    chosen_id = body_id if body_id in shape_ids else shape_ids[0]
+    return {
+        "body_id": chosen_id,
+        "ranked_body_ids": shape_ids,
+        "part_bodies": _build_all_part_bodies([], shape_ids),
+        "bodies": [
+            {"body_id": sid, "name": sid, "volume_mm3": 0.0, "z_min_mm": 0.0, "z_max_mm": 0.2, "is_solid": True}
+            for sid in shape_ids
+        ],
+        "reference_face_id": None,
+        "bottom_face_id": None,
+        "top_face_id": None,
+        "planar_faces": [],
+        "build_direction": [0.0, 0.0, 1.0],
+        "recommended_operation_type": "planar_zigzag",
+        "z_range_mm": [0.0, 0.2],
+        "first_layer_z_mm": 0.2,
+        "last_layer_z_mm": 0.2,
+    }
+
+
 def detect_planar_geometry(
     model: Any,
     *,
@@ -144,33 +212,7 @@ def detect_planar_geometry(
 
     if not candidates:
         shape_ids = sorted(getattr(model, "shapes", {}) or {})
-        if not shape_ids:
-            return None
-        chosen_id = body_id if body_id in shape_ids else shape_ids[0]
-        return {
-            "body_id": chosen_id,
-            "ranked_body_ids": shape_ids,
-            "bodies": [
-                {
-                    "body_id": sid,
-                    "name": sid,
-                    "volume_mm3": 0.0,
-                    "z_min_mm": 0.0,
-                    "z_max_mm": 0.2,
-                    "is_solid": True,
-                }
-                for sid in shape_ids
-            ],
-            "reference_face_id": None,
-            "bottom_face_id": None,
-            "top_face_id": None,
-            "planar_faces": [],
-            "build_direction": [0.0, 0.0, 1.0],
-            "recommended_operation_type": "planar_zigzag",
-            "z_range_mm": [0.0, 0.2],
-            "first_layer_z_mm": 0.2,
-            "last_layer_z_mm": 0.2,
-        }
+        return _fallback_planar_payload(shape_ids, body_id) if shape_ids else None
 
     ranked = sorted(
         candidates,
@@ -301,6 +343,7 @@ def detect_planar_geometry(
     return {
         "body_id": selected_body.body_id,
         "ranked_body_ids": [b.body_id for b in ranked],
+        "part_bodies": _build_all_part_bodies(ranked),
         "bodies": body_entries,
         "reference_face_id": chosen_ref_face_id,
         "bottom_face_id": None if bottom_face is None else bottom_face.face_id,
@@ -402,8 +445,24 @@ class PlanarGeometryPickerWidget(QGroupBox):
         self.status_label.setWordWrap(True)
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lay.addWidget(self.status_label)
+        self._attach_build_cs_button(lay)
 
         self.set_language("zh")
+
+    def _attach_build_cs_button(self, lay: QVBoxLayout) -> None:
+        self.apply_build_cs_btn = QPushButton("应用参考面至建造方向", self)
+        self.apply_build_cs_btn.clicked.connect(self._on_apply_build_cs_clicked)
+        lay.addWidget(self.apply_build_cs_btn)
+
+    def _on_apply_build_cs_clicked(self) -> None:
+        parent = self.parentWidget()
+        while parent is not None and not hasattr(parent, "controller"):
+            parent = parent.parentWidget()
+        ctrl = getattr(parent, "controller", None)
+        if ctrl is not None and self.latest_payload is not None:
+            apply_planar_reference_face_to_controller(ctrl, self.latest_payload, align_to="+z")
+            if hasattr(parent, "refresh"):
+                parent.refresh()
 
     def set_language(self, language: str) -> None:
         from ..i18n_catalog import base_ui_language
@@ -432,6 +491,10 @@ class PlanarGeometryPickerWidget(QGroupBox):
             else "Printable solids (ranked by volume, click to highlight):"
         )
         self.ref_face_caption_label.setText("建造参考面:" if zh else "Build Plane:")
+        if hasattr(self, "apply_build_cs_btn"):
+            self.apply_build_cs_btn.setText(
+                "应用参考面至建造方向" if zh else "Apply Face to Build CS"
+            )
         if self.ref_face_combo.count() > 0 and self.ref_face_combo.itemData(0) is None:
             self.ref_face_combo.setItemText(
                 0,
@@ -653,5 +716,7 @@ class PlanarGeometryPickerWidget(QGroupBox):
 __all__ = [
     "PLANAR_STRATEGY_INFO",
     "PlanarGeometryPickerWidget",
+    "apply_planar_reference_face_to_controller",
+    "compute_build_cs_from_reference_face",
     "detect_planar_geometry",
 ]

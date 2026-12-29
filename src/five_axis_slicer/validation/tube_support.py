@@ -155,6 +155,21 @@ def _closest_contact(position, radius, chosen, arrays, checkpoint):
     return supported, best
 
 
+def virtual_build_plate_bounds(
+    z_mm: float = 0.0,
+    *,
+    center_xy: tuple[float, float] = (0.0, 0.0),
+    half_extent_xy_mm: float = 200.0,
+    thickness_mm: float = 1.0,
+) -> tuple[tuple[Vector3, Vector3], ...]:
+    """Synthesize a Build-CS horizontal support plate for standalone tubes."""
+    z_top = float(z_mm)
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    span = max(1.0, float(half_extent_xy_mm))
+    thick = max(1.0e-3, float(thickness_mm))
+    return (((cx - span, cy - span, z_top - thick), (cx + span, cy + span, z_top)),)
+
+
 def _gap_issue(point: ToolpathPoint, best, prior_segment_count: int) -> ValidationIssue:
     return ValidationIssue(
         "tube.transition_support_gap",

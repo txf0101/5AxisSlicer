@@ -32,9 +32,18 @@ class _GlossaryPopup(QFrame):
 
     @classmethod
     def shared(cls) -> _GlossaryPopup:
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
+        from PyQt5 import sip
+
+        inst = cls._instance
+        if inst is None or sip.isdeleted(inst):
+            inst = cls()
+            cls._instance = inst
+        else:
+            lbl = getattr(inst, "_gif_label", None)
+            if lbl is None or sip.isdeleted(lbl):
+                inst = cls()
+                cls._instance = inst
+        return inst
 
     def __init__(self) -> None:
         super().__init__(None, Qt.ToolTip | Qt.FramelessWindowHint)

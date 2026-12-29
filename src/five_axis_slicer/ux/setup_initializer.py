@@ -12,6 +12,7 @@ from dataclasses import replace
 import math
 from typing import Any
 
+from ..manufacturing.fff_physics import scale_nozzle_outer_profile
 from ..manufacturing.hardware_prefs import load_hardware_selection
 from ..manufacturing.preset_catalog import (
     build_nozzle_envelope,
@@ -109,10 +110,7 @@ def _restore_nozzle(controller: Any, saved_id: str, saved_length: float | None) 
     length = float(saved_length) if (saved_length is not None and saved_length > 0) else base_len
     orifice = float(getattr(base, "orifice_diameter_mm", 0.4))
     base_env = getattr(base, "outer_profile_rz_mm", ())
-    if not base_env or abs(base_len - length) > 0.05:
-        env = build_nozzle_envelope(orifice, length)
-    else:
-        env = base_env
+    env = scale_nozzle_outer_profile(base_env, orifice, length) or build_nozzle_envelope(orifice, length)
     complete = replace(
         base,
         interface=getattr(base, "interface", None) or "M6",
@@ -197,10 +195,9 @@ def auto_initialize_model_setup(window: Any, model: CadModel | None = None) -> N
         or states.get(BUILD_CS_NODE) != NodeState.VALID
         or states.get(PLACEMENT_NODE) != NodeState.VALID
     ):
-        # 靠近原点的五轴零件保持 CAD 建模原点 (0,0,0) 以对齐真实回转轴；
-        # 若第三方零件导出坐标严重偏离原点（>30mm 或底面偏离 >15mm），自动居中到热床底面中心。
-        cx, cy, zmin = model_bottom_center(target_model)
-        origin = (cx, cy, zmin) if (math.hypot(cx, cy) > 30.0 or abs(zmin) > 15.0) else (0.0, 0.0, 0.0)
+        # 保留 CAD 原始 X/Y 对齐（不静默平移偏离回转轴）；仅当底面低于热床 Z < -0.01 mm 时自动抬升至 Z=0。
+        _cx, _cy, zmin = model_bottom_center(target_model)
+        origin = (0.0, 0.0, zmin) if zmin < -0.01 else (0.0, 0.0, 0.0)
         apply_coordinate_values(
             controller,
             origin_xyz=origin,
@@ -223,11 +220,15 @@ def apply_hardware_choices(
     将第 2 步选择的机床、喷嘴（含总长）与耗材写入公共制造设置并同步至所有工作台。
     """
     controller = window.tube_page.controller
+    prev_adj = getattr(controller.setup, "placement_adjustment", None)
     if machine_profile is not None:
         controller.select_machine(_calibrated_machine(machine_profile))
     if nozzle_profile is not None:
         orifice = float(getattr(nozzle_profile, "orifice_diameter_mm", 0.4))
-        env = default_envelope_for_nozzle(orifice, nozzle_length_mm)
+        existing_env = getattr(nozzle_profile, "outer_profile_rz_mm", ())
+        env = scale_nozzle_outer_profile(existing_env, orifice, nozzle_length_mm) or default_envelope_for_nozzle(
+            orifice, nozzle_length_mm
+        )
         complete_noz = replace(
             nozzle_profile,
             interface=getattr(nozzle_profile, "interface", None) or "M6",
@@ -242,10 +243,12 @@ def apply_hardware_choices(
             else material_profile
         )
         controller.select_material(confirmed)
-    # Re-apply placement if machine changed so placement stays VALID instead of DIRTY.
+    # Re-apply placement if machine changed so placement stays VALID and preserves user T_build_from_source / adjustment.
     states = controller.validation_report().node_states
     if states.get(BUILD_CS_NODE) == NodeState.VALID and states.get(PLACEMENT_NODE) != NodeState.VALID:
-        _apply_placement(controller, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        offset_xyz = prev_adj.translation_mm if prev_adj is not None else (0.0, 0.0, 0.0)
+        rot_rad_xyz = prev_adj.euler_xyz_rad if prev_adj is not None else (0.0, 0.0, 0.0)
+        _apply_placement(controller, offset_xyz, rot_rad_xyz)
     window.tube_page.refresh()
     sync_setup_to_all_workbenches(window)
 
@@ -256,6 +259,9 @@ def apply_coordinate_values(
     origin_xyz: tuple[float, float, float],
     offset_xyz: tuple[float, float, float],
     rot_deg_xyz: tuple[float, float, float],
+    build_origin_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    build_z_dir: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    build_x_dir: tuple[float, float, float] = (1.0, 0.0, 0.0),
 ) -> None:
     """Apply Model CS, Build CS, and rotary-table Placement adjustment cleanly.
     应用模型坐标系原点、构建坐标系与转台装夹平移/旋转微调。
@@ -267,9 +273,9 @@ def apply_coordinate_values(
     controller.apply_coordinate_draft(MODEL_CS_NODE)
 
     controller.begin_coordinate_draft(BUILD_CS_NODE)
-    controller.set_numeric_origin(BUILD_CS_NODE, (0.0, 0.0, 0.0), input_frame="model", confirmed=True)
-    controller.set_numeric_direction(BUILD_CS_NODE, "z", (0.0, 0.0, 1.0), input_frame="model", confirmed=True)
-    controller.set_numeric_direction(BUILD_CS_NODE, "x", (1.0, 0.0, 0.0), input_frame="model", confirmed=True)
+    controller.set_numeric_origin(BUILD_CS_NODE, build_origin_xyz, input_frame="model", confirmed=True)
+    controller.set_numeric_direction(BUILD_CS_NODE, "z", build_z_dir, input_frame="model", confirmed=True)
+    controller.set_numeric_direction(BUILD_CS_NODE, "x", build_x_dir, input_frame="model", confirmed=True)
     controller.apply_coordinate_draft(BUILD_CS_NODE)
 
     rot_rad = (

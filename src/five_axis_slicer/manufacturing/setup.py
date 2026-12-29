@@ -66,10 +66,7 @@ _SETUP_NODES = frozenset(
     }
 )
 _ALL_STATE_NODES = _SETUP_NODES | {OPERATION_NODE}
-_COORDINATE_FRAME_IDS = {
-    MODEL_CS_NODE: "model",
-    BUILD_CS_NODE: "build",
-}
+_COORDINATE_FRAME_IDS = {MODEL_CS_NODE: "model", BUILD_CS_NODE: "build"}
 _MISSING_ISSUES = {
     PART_NODE: "SETUP_PART_MISSING",
     MACHINE_NODE: "SETUP_MACHINE_MISSING",
@@ -80,11 +77,7 @@ _MISSING_ISSUES = {
     PLACEMENT_NODE: "PLACEMENT_MISSING",
 }
 _TUBE_OPERATION_TYPES = frozenset({"tube_thin_wall_indexed", "tube_buildup", "tube_continuous"})
-_BUILDUP_CONFIG_KEYS = (
-    "maximum_pass_spacing_mm",
-    "include_planar_base",
-    "base_order",
-)
+_BUILDUP_CONFIG_KEYS = ("maximum_pass_spacing_mm", "include_planar_base", "base_order")
 _INVALID_ISSUES = {
     PART_NODE: "SETUP_PART_INVALID",
     MACHINE_NODE: "SETUP_MACHINE_INVALID",
@@ -94,13 +87,7 @@ _INVALID_ISSUES = {
     BUILD_CS_NODE: "BUILD_CS_INVALID",
     PLACEMENT_NODE: "PLACEMENT_INVALID",
 }
-_COORDINATE_NODES = (
-    PART_NODE,
-    MACHINE_NODE,
-    MODEL_CS_NODE,
-    BUILD_CS_NODE,
-    PLACEMENT_NODE,
-)
+_COORDINATE_NODES = (PART_NODE, MACHINE_NODE, MODEL_CS_NODE, BUILD_CS_NODE, PLACEMENT_NODE)
 _READY_NODES = _COORDINATE_NODES + (NOZZLE_NODE, MATERIAL_NODE)
 
 
@@ -138,6 +125,26 @@ def _freeze_context(value: Any, *, name: str = "context") -> Any:
             _freeze_context(item, name=f"{name}[{index}]") for index, item in enumerate(value)
         )
     raise ValueError(f"{name} contains a value that is not JSON-compatible")
+
+
+def _freeze_mapping_arg(value: Any, *, name: str, allow_none: bool) -> Mapping[str, Any] | None:
+    if value is None:
+        return None if allow_none else MappingProxyType({})
+    if hasattr(value, "to_json") and not isinstance(value, Mapping):
+        value = value.to_json()
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be an object{' or null' if allow_none else ''}")
+    return _freeze_context(value, name=name)
+
+
+def _freeze_setup_extras(setup: ManufacturingSetup) -> None:
+    for name, allow_none in (
+        ("hardware_output_config", True),
+        ("filament_extra_spec", False),
+        ("craft_settings", False),
+    ):
+        frozen = _freeze_mapping_arg(getattr(setup, name), name=name, allow_none=allow_none)
+        object.__setattr__(setup, name, frozen)
 
 
 def _thaw_context(value: Any) -> Any:
@@ -532,6 +539,9 @@ class ManufacturingSetup:
     invalid_nodes: frozenset[str] = field(default_factory=frozenset)
     issues: tuple[ValidationIssue, ...] = ()
     revision: int = 1
+    hardware_output_config: Mapping[str, Any] | None = field(default=None, hash=False)
+    filament_extra_spec: Mapping[str, Any] = field(default_factory=dict, hash=False)
+    craft_settings: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         setup_id = _clean_identifier(self.setup_id, name="setup_id")
@@ -572,6 +582,7 @@ class ManufacturingSetup:
         object.__setattr__(self, "invalid_nodes", invalid_nodes)
         object.__setattr__(self, "issues", issues)
         object.__setattr__(self, "revision", revision)
+        _freeze_setup_extras(self)
 
     def _resource_state(self, node: str, snapshot: ResourceSnapshot | None) -> NodeState:
         if snapshot is None:
@@ -750,26 +761,18 @@ class ManufacturingSetup:
                     None if self.T_mount_from_build is None else self.T_mount_from_build.to_json()
                 ),
             }
-        return {
+        model_cs, build_cs = self.model_coordinate_system, self.build_coordinate_system
+        result: dict[str, Any] = {
             "setup_id": self.setup_id,
             "name": self.name,
             "assignments": self.assignments.to_json(),
             "resources": {
-                "machine": None if self.machine is None else self.machine.to_json(),
-                "nozzle": None if self.nozzle is None else self.nozzle.to_json(),
-                "material": None if self.material is None else self.material.to_json(),
+                k: None if getattr(self, k) is None else getattr(self, k).to_json()
+                for k in ("machine", "nozzle", "material")
             },
             "coordinate_systems": {
-                "model": (
-                    None
-                    if self.model_coordinate_system is None
-                    else self.model_coordinate_system.to_json()
-                ),
-                "build": (
-                    None
-                    if self.build_coordinate_system is None
-                    else self.build_coordinate_system.to_json()
-                ),
+                "model": None if model_cs is None else model_cs.to_json(),
+                "build": None if build_cs is None else build_cs.to_json(),
             },
             "placement": placement,
             "draft_nodes": sorted(self.draft_nodes),
@@ -778,6 +781,11 @@ class ManufacturingSetup:
             "issues": [issue.to_json() for issue in self.issues],
             "revision": self.revision,
         }
+        for key in ("hardware_output_config", "filament_extra_spec", "craft_settings"):
+            val = getattr(self, key)
+            if val is not None and (key == "hardware_output_config" or bool(val)):
+                result[key] = _thaw_context(val)
+        return result
 
     @classmethod
     def from_json(cls, payload: Mapping[str, Any]) -> ManufacturingSetup:
@@ -834,6 +842,9 @@ class ManufacturingSetup:
             invalid_nodes=frozenset(payload.get("invalid_nodes", ())),
             issues=tuple(ValidationIssue.from_json(item) for item in payload.get("issues", ())),
             revision=int(payload.get("revision", 1)),
+            hardware_output_config=payload.get("hardware_output_config"),
+            filament_extra_spec=payload.get("filament_extra_spec"),  # type: ignore[arg-type]
+            craft_settings=payload.get("craft_settings"),  # type: ignore[arg-type]
         )
 
 

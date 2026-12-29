@@ -132,9 +132,7 @@ def build_paper_path_arrays(
     selected_starts = np.asarray(starts[indices], dtype=np.float32)
     selected_ends = np.asarray(ends[indices], dtype=np.float32)
     selected_extrusion = extrusion_mask[indices]
-    segment_colors = np.empty((indices.size, 4), dtype=np.float32)
-    segment_colors[selected_extrusion] = PAPER_PATH_COLOR
-    segment_colors[~selected_extrusion] = PAPER_TRAVEL_COLOR
+    segment_colors = color_paper_path_segments(preview, indices, selected_extrusion, settings)
     vertices, colors, draw_starts, draw_counts = build_continuous_line_strips(
         selected_starts,
         selected_ends,
@@ -151,6 +149,35 @@ def build_paper_path_arrays(
         first_point=vector3(selected_starts[0]),
         last_point=vector3(selected_ends[-1]),
     )
+
+
+def color_paper_path_segments(
+    preview: GCodePreview,
+    indices: np.ndarray,
+    extrusion_mask: np.ndarray,
+    color_mode: str | PreviewSettings = "role",
+) -> np.ndarray:
+    """Return ``(K, 4)`` RGBA colors for paper-mode segments honoring 5 preview modes."""
+    colors = np.empty((indices.size, 4), dtype=np.float32)
+    colors[~extrusion_mask] = PAPER_TRAVEL_COLOR
+    if not bool(np.any(extrusion_mask)):
+        return colors
+    raw_mode = (
+        getattr(color_mode, "color_mode", "role") if not isinstance(color_mode, str) else color_mode
+    )
+    mode = str(raw_mode or "role").strip().lower()
+    if mode in {"", "role"}:
+        colors[extrusion_mask] = PAPER_PATH_COLOR
+        return colors
+    from .ux.preview_color_legend import compute_preview_channel_colors
+
+    mapping = compute_preview_channel_colors(preview, mode)
+    if mapping.colors.shape[0] > int(indices.max()):
+        colors[extrusion_mask, :3] = mapping.colors[indices[extrusion_mask]]
+        colors[extrusion_mask, 3] = 0.96
+    else:
+        colors[extrusion_mask] = PAPER_PATH_COLOR
+    return colors
 
 
 def empty_paper_path_arrays() -> PaperPathArrays:

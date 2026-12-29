@@ -134,6 +134,34 @@ def best_support_face_for_edges(
     return max(candidates, key=_face_rank_key)
 
 
+def support_face_ids_for_edges(model: Any, edge_ids: Sequence[str]) -> tuple[str, ...]:
+    """Return ordered support face IDs covering *edge_ids* across CAD seams."""
+    if model is None or not edge_ids:
+        return ()
+    common = best_support_face_for_edges(model, edge_ids)
+    if common is not None:
+        return (common.face_id,)
+    edge_map = getattr(model, "edge_map", None) or {
+        e.edge_id: e for e in getattr(model, "edges", ())
+    }
+    face_map = getattr(model, "face_map", None) or {
+        f.face_id: f for f in getattr(model, "faces", ())
+    }
+    collected: list[str] = []
+    seen: set[str] = set()
+    for eid in edge_ids:
+        edge = edge_map.get(eid)
+        if edge is None:
+            continue
+        adj = [face_map[fid] for fid in getattr(edge, "face_ids", ()) if fid in face_map]
+        if adj:
+            best = max(adj, key=_face_rank_key)
+            if best.face_id not in seen:
+                seen.add(best.face_id)
+                collected.append(best.face_id)
+    return tuple(collected)
+
+
 def detect_curve_geometry(model: Any) -> dict[str, Any] | None:
     """Inspect a CadModel and automatically identify the best guide curve and support face.
 

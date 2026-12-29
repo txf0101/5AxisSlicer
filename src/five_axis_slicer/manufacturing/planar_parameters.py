@@ -7,6 +7,7 @@ It keeps Planar operation persistence separate from the Tube-only setup model.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
@@ -27,6 +28,12 @@ _PLANAR_OPERATION_TYPES = frozenset(
         "planar_support",
     }
 )
+_INFILL_PATTERNS = frozenset(
+    {"grid", "gyroid", "rectilinear", "triangles", "honeycomb", "concentric"}
+)
+_SEAM_POSITIONS = frozenset({"default", "aligned", "sharpest_corner", "random"})
+_ADHESION_TYPES = frozenset({"none", "skirt", "brim"})
+_SUPPORT_PLACEMENTS = frozenset({"everywhere", "buildplate_only"})
 _FLOAT_PARAMETER_NAMES = (
     "first_layer_z_mm",
     "layer_height_mm",
@@ -42,6 +49,10 @@ _FLOAT_PARAMETER_NAMES = (
     "support_z_gap_mm",
     "support_line_spacing_mm",
     "support_interface_spacing_mm",
+    "infill_density",
+    "infill_overlap_ratio",
+    "z_hop_mm",
+    "wipe_distance_mm",
 )
 
 
@@ -95,6 +106,20 @@ class PlanarProcessParameters:
     support_interface_layers: int = 2
     support_interface_spacing_mm: float = 0.6
     support_pattern: str = "lines"
+    wall_count: int = 2
+    top_shell_layers: int = 3
+    bottom_shell_layers: int = 3
+    infill_density: float = 0.20
+    infill_pattern: str = "grid"
+    infill_overlap_ratio: float = 0.15
+    z_hop_mm: float = 0.4
+    seam_position: str = "aligned"
+    wipe_on_retract: bool = True
+    wipe_distance_mm: float = 2.0
+    adhesion_type: str = "none"
+    adhesion_line_count: int = 5
+    support_placement: str = "buildplate_only"
+    process_gcode: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         values = {name: _finite_float(getattr(self, name), name) for name in _FLOAT_PARAMETER_NAMES}
@@ -106,19 +131,48 @@ class PlanarProcessParameters:
         support_interface_layers = _non_negative_int(
             self.support_interface_layers, "support_interface_layers"
         )
+        wall_count = _positive_int(self.wall_count, "wall_count")
+        top_shell_layers = _non_negative_int(self.top_shell_layers, "top_shell_layers")
+        bottom_shell_layers = _non_negative_int(self.bottom_shell_layers, "bottom_shell_layers")
+        adhesion_line_count = _non_negative_int(self.adhesion_line_count, "adhesion_line_count")
         support_pattern = str(self.support_pattern).strip().lower()
+        infill_pattern = str(self.infill_pattern).strip().lower()
+        seam_position = str(self.seam_position).strip().lower()
+        adhesion_type = str(self.adhesion_type).strip().lower()
+        support_placement = str(self.support_placement).strip().lower()
+        wipe_on_retract = require_bool(self.wipe_on_retract, field_name="wipe_on_retract")
+        process_gcode = _normalise_process_gcode(self.process_gcode)
         _validate_common_parameters(values, spiral_samples)
-        _validate_support_parameters(values, support_pattern)
+        _validate_support_parameters(values, support_pattern, support_placement)
+        _validate_craft_parameters(values, infill_pattern, seam_position, adhesion_type)
         for name, value in values.items():
             object.__setattr__(self, name, value)
-        object.__setattr__(self, "offset_pass_count", offset_pass_count)
-        object.__setattr__(self, "thin_wall_max_passes", thin_wall_max_passes)
-        object.__setattr__(self, "spiral_samples_per_contour", spiral_samples)
-        object.__setattr__(self, "support_interface_layers", support_interface_layers)
-        object.__setattr__(self, "support_pattern", support_pattern)
+        extras: tuple[tuple[str, Any], ...] = (
+            ("offset_pass_count", offset_pass_count),
+            ("thin_wall_max_passes", thin_wall_max_passes),
+            ("spiral_samples_per_contour", spiral_samples),
+            ("support_interface_layers", support_interface_layers),
+            ("support_pattern", support_pattern),
+            ("wall_count", wall_count),
+            ("top_shell_layers", top_shell_layers),
+            ("bottom_shell_layers", bottom_shell_layers),
+            ("infill_pattern", infill_pattern),
+            ("seam_position", seam_position),
+            ("wipe_on_retract", wipe_on_retract),
+            ("adhesion_type", adhesion_type),
+            ("adhesion_line_count", adhesion_line_count),
+            ("support_placement", support_placement),
+            ("process_gcode", process_gcode),
+        )
+        for field_name, field_value in extras:
+            object.__setattr__(self, field_name, field_value)
 
-    def to_json(self) -> dict[str, float | int | str]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+    def to_json(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        for name in self.__dataclass_fields__:
+            val = getattr(self, name)
+            payload[name] = json.loads(json.dumps(val)) if isinstance(val, dict) else val
+        return payload
 
     @classmethod
     def from_json(cls, payload: Mapping[str, Any]) -> "PlanarProcessParameters":
@@ -290,7 +344,9 @@ def _validate_common_parameters(values: Mapping[str, float], spiral_samples: int
         raise ValueError("layer_height_mm exceeds the supported bead aspect ratio")
 
 
-def _validate_support_parameters(values: Mapping[str, float], pattern: str) -> None:
+def _validate_support_parameters(
+    values: Mapping[str, float], pattern: str, placement: str
+) -> None:
     if not 0.0 < values["support_overhang_angle_deg"] < 90.0:
         raise ValueError("support_overhang_angle_deg must be between 0 and 90")
     for name in ("support_xy_gap_mm", "support_z_gap_mm"):
@@ -301,6 +357,38 @@ def _validate_support_parameters(values: Mapping[str, float], pattern: str) -> N
             raise ValueError(f"{name} must be greater than zero")
     if pattern not in {"lines", "grid"}:
         raise ValueError("support_pattern must be 'lines' or 'grid'")
+    if placement not in _SUPPORT_PLACEMENTS:
+        raise ValueError("support_placement must be 'everywhere' or 'buildplate_only'")
+
+
+def _validate_craft_parameters(
+    values: Mapping[str, float],
+    infill_pattern: str,
+    seam_position: str,
+    adhesion_type: str,
+) -> None:
+    if not 0.0 <= values["infill_density"] <= 1.0:
+        raise ValueError("infill_density must be between 0.0 and 1.0")
+    if not 0.0 <= values["infill_overlap_ratio"] <= 0.6:
+        raise ValueError("infill_overlap_ratio must be between 0.0 and 0.6")
+    for name in ("z_hop_mm", "wipe_distance_mm"):
+        if values[name] < 0.0:
+            raise ValueError(f"{name} must not be negative")
+    if infill_pattern not in _INFILL_PATTERNS:
+        raise ValueError(f"unsupported infill_pattern: {infill_pattern!r}")
+    if seam_position not in _SEAM_POSITIONS:
+        raise ValueError(f"unsupported seam_position: {seam_position!r}")
+    if adhesion_type not in _ADHESION_TYPES:
+        raise ValueError(f"unsupported adhesion_type: {adhesion_type!r}")
+
+
+def _normalise_process_gcode(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise TypeError("process_gcode must be a mapping or null")
+    encoded = json.dumps(dict(raw), allow_nan=False, sort_keys=True)
+    return dict(json.loads(encoded))
 
 
 def _identifier(value: Any, name: str) -> str:

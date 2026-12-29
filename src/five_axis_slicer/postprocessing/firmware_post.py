@@ -50,7 +50,20 @@ class _ModalState:
     seen_motion: bool = False
     src_arch: str = ""
     src_tool_len_mm: float = 12.5
+    src_pivot_arm_mm: float = 42.0
+    has_explicit_arch: bool = False
+    has_src_tool_len: bool = False
     robot_joints_deg: tuple[float, ...] = ()
+    max_z: float = 0.0
+    max_r_xy: float = 0.0
+    last_robot_tip: tuple[float, float, float] | None = None
+    out_x: float = 0.0
+    out_y: float = 0.0
+    out_z: float = 0.0
+    out_tilt: float = 0.0
+    out_platter: float = 0.0
+    prev_wp: tuple[float, float, float] | None = None
+    has_uvw_seen: bool = False
 
 
 def _machine_velocity_accel(machine_profile: Any | None) -> tuple[float, float]:
@@ -135,17 +148,107 @@ def _build_header(
     return header
 
 
-def _build_footer(config: HardwareOutputConfig, state: _ModalState | None = None) -> list[str]:
+def _machine_z_max_mm(machine_profile: Any | None) -> float:
+    for j in getattr(machine_profile, "joints", ()) or ():
+        if getattr(j, "joint_id", "") == "Z":
+            hi = getattr(j, "soft_limit_max", None)
+            if isinstance(hi, int | float) and hi > 0.0:
+                return float(hi)
+    return 250.0
+
+
+def _retract_line(state: _ModalState, config: HardwareOutputConfig) -> str:
+    retract = 1.5
+    if config.extrusion_mode == "absolute":
+        state.out_e_abs = max(0.0, state.out_e_abs - retract)
+        return f"G1 E{state.out_e_abs:.6f} F1800.0 ; end-of-print retract"
+    return f"G1 E-{retract:.6f} F1800.0 ; end-of-print retract"
+
+
+def _robot_pose_line(
+    tip: tuple[float, float, float],
+    comment: str,
+    state: _ModalState,
+    machine_profile: Any | None,
+) -> str:
+    base = f"G0 X{tip[0]:.4f} Y{tip[1]:.4f} Z{tip[2]:.4f} A0.000 B0.000 C0.000 F1800.0"
+    try:
+        from ..kinematics.robot_arm import extract_robot_geometry, solve_robot_arm_pose
+
+        geom = extract_robot_geometry(machine_profile)
+        j_rad, _, _ = solve_robot_arm_pose(
+            tip, (0.0, 0.0, -1.0), geom, tool_length_mm=state.src_tool_len_mm
+        )
+        j_note = " ".join(f"J{i}={math.degrees(j_rad[f'J{i}']):.2f}" for i in range(1, 7))
+        return f"{base} ; JOINTS_DEG {j_note} | {comment}"
+    except Exception:
+        return f"{base} ; {comment}"
+
+
+def _build_robot_safe_park(
+    state: _ModalState,
+    config: HardwareOutputConfig,
+    machine_profile: Any | None,
+) -> list[str]:
+    last_tip = state.last_robot_tip or (state.x, state.y, state.z)
+    sep_z = min(280.0, max(last_tip[2] + 45.0, state.max_z + 45.0))
+    park_z = min(280.0, max(sep_z, 120.0))
+    return [
+        "G90",
+        _retract_line(state, config),
+        _robot_pose_line((last_tip[0], last_tip[1], sep_z), "safe separation above part", state, machine_profile),
+        _robot_pose_line((0.0, 0.0, park_z), "home robot arm above pedestal", state, machine_profile),
+    ]
+
+
+def _build_5axis_safe_park(
+    state: _ModalState,
+    config: HardwareOutputConfig,
+    arch: str,
+    machine_profile: Any | None,
+) -> list[str]:
+    z_max = _machine_z_max_mm(machine_profile)
+    safe_z = min(
+        z_max - 2.0,
+        max(state.z + 35.0, state.max_z + 35.0, state.max_r_xy + state.src_tool_len_mm + 25.0),
+    )
+    safe_z = max(safe_z, state.z)
+    w1, w2 = _resolve_rotary_words(config, arch)
+    return [
+        "G90",
+        _retract_line(state, config),
+        f"G0 Z{safe_z:.4f} F1800.0 ; safe vertical separation above part",
+        f"G0 {w1}0.0000 {w2}0.0000 F1800.0 ; home rotary axes at safe clearance",
+        "G0 X0.0000 Y0.0000 F3600.0 ; park nozzle at XY home",
+    ]
+
+
+def _build_footer(
+    config: HardwareOutputConfig,
+    state: _ModalState | None = None,
+    *,
+    arch: str = "corexy_ac",
+    machine_profile: Any | None = None,
+) -> list[str]:
     key = config.firmware_key
-    restore_g94 = ["G94"] if (state is not None and state.src_feed_mode == "G93") else []
-    if key == "robot_6axis_am":
-        return ["M400", "M107", "M104 S0", "M140 S0", *restore_g94, "M2"]
+    needs_restore = (
+        state is not None
+        and state.src_feed_mode == "G93"
+        and key == "own_ac_reference"
+    )
+    restore_g94 = ["G94"] if needs_restore else []
+    if key == "robot_6axis_am" or arch == "robotic_arm_6axis":
+        park = _build_robot_safe_park(state, config, machine_profile) if state is not None else []
+        return [*restore_g94, *park, "M400", "M107", "M104 S0", "M140 S0", "M2"]
     if key == "klipper_5axis":
-        return ["M400", "M107", "TURN_OFF_HEATERS", *restore_g94, "G91", "G1 Z10 F1200", "G90", "M84"]
+        park = _build_5axis_safe_park(state, config, arch, machine_profile) if state is not None else ["G91", "G1 Z10 F1200", "G90"]
+        return [*restore_g94, *park, "M400", "M107", "TURN_OFF_HEATERS", "M84"]
     if key == "rrf_duet_5axis":
-        return ["M400", "M106 P0 S0.00", "G10 P0 S0 R0", "M140 S0", *restore_g94, "G91", "G1 Z10 F1200", "G90", "M84", "M0"]
+        park = _build_5axis_safe_park(state, config, arch, machine_profile) if state is not None else ["G91", "G1 Z10 F1200", "G90"]
+        return [*restore_g94, *park, "M400", "M106 P0 S0.00", "G10 P0 S0 R0", "M140 S0", "M84", "M0"]
     if key == "marlin_5axis":
-        return ["M400", "M107", "M104 S0", "M140 S0", *restore_g94, "G91", "G1 Z10 F1200", "G90", "M84"]
+        park = _build_5axis_safe_park(state, config, arch, machine_profile) if state is not None else ["G91", "G1 Z10 F1200", "G90"]
+        return [*restore_g94, *park, "M400", "M107", "M104 S0", "M140 S0", "M84"]
     return ["G90", "M83", "G94", "M400", "M2"]
 
 
@@ -178,12 +281,16 @@ def _update_modal_from_words(words: dict[str, float], state: _ModalState) -> Non
     for key, attr in (("X", "x"), ("Y", "y"), ("Z", "z"), ("U", "u"), ("V", "v"), ("W", "w")):
         if key in words:
             setattr(state, attr, words[key])
+    if any(k in words for k in ("U", "V", "W")):
+        state.has_uvw_seen = True
     if "A" in words:
         state.tilt = words["A"]
     elif "B" in words:
         state.tilt = words["B"]
     if "C" in words:
         state.platter = words["C"]
+    state.max_z = max(state.max_z, state.z)
+    state.max_r_xy = max(state.max_r_xy, math.hypot(state.x, state.y))
     state.seen_motion = True
 
 
@@ -203,6 +310,56 @@ def _format_pure_ef_line(
     return f"{line} ; {comment.strip()}" if comment.strip() else line
 
 
+def _resolve_robot_tcp_rpy(
+    words: dict[str, float],
+    state: _ModalState,
+    machine_profile: Any | None,
+) -> tuple[tuple[float, float, float], float, float, float, tuple[float, ...]]:
+    from ..kinematics.robot_arm import (
+        build_tool_frame, extract_robot_geometry, robot_arm_fk_matrices,
+        robot_arm_fk_tcp, solve_robot_arm_pose, tool_rpy_deg,
+    )
+    from .arch_transpiler import reconstruct_workpiece_pose
+    import numpy as np
+
+    geom = extract_robot_geometry(machine_profile)
+    has_uvw = any(k in words for k in ("U", "V", "W"))
+    prev_j = state.robot_joints_deg if len(state.robot_joints_deg) == 3 else (0.0, 0.0, 0.0)
+    if has_uvw or (state.src_arch == "robotic_arm_6axis" and state.has_uvw_seen):
+        j4_d, j5_d, j6_d = words.get("A", prev_j[0]), words.get("B", prev_j[1]), words.get("C", prev_j[2])
+        state.robot_joints_deg = (j4_d, j5_d, j6_d)
+        j_rad = {
+            "J1": math.radians(state.u), "J2": math.radians(state.v), "J3": math.radians(state.w),
+            "J4": math.radians(j4_d), "J5": math.radians(j5_d), "J6": math.radians(j6_d),
+        }
+        tip, _down = robot_arm_fk_tcp(j_rad, geom, state.src_tool_len_mm)
+        rx_d, ry_d, rz_d = tool_rpy_deg(robot_arm_fk_matrices(j_rad, geom)["tool_flange"][:3, :3])
+        return tip, rx_d, ry_d, rz_d, tuple(math.degrees(j_rad[f"J{i}"]) for i in range(1, 7))
+    if state.src_arch == "robotic_arm_6axis":
+        rx_d, ry_d, rz_d = words.get("A", prev_j[0]), words.get("B", prev_j[1]), words.get("C", prev_j[2])
+        state.robot_joints_deg = (rx_d, ry_d, rz_d)
+        tip = (state.x, state.y, state.z)
+        _, up_wp = reconstruct_workpiece_pose(
+            "robotic_arm_6axis", state.x, state.y, state.z, 0.0, 0.0,
+            state.src_tool_len_mm, state.src_pivot_arm_mm,
+            robot_j456_deg=(rx_d, ry_d, rz_d), machine_profile=machine_profile,
+        )
+        j_rad, _, _ = solve_robot_arm_pose(tip, (-up_wp[0], -up_wp[1], -up_wp[2]), geom, tool_length_mm=state.src_tool_len_mm)
+        return tip, rx_d, ry_d, rz_d, tuple(math.degrees(j_rad[f"J{i}"]) for i in range(1, 7))
+    eff_tool = state.src_tool_len_mm if (state.has_explicit_arch or state.has_src_tool_len) else 0.0
+    tip, up_wp = reconstruct_workpiece_pose(
+        state.src_arch, state.x, state.y, state.z, state.tilt, state.platter,
+        eff_tool, state.src_pivot_arm_mm, machine_profile=machine_profile,
+    )
+    # Canonical AC downward vector is (-sin(A)*sin(C), -sin(A)*cos(C), -cos(A)).
+    down = np.array([-up_wp[0], -up_wp[1], -up_wp[2]], dtype=np.float64)
+    rx_d, ry_d, rz_d = tool_rpy_deg(build_tool_frame(np.array(tip, dtype=np.float64), down, geom))
+    j_rad, _, _ = solve_robot_arm_pose(
+        tip, (float(down[0]), float(down[1]), float(down[2])), geom, tool_length_mm=eff_tool
+    )
+    return tip, rx_d, ry_d, rz_d, tuple(math.degrees(j_rad[f"J{i}"]) for i in range(1, 7))
+
+
 def _format_robot_motion_line(
     cmd: str,
     words: dict[str, float],
@@ -214,44 +371,13 @@ def _format_robot_motion_line(
     """Emit industrial 6-axis Robot AM Cartesian TCP + RPY (A/B/C deg) + joint comment."""
     if not any(k in words for k in ("X", "Y", "Z", "U", "V", "W", "A", "B", "C")):
         return _format_pure_ef_line(cmd, words, comment, state, config)
-
-    from ..kinematics.robot_arm import (
-        build_tool_frame, extract_robot_geometry, robot_arm_fk_matrices,
-        robot_arm_fk_tcp, solve_robot_arm_pose, tool_rpy_deg,
-    )
-    import numpy as np
-
-    geom = extract_robot_geometry(machine_profile)
-    has_uvw = any(k in words for k in ("U", "V", "W"))
-    if has_uvw or state.src_arch == "robotic_arm_6axis":
-        prev_j4, prev_j5, prev_j6 = (
-            state.robot_joints_deg if len(state.robot_joints_deg) == 3 else (0.0, 0.0, 0.0)
-        )
-        j4_d, j5_d, j6_d = words.get("A", prev_j4), words.get("B", prev_j5), words.get("C", prev_j6)
-        state.robot_joints_deg = (j4_d, j5_d, j6_d)
-        j_rad = {
-            "J1": math.radians(state.u), "J2": math.radians(state.v), "J3": math.radians(state.w),
-            "J4": math.radians(j4_d), "J5": math.radians(j5_d), "J6": math.radians(j6_d),
-        }
-        tip, _down = robot_arm_fk_tcp(j_rad, geom, state.src_tool_len_mm)
-        r_tool = robot_arm_fk_matrices(j_rad, geom)["tool_flange"][:3, :3]
-        rx_d, ry_d, rz_d = tool_rpy_deg(r_tool)
-        j_deg = tuple(math.degrees(j_rad[f"J{i}"]) for i in range(1, 7))
-    else:
-        tip = (state.x, state.y, state.z)
-        a_r, c_r = math.radians(state.tilt), math.radians(state.platter)
-        # Convert AC canonical tilt/azimuth to downward vector in workpiece frame.
-        down = np.array([math.sin(c_r) * math.sin(a_r), math.cos(c_r) * math.sin(a_r), -math.cos(a_r)], dtype=np.float64)
-        r_tool = build_tool_frame(np.array(tip, dtype=np.float64), down, geom)
-        rx_d, ry_d, rz_d = tool_rpy_deg(r_tool)
-        j_rad, _, _ = solve_robot_arm_pose(tip, (float(down[0]), float(down[1]), float(down[2])), geom, tool_length_mm=state.src_tool_len_mm)
-        j_deg = tuple(math.degrees(j_rad[f"J{i}"]) for i in range(1, 7))
-
+    tip, rx_d, ry_d, rz_d, j_deg = _resolve_robot_tcp_rpy(words, state, machine_profile)
     parts = [
-        cmd,
-        f"X{tip[0]:.4f}", f"Y{tip[1]:.4f}", f"Z{tip[2]:.4f}",
+        cmd, f"X{tip[0]:.4f}", f"Y{tip[1]:.4f}", f"Z{tip[2]:.4f}",
         f"A{rx_d:.3f}", f"B{ry_d:.3f}", f"C{rz_d:.3f}",
     ]
+    state.last_robot_tip, state.max_z = tip, max(state.max_z, tip[2])
+    state.max_r_xy = max(state.max_r_xy, math.hypot(tip[0], tip[1]))
     if "E" in words:
         parts.append(f"E{_convert_e_value(words['E'], state, config.extrusion_mode):.6f}")
     if "F" in words:
@@ -273,15 +399,63 @@ def _append_xyz_words(
     if arch == "head_table_bc" and state.src_arch != "head_table_bc" and (has_xyz or has_tilt):
         b_rad = math.radians(state.tilt)
         arm = float(config.head_pivot_arm_mm)
-        out_parts.extend([
-            f"X{state.x + arm * math.sin(b_rad):.4f}",
-            f"Y{state.y:.4f}",
-            f"Z{state.z + arm * (math.cos(b_rad) - 1.0):.4f}",
-        ])
+        state.out_x = state.x + arm * math.sin(b_rad)
+        state.out_y = state.y
+        state.out_z = state.z + arm * (math.cos(b_rad) - 1.0)
+        out_parts.extend([f"X{state.out_x:.4f}", f"Y{state.out_y:.4f}", f"Z{state.out_z:.4f}"])
     else:
         for ax, val in (("X", state.x), ("Y", state.y), ("Z", state.z)):
             if ax in words:
                 out_parts.append(f"{ax}{val:.4f}")
+        state.out_x, state.out_y, state.out_z = state.x, state.y, state.z
+
+
+def _format_cross_arch_motion_line(
+    cmd: str,
+    words: dict[str, float],
+    comment: str,
+    state: _ModalState,
+    config: HardwareOutputConfig,
+    arch: str,
+    machine_profile: Any | None,
+) -> str:
+    from .arch_transpiler import reconstruct_workpiece_pose, transpile_pose_between_archs
+
+    prev_out = (state.out_x, state.out_y, state.out_z, state.out_tilt, state.out_platter)
+    prev_wp = state.prev_wp
+    has_uvw = any(k in words for k in ("U", "V", "W"))
+    if state.src_arch == "robotic_arm_6axis" and not has_uvw and not state.has_uvw_seen:
+        prev_j = state.robot_joints_deg if len(state.robot_joints_deg) == 3 else (0.0, 0.0, 0.0)
+        state.robot_joints_deg = (words.get("A", prev_j[0]), words.get("B", prev_j[1]), words.get("C", prev_j[2]))
+    j456 = state.robot_joints_deg if len(state.robot_joints_deg) == 3 else (0.0, 0.0, 0.0)
+    eff_len = state.src_tool_len_mm if (state.has_explicit_arch or state.has_src_tool_len) else 0.0
+    p_wp, _up_wp = reconstruct_workpiece_pose(
+        state.src_arch, state.x, state.y, state.z, state.tilt, state.platter,
+        eff_len, state.src_pivot_arm_mm, has_uvw=has_uvw or state.has_uvw_seen,
+        uvw_deg=(state.u, state.v, state.w), robot_j456_deg=j456, machine_profile=machine_profile,
+    )
+    tx, ty, tz, tt, tp = transpile_pose_between_archs(
+        state.src_arch, arch, state.x, state.y, state.z, state.tilt, state.platter,
+        eff_len, state.src_pivot_arm_mm, float(config.head_pivot_arm_mm),
+        (state.out_tilt, state.out_platter), has_uvw=has_uvw or state.has_uvw_seen,
+        uvw_deg=(state.u, state.v, state.w), robot_j456_deg=j456, machine_profile=machine_profile,
+    )
+    state.out_x, state.out_y, state.out_z, state.out_tilt, state.out_platter = tx, ty, tz, tt, tp
+    state.prev_wp = p_wp
+    w1, w2 = _resolve_rotary_words(config, arch)
+    out_parts = [cmd, f"X{tx:.4f}", f"Y{ty:.4f}", f"Z{tz:.4f}"]
+    if arch != "cartesian":
+        out_parts.extend([f"{w1}{tt * config.rotary_sign_1:.4f}", f"{w2}{tp * config.rotary_sign_2:.4f}"])
+    if "E" in words:
+        out_parts.append(f"E{_convert_e_value(words['E'], state, config.extrusion_mode):.6f}")
+    if "F" in words:
+        f_out = _normalize_feed(
+            words["F"], state, prev_out[0], prev_out[1], prev_out[2], prev_out[3], prev_out[4],
+            config, machine_profile=machine_profile, prev_wp=prev_wp, curr_wp=p_wp,
+        )
+        out_parts.append(f"F{f_out:.1f}")
+    line = " ".join(out_parts)
+    return f"{line} ;{comment}" if comment else line
 
 
 def _transform_motion_line(
@@ -293,11 +467,16 @@ def _transform_motion_line(
     arch: str,
     machine_profile: Any | None = None,
 ) -> str:
+    from .arch_transpiler import is_cross_arch
+
     prev_x, prev_y, prev_z = state.x, state.y, state.z
     prev_t, prev_p = state.tilt, state.platter
+    prev_wp = state.prev_wp
     _update_modal_from_words(words, state)
     if arch == "robotic_arm_6axis" or config.firmware_key == "robot_6axis_am":
         return _format_robot_motion_line(cmd, words, comment, state, config, machine_profile)
+    if is_cross_arch(state.src_arch, arch, state.has_explicit_arch):
+        return _format_cross_arch_motion_line(cmd, words, comment, state, config, arch, machine_profile)
     out_parts = [cmd]
     _append_xyz_words(out_parts, words, state, config, arch)
     w1, w2 = _resolve_rotary_words(config, arch)
@@ -305,13 +484,33 @@ def _transform_motion_line(
         out_parts.append(f"{w1}{state.tilt * config.rotary_sign_1:.4f}")
     if "C" in words:
         out_parts.append(f"{w2}{state.platter * config.rotary_sign_2:.4f}")
+    state.out_tilt, state.out_platter = state.tilt, state.platter
     if "E" in words:
         out_parts.append(f"E{_convert_e_value(words['E'], state, config.extrusion_mode):.6f}")
     if "F" in words:
-        f_out = _normalize_feed(words["F"], state, prev_x, prev_y, prev_z, prev_t, prev_p, config)
+        f_out = _normalize_feed(
+            words["F"], state, prev_x, prev_y, prev_z, prev_t, prev_p, config,
+            machine_profile=machine_profile, prev_wp=prev_wp, curr_wp=None,
+        )
         out_parts.append(f"F{f_out:.1f}")
     line = " ".join(out_parts)
     return f"{line} ;{comment}" if comment else line
+
+
+def _rotary_vel_limits_deg_s(machine_profile: Any | None) -> tuple[float, float, float]:
+    lin_v, t_v, c_v = 180.0, 90.0, 120.0
+    for j in getattr(machine_profile, "joints", ()) or ():
+        mv = getattr(j, "max_velocity", None)
+        if not isinstance(mv, int | float) or mv <= 1.0e-6:
+            continue
+        jid = getattr(j, "joint_id", "")
+        if jid in ("X", "Y", "Z"):
+            lin_v = min(lin_v, float(mv))
+        elif jid in ("A", "B"):
+            t_v = math.degrees(float(mv))
+        elif jid == "C":
+            c_v = math.degrees(float(mv))
+    return lin_v, t_v, c_v
 
 
 def _normalize_feed(
@@ -323,19 +522,42 @@ def _normalize_feed(
     prev_t: float,
     prev_p: float,
     config: HardwareOutputConfig,
+    *,
+    machine_profile: Any | None = None,
+    prev_wp: tuple[float, float, float] | None = None,
+    curr_wp: tuple[float, float, float] | None = None,
 ) -> float:
-    if not config.normalize_5axis_feedrate or feed <= 0.0 or state.src_feed_mode == "G93":
+    if feed <= 0.0:
         return feed
-    dx, dy, dz = state.x - prev_x, state.y - prev_y, state.z - prev_z
-    dt, dp = state.tilt - prev_t, state.platter - prev_p
-    if abs(dt) < 1e-6 and abs(dp) < 1e-6:
+    dx, dy, dz = state.out_x - prev_x, state.out_y - prev_y, state.out_z - prev_z
+    dt_deg, dp_deg = state.tilt - prev_t, state.platter - prev_p
+    ds_fw = math.sqrt(dx * dx + dy * dy + dz * dz + dt_deg * dt_deg + dp_deg * dp_deg)
+    # Convert incoming G93 inverse-time feedrate (min^-1 -> dt = 60/F) to G94 mm/min.
+    if state.src_feed_mode == "G93" and config.firmware_key != "own_ac_reference":
+        dt_g93 = 60.0 / feed
+        if ds_fw <= 1.0e-9 or dt_g93 <= 1.0e-9:
+            return feed
+        return min(99999.0, max(1.0, 60.0 * ds_fw / dt_g93))
+    if not config.normalize_5axis_feedrate or state.src_feed_mode == "G93":
         return feed
+    if abs(dt_deg) < 1.0e-6 and abs(dp_deg) < 1.0e-6:
+        return feed
+    if prev_wp is not None and curr_wp is not None:
+        ds_tcp = math.dist(prev_wp, curr_wp)
+    else:
+        ds_tcp = math.sqrt(dx * dx + dy * dy + dz * dz)
+    v_surf = max(1.0e-3, feed / 60.0)
+    lin_v, t_v, c_v = _rotary_vel_limits_deg_s(machine_profile)
     ds_lin = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if ds_lin < 1e-3:
+    dt_target = max(
+        ds_tcp / v_surf,
+        ds_lin / max(1.0e-3, lin_v),
+        abs(dt_deg) / max(1.0e-3, t_v),
+        abs(dp_deg) / max(1.0e-3, c_v),
+    )
+    if dt_target <= 1.0e-9 or ds_fw <= 1.0e-9:
         return feed
-    ds_fw = math.sqrt(dx * dx + dy * dy + dz * dz + dt * dt + dp * dp)
-    scale = max(0.5, min(4.0, ds_fw / ds_lin))
-    return feed * scale
+    return min(99999.0, max(1.0, 60.0 * ds_fw / dt_target))
 
 
 def _is_canonical_identity(config: HardwareOutputConfig, arch: str) -> bool:
@@ -350,14 +572,17 @@ def _is_canonical_identity(config: HardwareOutputConfig, arch: str) -> bool:
     )
 
 
-def _handle_feed_mode(head: str, raw: str, state: _ModalState) -> tuple[bool, str | None]:
+def _handle_feed_mode(
+    head: str, raw: str, state: _ModalState, firmware_key: str = "klipper_5axis"
+) -> tuple[bool, str | None]:
     if head == "G93":
         state.src_feed_mode = "G93"
-        return True, raw
+        # Convert G93 inverse-time to G94 for Klipper/RRF/Marlin/Robot firmwares.
+        return True, (raw if firmware_key == "own_ac_reference" else None)
     if head == "G94":
         was_g93 = state.src_feed_mode == "G93"
         state.src_feed_mode = "G94"
-        return True, (raw if was_g93 else None)
+        return True, (raw if (was_g93 and firmware_key == "own_ac_reference") else None)
     return False, None
 
 
@@ -394,6 +619,10 @@ def _can_emit_verbatim_motion(
     prev_t: float,
     prev_p: float,
 ) -> bool:
+    from .arch_transpiler import is_cross_arch
+
+    if is_cross_arch(state.src_arch, arch, state.has_explicit_arch):
+        return False
     identity = (
         arch not in ("head_table_bc", "robotic_arm_6axis")
         and config.firmware_key != "robot_6axis_am"
@@ -424,7 +653,7 @@ def _transpile_line(
     if not stripped:
         return raw
     head = stripped.split()[0]
-    handled, emitted = _handle_feed_mode(head, raw, state)
+    handled, emitted = _handle_feed_mode(head, raw, state, config.firmware_key)
     if handled:
         return emitted
     if _should_skip_line(head, stripped, state, config):
@@ -448,27 +677,25 @@ def _transpile_line(
 
 def _sniff_source_metadata(gcode_text: str) -> tuple[str, float]:
     """Extract source ``MACHINE_ARCHITECTURE`` and ``TOOL_LENGTH_MM`` from header comments."""
-    src_arch = ""
-    tool_len = 12.5
-    for line in gcode_text[:8192].splitlines()[:40]:
-        s = line.strip()
-        if not s.startswith(";"):
-            continue
-        body = s[1:].strip()
-        if body.startswith("MACHINE_ARCHITECTURE "):
-            src_arch = body.split(None, 1)[1].strip().lower()
-        elif body.startswith("CONTROLLER_PROFILE "):
-            low = body.lower()
-            if "robot-6axis" in low or "robotic_arm" in low:
-                src_arch = "robotic_arm_6axis"
-            elif "head-table-bc" in low or "head_table_bc" in low:
-                src_arch = "head_table_bc"
-        elif body.startswith("TOOL_LENGTH_MM "):
-            try:
-                tool_len = float(body.split(None, 1)[1].strip())
-            except ValueError:
-                pass
-    return src_arch, tool_len
+    from .arch_transpiler import sniff_source_metadata
+
+    meta = sniff_source_metadata(gcode_text)
+    return meta.src_arch, meta.tool_length_mm
+
+
+def _init_modal_state(gcode_text: str, config: HardwareOutputConfig) -> _ModalState:
+    from .arch_transpiler import sniff_source_metadata
+
+    meta = sniff_source_metadata(gcode_text)
+    return _ModalState(
+        src_arch=meta.src_arch,
+        src_tool_len_mm=meta.tool_length_mm,
+        src_pivot_arm_mm=(
+            meta.pivot_arm_mm if meta.pivot_arm_mm is not None else float(config.head_pivot_arm_mm)
+        ),
+        has_explicit_arch=meta.has_explicit_arch,
+        has_src_tool_len=meta.has_tool_length,
+    )
 
 
 def _check_export_cancel(cancelled: Callable[[], bool] | None) -> None:
@@ -488,15 +715,14 @@ def transpile_gcode_for_hardware(
     if _is_canonical_identity(config, arch):
         return gcode_text
 
-    src_arch, src_tool_len = _sniff_source_metadata(gcode_text)
-    state = _ModalState(src_arch=src_arch, src_tool_len_mm=src_tool_len)
-    out: list[str] = _build_header(machine_profile, config, arch, tool_length_mm=src_tool_len)
+    state = _init_modal_state(gcode_text, config)
+    out: list[str] = _build_header(machine_profile, config, arch, tool_length_mm=state.src_tool_len_mm)
     append = out.append
     for raw_line in io.StringIO(gcode_text):
         emitted = _transpile_line(raw_line.rstrip("\r\n"), state, config, arch, machine_profile)
         if emitted is not None:
             append(emitted)
-    out.extend(_build_footer(config, state))
+    out.extend(_build_footer(config, state, arch=arch, machine_profile=machine_profile))
     return "\n".join(out) + "\n"
 
 
@@ -522,13 +748,12 @@ def write_transpiled_gcode_streaming(
             stage_title=stage_title, base_pct=base_pct, span_pct=span_pct,
         )
         return
-    src_arch, src_tool_len = _sniff_source_metadata(gcode_text)
-    state = _ModalState(src_arch=src_arch, src_tool_len_mm=src_tool_len)
+    state = _init_modal_state(gcode_text, config)
     total_chars = max(1, len(gcode_text))
     total_mb = total_chars / (1024.0 * 1024.0)
     if progress_callback is not None:
         progress_callback(base_pct, stage_title, f"Writing {path.name} (~{total_mb:.1f} MB)...")
-    buf: list[str] = _build_header(machine_profile, config, arch, tool_length_mm=src_tool_len)
+    buf: list[str] = _build_header(machine_profile, config, arch, tool_length_mm=state.src_tool_len_mm)
     consumed = 0
     with path.open("w", encoding="utf-8", newline="\n", buffering=1024 * 1024) as stream:
         for idx, raw_line in enumerate(io.StringIO(gcode_text), start=1):
@@ -545,7 +770,7 @@ def write_transpiled_gcode_streaming(
                     frac = min(1.0, consumed / total_chars)
                     pct = base_pct + int(span_pct * frac)
                     progress_callback(pct, stage_title, f"Writing {path.name}: {frac * total_mb:.1f} / {total_mb:.1f} MB...")
-        buf.extend(_build_footer(config, state))
+        buf.extend(_build_footer(config, state, arch=arch, machine_profile=machine_profile))
         if buf:
             stream.write("\n".join(buf) + "\n")
     if progress_callback is not None:
@@ -564,10 +789,10 @@ def build_sample_gcode_preview(
             "M83",
             "G94",
             "G92 E0",
-            "G0 X0.000 Y0.000 Z5.000 A0.000 C0.000 F3600",
+            "G0 X0.000 Y0.000 Z28.000 A0.000 C0.000 F3600",
             "M106 S255",
-            "G1 X12.000 Y4.000 Z1.200 A25.000 C45.000 E0.420000 F1800",
-            "G1 X18.000 Y4.000 Z1.200 A25.000 C55.000 E0.210000 F1800",
+            "G1 X12.000 Y4.000 Z20.000 A15.000 C20.000 E0.420000 F1800",
+            "G1 X16.000 Y6.000 Z20.000 A15.000 C30.000 E0.210000 F1800",
             "M400",
             "M2",
         ]

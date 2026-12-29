@@ -49,9 +49,11 @@ class HardwareSelectionPrefs:
     material_profile_id: str = ""
     nozzle_temp_c: float | None = None
     bed_temp_c: float | None = None
+    pressure_advance: float | None = None
+    max_volumetric_speed_mm3_s: float | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "machine_profile_id": str(self.machine_profile_id or "").strip(),
             "nozzle_profile_id": str(self.nozzle_profile_id or "").strip(),
             "nozzle_length_mm": self.nozzle_length_mm,
@@ -59,6 +61,11 @@ class HardwareSelectionPrefs:
             "nozzle_temp_c": self.nozzle_temp_c,
             "bed_temp_c": self.bed_temp_c,
         }
+        if self.pressure_advance is not None:
+            payload["pressure_advance"] = self.pressure_advance
+        if self.max_volumetric_speed_mm3_s is not None:
+            payload["max_volumetric_speed_mm3_s"] = self.max_volumetric_speed_mm3_s
+        return payload
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any] | None) -> HardwareSelectionPrefs:
@@ -71,6 +78,10 @@ class HardwareSelectionPrefs:
             material_profile_id=str(data.get("material_profile_id") or "").strip(),
             nozzle_temp_c=_clamped_float(data.get("nozzle_temp_c"), 150.0, 360.0),
             bed_temp_c=_clamped_float(data.get("bed_temp_c"), 0.0, 140.0),
+            pressure_advance=_clamped_float(data.get("pressure_advance"), 0.0, 2.0),
+            max_volumetric_speed_mm3_s=_clamped_float(
+                data.get("max_volumetric_speed_mm3_s"), 0.1, 200.0
+            ),
         )
 
 
@@ -79,6 +90,8 @@ def _empty_store() -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "selection": HardwareSelectionPrefs().to_json(),
         "hardware_output_config": None,
+        "filament_extra_spec": None,
+        "craft_settings": None,
     }
 
 
@@ -94,10 +107,16 @@ def _read_store(path: Path | None = None) -> dict[str, Any]:
         return _empty_store()
     raw_sel = data.get("selection")
     raw_hw = data.get("hardware_output_config")
+    raw_fil = data.get("filament_extra_spec")
+    raw_craft = data.get("craft_settings")
     return {
         "schema_version": SCHEMA_VERSION,
-        "selection": HardwareSelectionPrefs.from_json(raw_sel if isinstance(raw_sel, Mapping) else None).to_json(),
+        "selection": HardwareSelectionPrefs.from_json(
+            raw_sel if isinstance(raw_sel, Mapping) else None
+        ).to_json(),
         "hardware_output_config": dict(raw_hw) if isinstance(raw_hw, Mapping) else None,
+        "filament_extra_spec": dict(raw_fil) if isinstance(raw_fil, Mapping) else None,
+        "craft_settings": dict(raw_craft) if isinstance(raw_craft, Mapping) else None,
     }
 
 
@@ -143,11 +162,41 @@ def save_hardware_output_dict(config_data: Mapping[str, Any], *, path: Path | No
     _write_store(data, path)
 
 
+def load_filament_extra_dict(path: Path | None = None) -> dict[str, Any] | None:
+    """Load raw persisted ``filament_extra_spec`` dict, or ``None`` if absent."""
+    raw = _read_store(path).get("filament_extra_spec")
+    return dict(raw) if isinstance(raw, Mapping) and raw else None
+
+
+def save_filament_extra_dict(extra_data: Mapping[str, Any], *, path: Path | None = None) -> None:
+    """Persist raw ``filament_extra_spec`` dict while preserving other store keys."""
+    data = _read_store(path)
+    data["filament_extra_spec"] = dict(extra_data)
+    _write_store(data, path)
+
+
+def load_craft_settings_dict(path: Path | None = None) -> dict[str, Any] | None:
+    """Load raw persisted ``craft_settings`` dict, or ``None`` if absent."""
+    raw = _read_store(path).get("craft_settings")
+    return dict(raw) if isinstance(raw, Mapping) and raw else None
+
+
+def save_craft_settings_dict(craft_data: Mapping[str, Any], *, path: Path | None = None) -> None:
+    """Persist raw ``craft_settings`` dict while preserving other store keys."""
+    data = _read_store(path)
+    data["craft_settings"] = dict(craft_data)
+    _write_store(data, path)
+
+
 __all__ = [
     "HardwareSelectionPrefs",
     "hardware_prefs_path",
+    "load_craft_settings_dict",
+    "load_filament_extra_dict",
     "load_hardware_output_dict",
     "load_hardware_selection",
+    "save_craft_settings_dict",
+    "save_filament_extra_dict",
     "save_hardware_output_dict",
     "save_hardware_selection",
 ]

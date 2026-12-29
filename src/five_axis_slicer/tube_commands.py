@@ -753,18 +753,7 @@ def _set_operation_from_payload(
     if manual is None and not _has_operation_values(payload, configured_fields):
         return updated
     geometry = updated.geometry
-    current_ids = (
-        geometry.tube_body,
-        geometry.entry_port,
-        geometry.exit_port,
-        geometry.substrate_body,
-    )
-    required_ids = tuple(
-        payload[key] or (None if reference is None else reference.object_id)
-        for key, reference in zip(_OPERATION_GEOMETRY_FIELDS, current_ids, strict=True)
-    )
-    if any(value is None for value in required_ids):
-        raise ValueError("all Tube geometry roles are required when configuring operation")
+    required_ids, substrate_id = _resolve_geometry_ids(payload, geometry)
     parameters = replace(
         updated.parameters,
         **{key: payload[key] for key in _OPERATION_PARAMETER_FIELDS if payload[key] is not None},
@@ -774,7 +763,7 @@ def _set_operation_from_payload(
         tube_body_id=str(required_ids[0]),
         entry_port_id=str(required_ids[1]),
         exit_port_id=str(required_ids[2]),
-        substrate_body_id=str(required_ids[3]),
+        substrate_body_id=substrate_id,
         manual_centerline_edge_ids=(
             tuple(item.object_id for item in geometry.manual_centerline_edges)
             if manual is None
@@ -782,6 +771,25 @@ def _set_operation_from_payload(
         ),
         parameters=parameters,
     )
+
+
+def _resolve_geometry_ids(
+    payload: dict[str, Any], geometry: Any
+) -> tuple[tuple[str, str, str], str | None]:
+    current_ids = (geometry.tube_body, geometry.entry_port, geometry.exit_port)
+    required_ids = tuple(
+        payload[key] or (None if reference is None else reference.object_id)
+        for key, reference in zip(_OPERATION_GEOMETRY_FIELDS[:3], current_ids, strict=True)
+    )
+    if any(value is None for value in required_ids):
+        raise ValueError("tube_body_id, entry_port_id, and exit_port_id are required")
+    raw_substrate = payload["substrate_body_id"]
+    if raw_substrate == "":
+        return cast(tuple[str, str, str], required_ids), None
+    if raw_substrate is not None:
+        return cast(tuple[str, str, str], required_ids), str(raw_substrate)
+    substrate_id = None if geometry.substrate_body is None else geometry.substrate_body.object_id
+    return cast(tuple[str, str, str], required_ids), substrate_id
 
 
 def _publish_operation(

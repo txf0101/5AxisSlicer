@@ -31,7 +31,7 @@ class TubeOperationControllerMixin:
         tube_body_id: str,
         entry_port_id: str,
         exit_port_id: str,
-        substrate_body_id: str,
+        substrate_body_id: str | None = None,
         manual_centerline_edge_ids: Iterable[str] = (),
         parameters: TubeProcessParameters | None = None,
     ) -> TubeOperationDefinition:
@@ -113,12 +113,16 @@ def configure_tube_operation(
     tube_body_id: str,
     entry_port_id: str,
     exit_port_id: str,
-    substrate_body_id: str,
+    substrate_body_id: str | None = None,
     manual_centerline_edge_ids: Iterable[str],
     parameters: TubeProcessParameters | None,
 ) -> TubeOperationDefinition:
     body = reference_builder(tube_body_id, "body")
-    substrate = reference_builder(substrate_body_id, "body")
+    substrate = (
+        None
+        if substrate_body_id is None or not str(substrate_body_id).strip()
+        else reference_builder(substrate_body_id, "body")
+    )
     entry = reference_builder(entry_port_id, "edge")
     exit_port = reference_builder(exit_port_id, "edge")
     if entry.parent_body_id != body.object_id or exit_port.parent_body_id != body.object_id:

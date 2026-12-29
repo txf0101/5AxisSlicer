@@ -48,6 +48,7 @@ class CurveGeometrySelection:
     normal_mode: str = "adjacent_face"
     normal_face: GeometryReference | None = None
     specified_normal: tuple[float, float, float] | None = None
+    support_face_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         edges = tuple(self.edges)
@@ -64,20 +65,22 @@ class CurveGeometrySelection:
         normal = None if self.specified_normal is None else _unit(self.specified_normal)
         if mode == "specified" and normal is None:
             raise ValueError("specified normal mode requires specified_normal")
+        support_ids = tuple(dict.fromkeys(str(fid).strip() for fid in self.support_face_ids if str(fid).strip()))
         object.__setattr__(self, "edges", edges)
         object.__setattr__(self, "normal_mode", mode)
         object.__setattr__(self, "specified_normal", normal)
+        object.__setattr__(self, "support_face_ids", support_ids)
 
     @property
     def is_complete(self) -> bool:
         return bool(self.edges) and (
             self.specified_normal is not None
             if self.normal_mode == "specified"
-            else self.normal_face is not None
+            else (self.normal_face is not None or bool(self.support_face_ids))
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "edges": [item.to_json() for item in self.edges],
             "normal_mode": self.normal_mode,
             "normal_face": None if self.normal_face is None else self.normal_face.to_json(),
@@ -85,6 +88,9 @@ class CurveGeometrySelection:
                 None if self.specified_normal is None else list(self.specified_normal)
             ),
         }
+        if self.support_face_ids:
+            payload["support_face_ids"] = list(self.support_face_ids)
+        return payload
 
     @classmethod
     def from_json(cls, payload: Mapping[str, Any]) -> "CurveGeometrySelection":
@@ -92,6 +98,7 @@ class CurveGeometrySelection:
             raise ValueError("Curve geometry selection payload must be an object")
         face = payload.get("normal_face")
         normal = payload.get("specified_normal")
+        raw_support = payload.get("support_face_ids", ())
         return cls(
             tuple(DirectedEdgeReference.from_json(item) for item in payload.get("edges", ())),
             str(payload.get("normal_mode", "adjacent_face")),
@@ -99,6 +106,7 @@ class CurveGeometrySelection:
             None
             if normal is None
             else cast(tuple[float, float, float], tuple(float(value) for value in normal)),
+            tuple(str(fid) for fid in raw_support) if isinstance(raw_support, (list, tuple)) else (),
         )
 
 

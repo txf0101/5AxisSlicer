@@ -15,9 +15,15 @@ import math
 from typing import Any
 
 from ..kinematics.xyzac import MachineAxisTrajectory
-from ..manufacturing.resources import NozzleProfile
+from ..manufacturing.fff_physics import (
+    DEFAULT_FILAMENT_DIAMETER_MM,
+    ColdGraftingInterfaceSpec,
+    cap_feedrate_by_volumetric_flow,
+    stadium_area_mm2,
+)
+from ..manufacturing.resources import MaterialProfile, NozzleProfile
 from ..manufacturing.toolpath import GeneratedToolpath, ToolpathPoint
-from .gcode_contract import filament_area_mm2
+from .gcode_contract import filament_area_mm2_for_setup
 
 _START_BEGIN = "; PROCESS_START_BEGIN"
 _START_END = "; PROCESS_START_END"
@@ -48,23 +54,35 @@ class ProcessGCodeSettings:
     first_layer_fan_off: bool = True
     # 耗材密度（g/cm³，PLA 约 1.24）/ Filament density in g/cm^3 (PLA ~ 1.24).
     filament_density_g_cm3: float = 1.24
+    # 最大体积流量上限（mm³/s，0 表示关闭）/ Max volumetric flow cap in mm^3/s (0 disables).
+    max_volumetric_speed_mm3_s: float = 15.0
+    # 耗材直径（mm）/ Filament diameter in mm.
+    filament_diameter_mm: float = DEFAULT_FILAMENT_DIAMETER_MM
+    # 冷态嫁接首层界面参数 / Optional cold-grafting interface layer overrides.
+    grafting_interface: ColdGraftingInterfaceSpec | None = None
     # 自定义起始/结束 G-code 模板 / Optional custom start & end G-code templates.
     start_gcode_template: str = ""
     end_gcode_template: str = ""
 
     def __post_init__(self) -> None:
-        for name in ("flow_ratio", "first_layer_flow_ratio", "first_layer_speed_factor"):
+        positive = (
+            "flow_ratio",
+            "first_layer_flow_ratio",
+            "first_layer_speed_factor",
+            "min_feedrate_mm_min",
+            "filament_density_g_cm3",
+            "filament_diameter_mm",
+        )
+        for name in positive:
             val = getattr(self, name)
             if not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"{name} must be finite and positive")
-        if not math.isfinite(self.min_layer_time_s) or self.min_layer_time_s < 0.0:
-            raise ValueError("min_layer_time_s must be finite and non-negative")
-        if not math.isfinite(self.min_feedrate_mm_min) or self.min_feedrate_mm_min <= 0.0:
-            raise ValueError("min_feedrate_mm_min must be finite and positive")
+        for name in ("min_layer_time_s", "max_volumetric_speed_mm3_s"):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
         if not math.isfinite(self.fan_speed_percent) or not (0.0 <= self.fan_speed_percent <= 100.0):
             raise ValueError("fan_speed_percent must be within [0, 100]")
-        if not math.isfinite(self.filament_density_g_cm3) or self.filament_density_g_cm3 <= 0.0:
-            raise ValueError("filament_density_g_cm3 must be finite and positive")
 
     @property
     def fan_pwm(self) -> int:
@@ -112,43 +130,114 @@ class PrintEstimate:
         )
 
 
+def _interface_layer_ids(toolpath: GeneratedToolpath, layer_count: int) -> frozenset[str]:
+    ids: list[str] = []
+    seen: set[str] = set()
+    for pt in toolpath.points:
+        if pt.layer_id not in seen:
+            seen.add(pt.layer_id)
+            ids.append(pt.layer_id)
+            if len(ids) >= layer_count:
+                break
+    return frozenset(ids)
+
+
 def apply_process_settings(
     toolpath: GeneratedToolpath,
     settings: ProcessGCodeSettings,
 ) -> GeneratedToolpath:
-    """Apply flow ratio, first-layer overrides, and min-layer-time slowdown to *toolpath*.
-    在运动学求解前将流量倍率、首层降速与最小层时间降速作用于刀路，确保回读完全一致。
-    """
+    """Apply flow ratio, first-layer/grafting overrides, Q_max cap, and min-layer-time slowdown."""
     if not toolpath.points:
         return toolpath
     first_layer_id = toolpath.points[0].layer_id
-    # 第一步：首层速度与流量倍率 / Pass 1: flow ratio and first-layer overrides.
-    adjusted = [
-        _apply_point_overrides(pt, settings, is_first_layer=(pt.layer_id == first_layer_id))
-        for pt in toolpath.points
-    ]
+    grafting = settings.grafting_interface
+    graft_layers = (
+        _interface_layer_ids(toolpath, grafting.interface_layers)
+        if (grafting is not None and grafting.enabled)
+        else frozenset()
+    )
+    # 第一步：首层/嫁接界面速度与流量倍率、体育场截面积及 Q_max 限速 / Pass 1.
+    adjusted: list[ToolpathPoint] = []
+    prev_point: ToolpathPoint | None = None
+    for pt in toolpath.points:
+        adjusted.append(
+            _apply_point_overrides(
+                pt,
+                prev_point,
+                settings,
+                is_first_layer=(pt.layer_id == first_layer_id),
+                is_graft_layer=(pt.layer_id in graft_layers),
+            )
+        )
+        prev_point = pt
     # 第二步：最小层时间降速 / Pass 2: minimum layer time slowdown.
     if settings.min_layer_time_s > 0.0:
         adjusted = _apply_min_layer_time(adjusted, settings)
     return replace(toolpath, points=tuple(adjusted))
 
 
+def _resolve_point_volume(
+    point: ToolpathPoint,
+    prev_point: ToolpathPoint | None,
+    flow: float,
+    *,
+    force_stadium: bool,
+) -> float:
+    width = point.bead_width_mm
+    height = point.layer_height_mm
+    has_geom = width is not None and height is not None and prev_point is not None
+    if has_geom and (force_stadium or point.material_volume_mm3 is None):
+        assert width is not None and height is not None and prev_point is not None
+        arc_len = math.dist(prev_point.position, point.position)
+        return arc_len * stadium_area_mm2(width, height) * flow
+    return (point.material_volume_mm3 or 0.0) * flow
+
+
+def _resolve_point_feed(
+    point: ToolpathPoint,
+    settings: ProcessGCodeSettings,
+    flow: float,
+    speed: float,
+) -> float | None:
+    if point.feedrate_mm_min is None:
+        return None
+    new_feed = (
+        max(settings.min_feedrate_mm_min, point.feedrate_mm_min * speed)
+        if speed != 1.0
+        else point.feedrate_mm_min
+    )
+    if (
+        settings.max_volumetric_speed_mm3_s > 0.0
+        and point.bead_width_mm is not None
+        and point.layer_height_mm is not None
+    ):
+        new_feed = cap_feedrate_by_volumetric_flow(
+            new_feed,
+            point.bead_width_mm,
+            point.layer_height_mm,
+            settings.max_volumetric_speed_mm3_s,
+            flow_ratio=flow,
+        )
+    return new_feed
+
+
 def _apply_point_overrides(
     point: ToolpathPoint,
+    prev_point: ToolpathPoint | None,
     settings: ProcessGCodeSettings,
     *,
     is_first_layer: bool,
+    is_graft_layer: bool = False,
 ) -> ToolpathPoint:
     if point.point_type != "deposition":
         return point
     flow = settings.first_layer_flow_ratio if is_first_layer else settings.flow_ratio
     speed = settings.first_layer_speed_factor if is_first_layer else 1.0
-    new_vol = (point.material_volume_mm3 or 0.0) * flow
-    new_feed = (
-        max(settings.min_feedrate_mm_min, point.feedrate_mm_min * speed)
-        if point.feedrate_mm_min is not None and speed != 1.0
-        else point.feedrate_mm_min
-    )
+    if is_graft_layer and settings.grafting_interface is not None:
+        flow *= settings.grafting_interface.flow_ratio
+        speed *= settings.grafting_interface.speed_factor
+    new_vol = _resolve_point_volume(point, prev_point, flow, force_stadium=is_graft_layer)
+    new_feed = _resolve_point_feed(point, settings, flow, speed)
     if new_vol == point.material_volume_mm3 and new_feed == point.feedrate_mm_min:
         return point
     return replace(point, material_volume_mm3=new_vol, feedrate_mm_min=new_feed)
@@ -202,6 +291,7 @@ def estimate_print_metrics(
     *,
     trajectory: MachineAxisTrajectory | None = None,
     filament_density_g_cm3: float = 1.24,
+    material: MaterialProfile | None = None,
 ) -> PrintEstimate:
     """Estimate print duration, filament length, and filament mass.
     估算总打印时间、沉积/空移时间与路径长度、耗材长度与重量。
@@ -230,9 +320,14 @@ def estimate_print_metrics(
         else:
             travel_len += seg_len
             travel_s += dt
-    area = filament_area_mm2(nozzle)
+    area = filament_area_mm2_for_setup(nozzle, material)
+    density = (
+        float(material.density_g_cm3)
+        if material is not None and getattr(material, "density_g_cm3", None)
+        else filament_density_g_cm3
+    )
     fil_len = vol_mm3 / area if area > 0.0 else 0.0
-    fil_mass = vol_mm3 * filament_density_g_cm3 / 1000.0
+    fil_mass = vol_mm3 * density / 1000.0
     retracts = sum(1 for ev in toolpath.events if ev.event_type == "retract")
     return PrintEstimate(
         total_time_s=dep_s + travel_s,
@@ -274,38 +369,52 @@ def wrap_process_gcode(
     return "\n".join([*start_block, *body, *fan_off, *end_block, lines[-1]]) + "\n"
 
 
+def _fan_schedule(
+    toolpath: GeneratedToolpath,
+    settings: ProcessGCodeSettings,
+) -> tuple[str, int | None, int]:
+    """Return ``(initial_command, resume_move_index, resume_pwm)`` for layer-based cooling."""
+    grafting = settings.grafting_interface
+    resume_pwm = settings.fan_pwm
+    if grafting is not None and grafting.enabled:
+        protected = _interface_layer_ids(toolpath, grafting.interface_layers)
+        init_cmd = "M107" if grafting.fan_pwm == 0 else f"M106 S{grafting.fan_pwm}"
+        if resume_pwm == grafting.fan_pwm:
+            return init_cmd, None, resume_pwm
+        resume_idx = next(
+            (i for i, pt in enumerate(toolpath.points) if pt.layer_id not in protected),
+            None,
+        )
+        return init_cmd, resume_idx, resume_pwm
+    first_layer = toolpath.points[0].layer_id
+    init_cmd = "M107" if (settings.first_layer_fan_off or resume_pwm == 0) else f"M106 S{resume_pwm}"
+    resume_idx = (
+        next((i for i, pt in enumerate(toolpath.points) if pt.layer_id != first_layer), None)
+        if (settings.first_layer_fan_off and resume_pwm > 0)
+        else None
+    )
+    return init_cmd, resume_idx, resume_pwm
+
+
 def _inject_fan_commands(
     body_lines: list[str],
     toolpath: GeneratedToolpath,
     settings: ProcessGCodeSettings,
 ) -> list[str]:
-    """Insert initial fan state and second-layer fan-on command before the corresponding move.
-    在首层起始与第二层起始移动前注入 M107/M106 风扇控制指令。
-    """
+    """Insert initial fan state and resume fan command before the corresponding moves."""
     if not toolpath.points:
         return body_lines
-    first_layer = toolpath.points[0].layer_id
-    second_idx: int | None = None
-    if settings.first_layer_fan_off and settings.fan_pwm > 0:
-        second_idx = next(
-            (i for i, pt in enumerate(toolpath.points) if pt.layer_id != first_layer),
-            None,
-        )
-    init_cmd = (
-        "M107"
-        if (settings.first_layer_fan_off or settings.fan_pwm == 0)
-        else f"M106 S{settings.fan_pwm}"
-    )
+    init_cmd, resume_idx, resume_pwm = _fan_schedule(toolpath, settings)
     out: list[str] = []
     move_idx = 0
     for line in body_lines:
         code = line.partition(";")[0].strip()
-        is_motion = code.startswith(("G0 ", "G1 ", "G0\t", "G1\t"))
-        if is_motion:
+        if code.startswith(("G0 ", "G1 ", "G0\t", "G1\t")):
             if move_idx == 0:
                 out.append(f"{init_cmd} {_FAN_TAG}")
-            if second_idx is not None and move_idx == second_idx:
-                out.append(f"M106 S{settings.fan_pwm} {_FAN_TAG}")
+            if resume_idx is not None and move_idx == resume_idx:
+                cmd = "M107" if resume_pwm == 0 else f"M106 S{resume_pwm}"
+                out.append(f"{cmd} {_FAN_TAG}")
             move_idx += 1
         out.append(line)
     return out

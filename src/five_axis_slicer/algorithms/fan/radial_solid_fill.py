@@ -32,12 +32,22 @@ from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepTools import BRepTools
 from OCP.gp import gp_Pnt
 
+from ...manufacturing.coordinates import RigidTransform
+from ...manufacturing.fff_physics import ColdGraftingInterfaceSpec
 from ...manufacturing.toolpath import GeneratedToolpath, ToolpathEvent, ToolpathPoint
 from ...models import CadModel, Vector3
 from ..planar.feature_fill import FeatureFillParameters
 from ..planar.region import PlanarSliceLayer, _area
 from .assembly import blade_chart_center
 from .chart_fill import radial_feature_fill
+from .conformal_hub_fill import (
+    cold_grafting_layer_overrides,
+    conformal_tool_axis,
+    extract_hub_meridional_profile,
+    is_identity_rigid,
+    local_align_and_restore,
+    safe_radial_clearance_arc,
+)
 from .radial import chart_to_source, cylindrical_section, sample_chart_segment
 from .transitions import radial_transfer
 
@@ -73,6 +83,12 @@ class RadialSolidFillParameters:
     blade_order: str = "layer_synchronous"
     travel_hop_mm: float | None = None
     transfer_clearance_mm: float = 1.0
+    axis_origin_mm: Vector3 = (0.0, 0.0, 0.0)
+    axis_direction: Vector3 = (0.0, 0.0, 1.0)
+    T_build_from_source: RigidTransform | None = None
+    cold_grafting: ColdGraftingInterfaceSpec | None = None
+    blade_lean_rad: float = 0.0
+    max_tilt_rad: float | None = None
 
     def __post_init__(self) -> None:
         if self.travel_hop_mm is None:
@@ -133,10 +149,13 @@ def generate_radial_solid_fill(
 ) -> tuple[tuple[GeneratedToolpath, ...], RadialSolidFillAudit]:
     if not selections or len({item.body_id for item in selections}) != len(selections):
         raise ValueError("unique non-empty blade selections required")
+    local_model, t_local_src, t_src_local = local_align_and_restore(
+        model, parameters.axis_origin_mm, parameters.axis_direction
+    )
     blade_total = len(selections)
     blades = tuple(
         _prepare_blade(
-            model,
+            local_model,
             selection,
             parameters,
             cancelled,
@@ -149,10 +168,29 @@ def generate_radial_solid_fill(
     builders = _build_radial_builders(
         blades, operation_prefix, parameters, cancelled, progress=progress
     )
-    results = tuple(item.toolpath() for item in builders)
+    results = _restore_radial_paths(
+        tuple(item.toolpath() for item in builders), t_src_local, parameters.T_build_from_source
+    )
     if progress is not None:
         progress(0.98, "Verifying blade volume and root fit accuracy...")
-    return results, _radial_fill_audit(model, selections, blades, builders, results, parameters)
+    return results, _radial_fill_audit(local_model, selections, blades, builders, results, parameters)
+
+
+def _restore_radial_paths(
+    paths: tuple[GeneratedToolpath, ...],
+    t_src_local: RigidTransform,
+    t_build_src: RigidTransform | None,
+) -> tuple[GeneratedToolpath, ...]:
+    if is_identity_rigid(t_src_local) and is_identity_rigid(t_build_src):
+        return paths
+    from ...postprocessing.toolpath_sequence import transform_toolpath
+
+    out = paths
+    if not is_identity_rigid(t_src_local):
+        out = tuple(transform_toolpath(p, t_src_local, coordinate_frame="source") for p in out)
+    if not is_identity_rigid(t_build_src) and t_build_src is not None:
+        out = tuple(transform_toolpath(p, t_build_src, coordinate_frame="workpiece_build") for p in out)
+    return out
 
 
 def _prepare_blade(
@@ -209,15 +247,16 @@ def _prepare_blade(
 def _build_radial_builders(blades, operation_prefix, parameters, cancelled, *, progress=None):
     if parameters.blade_order == "layer_synchronous":
         builder = _RadialPathBuilder(f"{operation_prefix}-blades", parameters)
-        raw_jobs = sorted(
+        raw_jobs = [
             (layer.z_mm, blade_index, layer_index)
             for blade_index, (_, layers, *_rest) in enumerate(blades)
             for layer_index, layer in enumerate(layers)
-        )
-        # Serpentine (boustrophedon) blade order prevents monotonic ±360° C winding!
+        ]
+        # Serpentine (boustrophedon) blade order by integer layer_index k (0, 1, ...)
+        # prevents float-rounding drift and monotonic ±360° C winding!
         jobs = sorted(
             raw_jobs,
-            key=lambda item: (item[0], item[2], -item[1] if item[2] % 2 else item[1]),
+            key=lambda item: (item[2], -item[1] if item[2] % 2 else item[1]),
         )
         total_jobs = len(jobs)
         step_report = max(1, total_jobs // 24)
@@ -545,7 +584,7 @@ class _RadialPathBuilder:
 
     def _add_curve(self, scope, layer_id, role, positions, first_layer):
         region_id = f"path-{self.path_count:05d}"
-        axes = tuple(_radial_axis(point) for point in positions)
+        axes = tuple(_blade_axis(point, self.parameters) for point in positions)
         p0 = positions[0]
         p1 = positions[1]
         tangent = _unit((p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]))
@@ -559,13 +598,9 @@ class _RadialPathBuilder:
         bw = self.parameters.bead_width_mm
         lh = self.parameters.layer_height_mm
         area_factor = bw * lh
-        dep_feed = self.parameters.deposition_feedrate_mm_min
-        op_id = self.operation_id
-        pts_list = self.points
-        create_pt = ToolpathPoint.create_trusted
-        max_seg = self.maximum_segment_length_mm
-        max_r = self.max_printed_radius
-        prev = p0
+        dep_feed = cold_grafting_layer_overrides(self.parameters.cold_grafting, scope[1], self.parameters.deposition_feedrate_mm_min)["feedrate_mm_min"]
+        op_id, pts_list, create_pt = self.operation_id, self.points, ToolpathPoint.create_trusted
+        max_seg, max_r, prev = self.maximum_segment_length_mm, self.max_printed_radius, p0
         r0 = math.hypot(p0[0], p0[1]) + lh
         if r0 > max_r:
             max_r = r0
@@ -623,7 +658,10 @@ class _RadialPathBuilder:
         )
         self.transfer_margins.append(radius - self.max_printed_radius)
         chord = min(0.25, self.parameters.transfer_clearance_mm * 0.25, self.parameters.travel_hop_mm / 4.0)
-        route = radial_transfer(start, target, outside_radius_mm=radius, chord_error_mm=chord)
+        arc_route = radial_transfer(start, target, outside_radius_mm=radius, chord_error_mm=chord)
+        # Ensure azimuthal subdivision is at most 10 deg for hub-safe clearance arcs.
+        safe_route = safe_radial_clearance_arc(start, target, radius, max_angle_deg=10.0)
+        route = safe_route if len(safe_route) > len(arc_route) else arc_route
         previous = start
         for position in route[1:-1]:
             if math.dist(previous, position) <= _EPSILON:
@@ -717,6 +755,25 @@ def _validate_selection(model, selection):
 def _radial_axis(point):
     radius = math.hypot(point[0], point[1])
     return -point[0] / radius, -point[1] / radius, 0.0
+
+
+def _blade_axis(point, parameters: RadialSolidFillParameters):
+    if abs(parameters.blade_lean_rad) <= _EPSILON:
+        return _radial_axis(point)
+    return conformal_tool_axis(
+        point,
+        (1.0, 0.0),
+        blade_lean_rad=parameters.blade_lean_rad,
+        max_tilt_rad=parameters.max_tilt_rad,
+        layer_height_mm=parameters.layer_height_mm,
+    )
+
+
+def hub_meridional_profile(model: CadModel, hub_body_id: str, *, is_single_body_blisk: bool = False):
+    """Extract 1D meridional profile r_hub(z) for a cylindrical, conical, curved, or blisk hub."""
+    return extract_hub_meridional_profile(
+        model.shapes[hub_body_id], is_single_body_blisk=is_single_body_blisk
+    )
 
 
 def _subtract(left, right):

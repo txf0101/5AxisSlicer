@@ -548,3 +548,336 @@ def _point_in_bounds(point: Sequence[float], bounds: Any, *, tolerance: float) -
         float(lower) - tolerance <= float(value) <= float(upper) + tolerance
         for value, lower, upper in zip(point, bounds.minimum, bounds.maximum, strict=False)
     )
+
+
+_FREEFORM_TYPES = frozenset({"bspline", "nurbs", "bezier", "freeform", "other"})
+
+
+def score_reference_similarity(
+    expected_signature: Mapping[str, Any],
+    actual_signature: Mapping[str, Any],
+) -> float:
+    """Return a [0.0, 1.0] scale-normalized geometric similarity score."""
+    gtype = expected_signature.get("geometry_type")
+    if gtype != actual_signature.get("geometry_type"):
+        return 0.0
+    exp_desc = expected_signature.get("descriptor")
+    act_desc = actual_signature.get("descriptor")
+    if not isinstance(exp_desc, Mapping) or not isinstance(act_desc, Mapping):
+        return 0.0
+    exp_parent = expected_signature.get("parent_body")
+    act_parent = actual_signature.get("parent_body")
+    if gtype in {"body", "shell"}:
+        return _score_body_desc(exp_desc, act_desc)
+    if gtype == "face":
+        return _score_face_desc(exp_desc, act_desc, exp_parent, act_parent)
+    if gtype == "edge":
+        return _score_edge_desc(exp_desc, act_desc, exp_parent, act_parent)
+    if gtype == "vertex":
+        return _score_vertex_desc(exp_desc, act_desc, exp_parent, act_parent)
+    return 0.0
+
+
+def _score_body_desc(exp: Mapping[str, Any], act: Mapping[str, Any]) -> float:
+    if exp.get("kind") != act.get("kind"):
+        return 0.0
+    vol_sim = (
+        _ratio_similarity(exp.get("volume_mm3"), act.get("volume_mm3"))
+        if exp.get("kind") == "solid"
+        else None
+    )
+    area_sim = _ratio_similarity(exp.get("surface_area_mm2"), act.get("surface_area_mm2"))
+    dims_sim = _dims_similarity(exp.get("dimensions_mm"), act.get("dimensions_mm"))
+    cent_sim = _centroid_similarity(
+        exp.get("centroid_mm"),
+        act.get("centroid_mm"),
+        exp.get("bounds_mm"),
+        act.get("bounds_mm"),
+    )
+    topo_sim = _topology_similarity(exp.get("topology"), act.get("topology"))
+    return _weighted_average(
+        ((0.25, vol_sim), (0.20, area_sim), (0.20, dims_sim), (0.15, cent_sim), (0.20, topo_sim))
+    )
+
+
+def _score_face_desc(
+    exp: Mapping[str, Any],
+    act: Mapping[str, Any],
+    exp_parent: Any,
+    act_parent: Any,
+) -> float:
+    type_sim = _type_compat(exp.get("surface_type"), act.get("surface_type"))
+    normal_sim = _axis_alignment(exp.get("normal"), act.get("normal"))
+    axis_sim = _axis_alignment(exp.get("axis_direction"), act.get("axis_direction"))
+    dir_sim = normal_sim if normal_sim is not None else axis_sim
+    size_sim = _weighted_average(
+        (
+            (0.55, _ratio_similarity(exp.get("area_mm2"), act.get("area_mm2"))),
+            (0.30, _dims_similarity(exp.get("dimensions_mm"), act.get("dimensions_mm"))),
+            (0.15, _ratio_similarity(exp.get("radius_mm"), act.get("radius_mm"))),
+        )
+    )
+    cent_sim = _centroid_similarity(
+        exp.get("centroid_mm"),
+        act.get("centroid_mm"),
+        _bounds_from_parent_or_self(exp_parent, exp),
+        _bounds_from_parent_or_self(act_parent, act),
+    )
+    adj_sim = _face_adjacency_similarity(exp.get("adjacency"), act.get("adjacency"))
+    parent_sim = _parent_size_similarity(exp_parent, act_parent)
+    return _weighted_average(
+        (
+            (0.15, type_sim),
+            (0.15, dir_sim),
+            (0.35, size_sim),
+            (0.15, cent_sim),
+            (0.10, adj_sim),
+            (0.10, parent_sim),
+        )
+    )
+
+
+def _score_edge_desc(
+    exp: Mapping[str, Any],
+    act: Mapping[str, Any],
+    exp_parent: Any,
+    act_parent: Any,
+) -> float:
+    type_sim = _type_compat(exp.get("curve_type"), act.get("curve_type"))
+    axis_sim = _axis_alignment(exp.get("axis_direction"), act.get("axis_direction"))
+    size_sim = _weighted_average(
+        (
+            (0.50, _ratio_similarity(exp.get("length_mm"), act.get("length_mm"))),
+            (0.30, _dims_similarity(exp.get("dimensions_mm"), act.get("dimensions_mm"))),
+            (0.20, _ratio_similarity(exp.get("radius_mm"), act.get("radius_mm"))),
+        )
+    )
+    exp_pos = exp.get("arc_length_midpoint_mm") or exp.get("center_mm")
+    act_pos = act.get("arc_length_midpoint_mm") or act.get("center_mm")
+    pos_sim = _centroid_similarity(
+        exp_pos,
+        act_pos,
+        _bounds_from_parent_or_self(exp_parent, exp),
+        _bounds_from_parent_or_self(act_parent, act),
+    )
+    adj_sim = _edge_adjacency_similarity(exp.get("adjacency"), act.get("adjacency"))
+    parent_sim = _parent_size_similarity(exp_parent, act_parent)
+    return _weighted_average(
+        (
+            (0.15, type_sim),
+            (0.15, axis_sim),
+            (0.35, size_sim),
+            (0.15, pos_sim),
+            (0.10, adj_sim),
+            (0.10, parent_sim),
+        )
+    )
+
+
+def _score_vertex_desc(
+    exp: Mapping[str, Any],
+    act: Mapping[str, Any],
+    exp_parent: Any,
+    act_parent: Any,
+) -> float:
+    pos_sim = _centroid_similarity(
+        exp.get("point_mm"),
+        act.get("point_mm"),
+        _bounds_from_parent_or_self(exp_parent, exp),
+        _bounds_from_parent_or_self(act_parent, act),
+    )
+    adj_sim = _vertex_adjacency_similarity(exp.get("adjacency"), act.get("adjacency"))
+    parent_sim = _parent_size_similarity(exp_parent, act_parent)
+    return _weighted_average(((0.37, pos_sim), (0.25, adj_sim), (0.38, parent_sim)))
+
+
+def _parent_size_similarity(exp_parent: Any, act_parent: Any) -> float | None:
+    if not isinstance(exp_parent, Mapping) or not isinstance(act_parent, Mapping):
+        return None
+    vol = _ratio_similarity(exp_parent.get("volume_mm3"), act_parent.get("volume_mm3"))
+    area = _ratio_similarity(exp_parent.get("surface_area_mm2"), act_parent.get("surface_area_mm2"))
+    dims = _dims_similarity(exp_parent.get("dimensions_mm"), act_parent.get("dimensions_mm"))
+    return _weighted_average(((0.45, vol), (0.40, area), (0.15, dims)))
+
+
+def _bounds_from_parent_or_self(parent: Any, desc: Mapping[str, Any]) -> Any:
+    if isinstance(parent, Mapping) and isinstance(parent.get("bounds_mm"), Mapping):
+        return parent["bounds_mm"]
+    return desc.get("bounds_mm")
+
+
+def _topology_similarity(exp_topo: Any, act_topo: Any) -> float | None:
+    if not isinstance(exp_topo, Mapping) or not isinstance(act_topo, Mapping):
+        return None
+    return _weighted_average(
+        (
+            (
+                0.40,
+                _histogram_similarity(exp_topo.get("surface_types"), act_topo.get("surface_types")),
+            ),
+            (0.30, _histogram_similarity(exp_topo.get("curve_types"), act_topo.get("curve_types"))),
+            (0.15, _ratio_similarity(exp_topo.get("face_count"), act_topo.get("face_count"))),
+            (0.15, _ratio_similarity(exp_topo.get("edge_count"), act_topo.get("edge_count"))),
+        )
+    )
+
+
+def _face_adjacency_similarity(exp_adj: Any, act_adj: Any) -> float | None:
+    if not isinstance(exp_adj, Mapping) or not isinstance(act_adj, Mapping):
+        return None
+    return _weighted_average(
+        (
+            (0.65, _histogram_similarity(exp_adj.get("curve_types"), act_adj.get("curve_types"))),
+            (0.35, _ratio_similarity(exp_adj.get("edge_count"), act_adj.get("edge_count"))),
+        )
+    )
+
+
+def _edge_adjacency_similarity(exp_adj: Any, act_adj: Any) -> float | None:
+    if not isinstance(exp_adj, Mapping) or not isinstance(act_adj, Mapping):
+        return None
+    return _weighted_average(
+        (
+            (
+                0.70,
+                _histogram_similarity(
+                    exp_adj.get("face_surface_types"), act_adj.get("face_surface_types")
+                ),
+            ),
+            (0.30, _ratio_similarity(exp_adj.get("face_count"), act_adj.get("face_count"))),
+        )
+    )
+
+
+def _vertex_adjacency_similarity(exp_adj: Any, act_adj: Any) -> float | None:
+    if not isinstance(exp_adj, Mapping) or not isinstance(act_adj, Mapping):
+        return None
+    return _weighted_average(
+        (
+            (0.40, _histogram_similarity(exp_adj.get("curve_types"), act_adj.get("curve_types"))),
+            (
+                0.40,
+                _histogram_similarity(
+                    exp_adj.get("face_surface_types"), act_adj.get("face_surface_types")
+                ),
+            ),
+            (0.20, _ratio_similarity(exp_adj.get("edge_count"), act_adj.get("edge_count"))),
+        )
+    )
+
+
+def _ratio_similarity(left: Any, right: Any) -> float | None:
+    if left is None or right is None:
+        return None
+    try:
+        a, b = abs(float(left)), abs(float(right))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(a) or not math.isfinite(b):
+        return None
+    if a == 0.0 and b == 0.0:
+        return 1.0
+    if a == 0.0 or b == 0.0:
+        return 0.0
+    return min(a / b, b / a)
+
+
+def _dims_similarity(left: Any, right: Any) -> float | None:
+    if not _is_vector3(left) or not _is_vector3(right):
+        return None
+    ratios = [_ratio_similarity(a, b) for a, b in zip(left, right, strict=True)]
+    valid = [r for r in ratios if r is not None]
+    return sum(valid) / len(valid) if valid else None
+
+
+def _type_compat(expected: Any, actual: Any) -> float:
+    left, right = str(expected or "").lower(), str(actual or "").lower()
+    if left == right:
+        return 1.0
+    if left in _FREEFORM_TYPES or right in _FREEFORM_TYPES:
+        return 0.6
+    return 0.0
+
+
+def _axis_alignment(left: Any, right: Any) -> float | None:
+    if left is None and right is None:
+        return None
+    if not _is_vector3(left) or not _is_vector3(right):
+        return 0.0
+    try:
+        u = _unit_vector(left)
+        v = _unit_vector(right)
+    except ValueError:
+        return 0.0
+    return min(1.0, abs(dot(u, v)))
+
+
+def _bounds_span_and_diag(bounds: Any) -> tuple[Vector3, Vector3, float] | None:
+    if not isinstance(bounds, Mapping):
+        return None
+    lo, hi = bounds.get("minimum"), bounds.get("maximum")
+    if not _is_vector3(lo) or not _is_vector3(hi):
+        return None
+    bmin = (float(lo[0]), float(lo[1]), float(lo[2]))
+    span = tuple(max(float(h) - float(m), 1.0) for m, h in zip(lo, hi, strict=True))
+    diag = math.sqrt(sum((float(h) - float(m)) ** 2 for m, h in zip(lo, hi, strict=True)))
+    return bmin, (span[0], span[1], span[2]), max(diag, 1.0)
+
+
+def _centroid_similarity(
+    exp_pt: Any,
+    act_pt: Any,
+    exp_bounds: Any,
+    act_bounds: Any,
+) -> float | None:
+    if not _is_vector3(exp_pt) or not _is_vector3(act_pt):
+        return None
+    eb = _bounds_span_and_diag(exp_bounds)
+    ab = _bounds_span_and_diag(act_bounds)
+    abs_dist = math.dist(
+        (float(exp_pt[0]), float(exp_pt[1]), float(exp_pt[2])),
+        (float(act_pt[0]), float(act_pt[1]), float(act_pt[2])),
+    )
+    if eb is None or ab is None:
+        return math.exp(-abs_dist / 10.0)
+    norm_e = tuple((float(exp_pt[i]) - eb[0][i]) / eb[1][i] for i in range(3))
+    norm_a = tuple((float(act_pt[i]) - ab[0][i]) / ab[1][i] for i in range(3))
+    norm_sim = max(0.0, 1.0 - math.dist(norm_e, norm_a))
+    diag = max(eb[2], ab[2], 1.0)
+    abs_sim = math.exp(-abs_dist / max(0.15 * diag, 1.0))
+    return 0.5 * norm_sim + 0.5 * abs_sim
+
+
+def _histogram_similarity(expected: Any, actual: Any) -> float | None:
+    left = _to_count_map(expected)
+    right = _to_count_map(actual)
+    if left is None or right is None:
+        return None
+    keys = set(left) | set(right)
+    if not keys:
+        return 1.0
+    inter = sum(min(left.get(k, 0), right.get(k, 0)) for k in keys)
+    union = sum(max(left.get(k, 0), right.get(k, 0)) for k in keys)
+    return inter / union if union > 0 else 1.0
+
+
+def _to_count_map(value: Any) -> dict[str, int] | None:
+    if isinstance(value, Mapping):
+        return {str(k): int(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        counts: dict[str, int] = {}
+        for item in value:
+            key = str(item)
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+    return None
+
+
+def _weighted_average(terms: Sequence[tuple[float, float | None]]) -> float:
+    total_w = 0.0
+    total_v = 0.0
+    for weight, value in terms:
+        if value is not None:
+            total_w += weight
+            total_v += weight * max(0.0, min(1.0, float(value)))
+    return total_v / total_w if total_w > 0.0 else 0.0

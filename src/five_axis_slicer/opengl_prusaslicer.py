@@ -17,6 +17,10 @@ from typing import Any
 import numpy as np
 
 from ._native_accel import native_build_prusaslicer_buffers
+from .manufacturing.fff_physics import (
+    DEFAULT_FILAMENT_DIAMETER_MM,
+    filament_area_mm2 as _filament_area_mm2,
+)
 from .opengl_machine import MachineOverlayRenderer
 from .gcode_preview import (
     DEFAULT_BEAD_WIDTH,
@@ -33,40 +37,13 @@ from .gcode_preview import (
 
 try:  # pragma: no cover - optional GL context in headless environments
     from OpenGL.GL import (
-        GL_ARRAY_BUFFER,
-        GL_BACK,
-        GL_CULL_FACE,
-        GL_ELEMENT_ARRAY_BUFFER,
-        GL_FLOAT,
-        GL_FRAGMENT_SHADER,
-        GL_LINES,
-        GL_STATIC_DRAW,
-        GL_TRIANGLES,
-        GL_UNSIGNED_INT,
-        GL_VERTEX_SHADER,
-        glBindBuffer,
-        glBufferData,
-        glCullFace,
-        glDeleteBuffers,
-        glDisable,
-        glDisableVertexAttribArray,
-        glDrawArrays,
-        glDrawElements,
-        glEnable,
-        glEnableVertexAttribArray,
-        glGenBuffers,
-        glGetAttribLocation,
-        glGetUniformLocation,
-        glLineWidth,
-        glUniform1f,
-        glUniform1i,
-        glUniform2f,
-        glUniform3f,
-        glUniform3fv,
-        glUniform4f,
-        glUniformMatrix4fv,
-        glUseProgram,
-        glVertexAttribPointer,
+        GL_ARRAY_BUFFER, GL_BACK, GL_CULL_FACE, GL_ELEMENT_ARRAY_BUFFER, GL_FLOAT,
+        GL_FRAGMENT_SHADER, GL_LINES, GL_STATIC_DRAW, GL_TRIANGLES, GL_UNSIGNED_INT,
+        GL_VERTEX_SHADER, glBindBuffer, glBufferData, glCullFace, glDeleteBuffers,
+        glDisable, glDisableVertexAttribArray, glDrawArrays, glDrawElements, glEnable,
+        glEnableVertexAttribArray, glGenBuffers, glGetAttribLocation, glGetUniformLocation,
+        glLineWidth, glUniform1f, glUniform1i, glUniform2f, glUniform3f, glUniform3fv,
+        glUniform4f, glUniformMatrix4fv, glUseProgram, glVertexAttribPointer,
     )
     from OpenGL.GL.shaders import compileProgram, compileShader
 
@@ -74,32 +51,11 @@ try:  # pragma: no cover - optional GL context in headless environments
 except Exception:  # pragma: no cover
     _GL_OK = False
 
-COLOR_SCHEME_KEYS: tuple[str, ...] = (
-    "role",
-    "speed",
-    "height",
-    "width",
-    "flow",
-    "filament",
-)
+COLOR_SCHEME_KEYS: tuple[str, ...] = ("role", "speed", "height", "width", "flow", "filament")
 COLOR_SCHEME_IDS: dict[str, int] = {k: i for i, k in enumerate(COLOR_SCHEME_KEYS)}
-SECTION_CUT_KEYS: tuple[str, ...] = (
-    "z_plane",
-    "x_plane",
-    "y_plane",
-    "cyl_r",
-    "cyl_theta",
-    "sphere_rho",
-    "layer_seq",
-)
+SECTION_CUT_KEYS: tuple[str, ...] = ("z_plane", "x_plane", "y_plane", "cyl_r", "cyl_theta", "sphere_rho", "layer_seq")
 SECTION_CUT_IDS: dict[str, int] = {
-    "layer_seq": 0,
-    "x_plane": 1,
-    "y_plane": 2,
-    "cyl_r": 3,
-    "cyl_theta": 4,
-    "sphere_rho": 5,
-    "z_plane": 6,
+    "layer_seq": 0, "x_plane": 1, "y_plane": 2, "cyl_r": 3, "cyl_theta": 4, "sphere_rho": 5, "z_plane": 6,
 }
 _FAST_ORBIT_INDEX_THRESHOLD = 4_800_000  # ~1.6M tris: switch to shaded continuous lines while dragging
 SPECIAL_KEYS: tuple[str, ...] = ("travel", "retract", "prime", "wipe", "seam")
@@ -241,8 +197,19 @@ def _empty_extracted() -> dict[str, np.ndarray]:
     )
 
 
+def _resolve_material_props(
+    material: Any | None, diam_mm: float | None, dens_g_cm3: float | None
+) -> tuple[float, float]:
+    def _pos(val: Any) -> float | None:
+        return float(val) if not isinstance(val, bool) and isinstance(val, (int, float)) and np.isfinite(val) and val > 0.0 else None
+    diam = _pos(diam_mm) or (_pos(getattr(material, "filament_diameter_mm", None)) if material is not None else None) or DEFAULT_FILAMENT_DIAMETER_MM
+    dens = _pos(dens_g_cm3) or (_pos(getattr(material, "density_g_cm3", None)) if material is not None else None) or 1.24
+    return diam, dens
+
+
 def _fill_fallback_lines(
-    arrs: dict[str, np.ndarray], ordered: np.ndarray, num_roles: int
+    arrs: dict[str, np.ndarray], ordered: np.ndarray, num_roles: int,
+    *, filament_diameter_mm: float = DEFAULT_FILAMENT_DIAMETER_MM, filament_density_g_cm3: float = 1.24,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     m = int(ordered.size)
     line_verts = np.zeros((2 * m, 13), dtype=np.float32)
@@ -268,7 +235,8 @@ def _fill_fallback_lines(
         line_verts[offset::2, 5] = 1.0
         line_verts[offset::2, 6:13] = np.column_stack((r0, spd, w0, h0, flow, arrs["layers"][ordered], arrs["steps"][ordered]))
     cursor = 0
-    fil_area = np.pi * (1.75 * 0.5) ** 2
+    fil_area = _filament_area_mm2(filament_diameter_mm)
+    density_g_mm3 = filament_density_g_cm3 * 1.0e-3
     for r in range(num_roles):
         rmask = r0 == r
         cnt = int(np.sum(rmask))
@@ -278,17 +246,21 @@ def _fill_fallback_lines(
         role_time[r] = float(np.sum(dt[rmask]))
         fmm = float(np.sum(vol[rmask])) / fil_area
         role_fil_mm[r] = fmm
-        role_fil_g[r] = fmm * fil_area * 1.24e-3
+        role_fil_g[r] = fmm * fil_area * density_g_mm3
         cursor += cnt
     return line_verts, line_ranges, role_counts, role_len, role_time, role_fil_mm, role_fil_g
 
 
-def _build_python_fallback(arrs: dict[str, np.ndarray]) -> dict[str, Any]:
+def _build_python_fallback(
+    arrs: dict[str, np.ndarray], *, filament_diameter_mm: float = DEFAULT_FILAMENT_DIAMETER_MM, filament_density_g_cm3: float = 1.24
+) -> dict[str, Any]:
     """Minimal pure-NumPy fallback when native extension is unavailable."""
     num_roles = len(ROLE_NAMES)
     idx = np.flatnonzero((arrs["moves"] == 5) & (arrs["spatial"] != 0))
     ordered = idx[np.argsort(arrs["roles"][idx], kind="stable")] if idx.size else np.empty(0, dtype=np.int64)
-    lv, lr, rc, rl, rt, rfm, rfg = _fill_fallback_lines(arrs, ordered, num_roles)
+    lv, lr, rc, rl, rt, rfm, rfg = _fill_fallback_lines(
+        arrs, ordered, num_roles, filament_diameter_mm=filament_diameter_mm, filament_density_g_cm3=filament_density_g_cm3
+    )
     empty6 = np.empty((0, 6), dtype=np.float32)
     return {
         "solid_verts": np.empty((0, 13), dtype=np.float32),
@@ -431,7 +403,11 @@ class PrusaSlicerGpuRenderer:
         self._dirty = self._packed is not None
         return self.stats
 
-    def load_preview(self, preview: GCodePreview) -> SlicingPathStats:
+    def load_preview(
+        self, preview: GCodePreview, *, material: Any | None = None,
+        filament_diameter_mm: float | None = None, filament_density_g_cm3: float | None = None,
+    ) -> SlicingPathStats:
+        diam, dens = _resolve_material_props(material, filament_diameter_mm, filament_density_g_cm3)
         arrs = _extract_preview_arrays(preview)
         packed = native_build_prusaslicer_buffers(
             arrs["starts"], arrs["ends"], arrs["layers"], arrs["steps"],
@@ -440,7 +416,13 @@ class PrusaSlicerGpuRenderer:
             requested_sides=6,
         )
         if packed is None:
-            packed = _build_python_fallback(arrs)
+            packed = _build_python_fallback(arrs, filament_diameter_mm=diam, filament_density_g_cm3=dens)
+        else:
+            len_scale, mass_scale = (DEFAULT_FILAMENT_DIAMETER_MM / diam) ** 2, dens / 1.24
+            if abs(len_scale - 1.0) > 1.0e-9:
+                packed["role_filament_mm"] = np.asarray(packed["role_filament_mm"], dtype=np.float64) * len_scale
+            if abs(mass_scale - 1.0) > 1.0e-9:
+                packed["role_filament_g"] = np.asarray(packed["role_filament_g"], dtype=np.float64) * mass_scale
         self._packed = packed
         self.global_step_cap = None
         self._dirty = True

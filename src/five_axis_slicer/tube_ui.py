@@ -801,7 +801,7 @@ class TubeSetupPage(QWidget):
             geom_inner,
             on_selection_changed=self._on_tube_picker_changed,
             on_highlight_entities=self._highlight_tube_entities,
-            on_pick_port=lambda f: tube_operation_ui.start_pick(self, f),
+            on_pick_port=self._start_tube_port_pick,
         )
         geom_lay.addWidget(self.tube_picker)
         self.step4_tuning_box = QGroupBox("截面参数 (可选)", geom_inner)
@@ -935,6 +935,15 @@ class TubeSetupPage(QWidget):
             self.viewer.set_selection(
                 body_ids=body_ids, face_ids=face_ids, edge_ids=edge_ids, vertex_ids=[]
             )
+
+    def _start_tube_port_pick(self, field: str) -> None:
+        from .ux.viewport_ux_helpers import enable_tube_port_dual_pick
+
+        tube_operation_ui.start_pick(self, field)
+        combo = self._operation_geometry_combos.get(field)
+        if combo is not None:
+            allowed = frozenset(str(combo.itemData(i)) for i in range(1, combo.count()))
+            enable_tube_port_dual_pick(self.viewer, self.model, allowed)
 
     def _on_tube_picker_changed(
         self,
@@ -1483,25 +1492,9 @@ class TubeSetupPage(QWidget):
         )
 
     def _begin_coordinate_editor(self, node: str) -> None:
-        self._coordinate_node = node
-        try:
-            draft = self.controller.coordinate_draft(node)
-        except DraftNotFoundError:
-            draft = self.controller.begin_coordinate_draft(node)
-        self.coordinate_help.setText(
-            self._t("coordinate_help_model" if node == MODEL_CS_NODE else "coordinate_help_build")
-        )
-        self.coordinate_feedback.setText(
-            self._t("coordinate_confirmed").format(
-                origin="✓" if draft.origin_reference else "—",
-                z="✓" if draft.z_direction_reference else "—",
-                x="✓" if draft.x_direction_reference else "—",
-            )
-        )
-        self._coordinate_control_dirty.clear()
-        self._populate_coordinate_candidates()
-        self._sync_coordinate_controls_from_draft(draft)
-        self.refresh()
+        from .ux.viewport_ux_helpers import passive_view_coordinate_node
+
+        passive_view_coordinate_node(self, node)
 
     def _populate_coordinate_candidates(self, *, preserve_selection: bool = False) -> None:
         if not hasattr(self, "coordinate_inputs"):
@@ -1730,7 +1723,9 @@ class TubeSetupPage(QWidget):
         self.coordinate_feedback.setText(f"Pick {pick_kind}: {component.upper()}")
 
     def _on_pick_hit(self, hit: PickHit) -> None:
-        if tube_operation_ui.accept_pick(self, hit):
+        from .ux.viewport_ux_helpers import handle_tube_page_port_pick
+
+        if handle_tube_page_port_pick(self, hit, tube_operation_ui.accept_pick):
             return
         if self._pick_context is None or self.model is None:
             return
@@ -1801,27 +1796,9 @@ class TubeSetupPage(QWidget):
         self.mount_combo.blockSignals(False)
 
     def _begin_placement_editor(self) -> None:
-        self._populate_mounts()
-        mount_id = self.mount_combo.currentData()
-        try:
-            draft = self.controller.placement_draft()
-        except DraftNotFoundError:
-            draft = self.controller.begin_placement_draft(
-                mount_datum_id=None if mount_id is None else str(mount_id)
-            )
-        if draft.mount_datum_id and self.mount_combo.findData(draft.mount_datum_id) >= 0:
-            self.mount_combo.setCurrentIndex(self.mount_combo.findData(draft.mount_datum_id))
-        translation = draft.adjustment.translation_mm
-        angles = draft.adjustment.euler_xyz_rad
-        self._updating_placement_controls = True
-        try:
-            for key, value in zip(("dx", "dy", "dz"), translation, strict=False):
-                self.placement_spins[key].setValue(value)
-            for key, value in zip(("rx", "ry", "rz"), angles, strict=False):
-                self.placement_spins[key].setValue(math.degrees(value))
-        finally:
-            self._updating_placement_controls = False
-        self.refresh()
+        from .ux.viewport_ux_helpers import passive_view_placement_node
+
+        passive_view_placement_node(self)
 
     def _placement_mount_changed(self) -> None:
         mount_id = self.mount_combo.currentData()
@@ -1831,7 +1808,8 @@ class TubeSetupPage(QWidget):
             self.controller.set_placement_mount(str(mount_id))
             self._refresh_overlays()
         except DraftNotFoundError:
-            return
+            self.controller.begin_placement_draft(mount_datum_id=str(mount_id))
+            self._refresh_overlays()
         except Exception as exc:
             self._report_error(exc, self.placement_feedback)
 
@@ -1841,7 +1819,10 @@ class TubeSetupPage(QWidget):
         try:
             self.controller.placement_draft()
         except DraftNotFoundError:
-            return
+            mount_id = self.mount_combo.currentData()
+            self.controller.begin_placement_draft(
+                mount_datum_id=None if mount_id is None else str(mount_id)
+            )
         try:
             translation = tuple(self.placement_spins[key].value() for key in ("dx", "dy", "dz"))
             rotation = tuple(

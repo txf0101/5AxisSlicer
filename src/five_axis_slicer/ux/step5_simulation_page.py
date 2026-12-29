@@ -550,6 +550,9 @@ class Step5SimulationPage(QWidget):
         body.setContentsMargins(8, 8, 8, 6)
         body.setSpacing(0)
         self.main_splitter = _build_main_splitter(self, self._build_center_panel())
+        from .viewport_ux_helpers import install_step5_legend_and_ghost
+
+        install_step5_legend_and_ghost(self, self.verdict_heading.parentWidget().layout(), self._sim_bar_lay)
         body.addWidget(self.main_splitter, 1)
         root.addLayout(body, 1)
         self.sim_status_bar = SimStatusBar(self, on_cancel=self.cancel_simulation)
@@ -580,6 +583,7 @@ class Step5SimulationPage(QWidget):
         bar.addSpacing(8)
         bar.addWidget(self.progressive_check)
         bar.addWidget(self.machine_check)
+        self._sim_bar_lay = bar
         bar.addStretch(1)
         lay.addLayout(bar)
         lay.addWidget(self.viewer, 1)
@@ -610,6 +614,9 @@ class Step5SimulationPage(QWidget):
         sync_step5_advisor_language(self, self._locale, is_en)
         if hasattr(self, "repair_card"):
             self.repair_card.set_language(self._locale)
+        from .viewport_ux_helpers import retranslate_step5_legend_and_ghost
+
+        retranslate_step5_legend_and_ghost(self, is_en)
         if self.viewer._slicing_hud is not None:
             self.viewer._slicing_hud.set_language(self._locale)
         _retranslate_step5_dynamic(self)
@@ -664,8 +671,9 @@ class Step5SimulationPage(QWidget):
             self.advisor_card.set_prescriptions(())
         self.repair_card.sync_state(preview, None, machine_profile, arch, has_repaired=False)
         if model is not None:
-            self._model = model
-            self.viewer.set_model_visible(False)
+            from .viewport_ux_helpers import ensure_step5_ghost_model_loaded
+
+            ensure_step5_ghost_model_loaded(self, model)
         self._preview = preview
         if preview is not None:
             self._load_preview_into_viewer(
@@ -698,6 +706,8 @@ class Step5SimulationPage(QWidget):
         else:
             self.viewer.load_gcode_preview(preview)
         self.viewer.set_quality_mode("interactive")
+        if hasattr(self, "color_legend"):
+            self.color_legend.update_from_preview(preview)
         self.viewer.preview_settings.show_upcoming = not self.progressive_check.isChecked()
         self.viewer._prusa.machine.configure_for_bounds(
             preview.bounds,

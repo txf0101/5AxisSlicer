@@ -7,9 +7,11 @@ import math
 
 from ...manufacturing.toolpath import GeneratedToolpath, ToolpathEvent, ToolpathPoint
 from ...models import Vector3
+from .combing_travel import CombingParameters, route_intra_layer_travel
+from .medial_thin_wall import is_unprintable_sliver
 from .region import PlanarRegion, PlanarSliceLayer
 from .offset import _contains, inset_region
-from .seam_wipe import SEAM_POSITIONS, rotate_loop_to_seam, wipe_points_along_loop
+from .seam_wipe import SEAM_POSITIONS, rotate_loop_to_seam, split_retract_lengths, wipe_points_along_loop
 
 _EPSILON = 1.0e-8
 
@@ -88,7 +90,9 @@ class _ZigzagBuilder:
         self.parameters = parameters
         self.points: list[ToolpathPoint] = []
         self.events: list[ToolpathEvent] = []
+        self.warnings: list[str] = []
         self.sequence = 0
+        self._last_wipe_done = False
 
     def add_region(
         self, layer: PlanarSliceLayer, region: PlanarRegion, *, layer_index: int = 0
@@ -96,7 +100,19 @@ class _ZigzagBuilder:
         width = self.parameters.bead_width_mm
         perimeters = inset_region(region, width / 2)
         if not perimeters:
-            raise PlanarZigzagError("planar.zigzag_region_too_narrow", region.region_id)
+            sliver = is_unprintable_sliver(region, width)
+            if sliver is not None:
+                self.warnings.append(sliver.code)
+                return
+            from .thin_wall_fill import thin_wall_medial_paths
+
+            thin_paths, thin_warnings = thin_wall_medial_paths(region, width, layer.z_mm)
+            self.warnings.extend(w.code for w in thin_warnings)
+            for mpath in thin_paths:
+                self._add_path(layer, region, tuple((mp.x, mp.y) for mp in mpath.points), "thin_wall")
+            if not thin_paths:
+                self.warnings.append("planar.micro_sliver_skipped")
+            return
         for island in perimeters:
             for loop in (island.outer, *sorted(island.holes, key=_loop_key)):
                 loop_2d = rotate_loop_to_seam(
@@ -105,16 +121,13 @@ class _ZigzagBuilder:
                     layer_index=layer_index,
                 )
                 self._add_path(layer, region, loop_2d, "skin", wipe_loop=loop_2d)
-        # 外轮廓占一道宽，内部填充域缩进一道宽并在岛内连续折返 / Perimeters own 1 bead width; hatches link inside each island.
         origin = self.points[-1].position[:2]
-        max_link = max(2.5 * self.parameters.line_spacing_mm, 2.5 * width)
+        max_link = max(self.parameters.line_spacing_mm * 1.85, width * 2.1)
         for island in inset_region(region, width):
             segments = _hatch_segments(island, self.parameters.line_spacing_mm)
             ordered = tuple(_ordered_segments(segments, origin))
             if not ordered:
                 continue
-            # 仅在稀疏填充（线距大于挤出宽）时用沉积线连接相邻填充段，避免100%实心填充沿墙过挤出。
-            # Link adjacent hatches only for sparse infill (spacing > bead width) to avoid 100%-fill wall over-extrusion.
             can_link = (
                 self.parameters.link_adjacent_hatches
                 and self.parameters.line_spacing_mm > width + _EPSILON
@@ -138,7 +151,13 @@ class _ZigzagBuilder:
         start = _at_z(points[0], layer.z_mm)
         tangent = _unit(_subtract(_at_z(points[1], layer.z_mm), start))
         if self.points:
-            self._event("retract", layer, region, stage_id)
+            if self._last_wipe_done:
+                _relief, tail = split_retract_lengths(self.parameters.retract_length_mm)
+                if tail > _EPSILON:
+                    self._event("retract", layer, region, stage_id, amount_override=-tail)
+                self._last_wipe_done = False
+            else:
+                self._event("retract", layer, region, stage_id)
             self._emit_travel(layer, region, start, tangent, stage_id)
         else:
             self._point(layer, region, start, tangent, "approach", stage_id=stage_id)
@@ -162,11 +181,16 @@ class _ZigzagBuilder:
             )
             previous = current
         if wipe_loop is not None and self.parameters.wipe_distance_mm > 0.0:
+            # Pre-retract 80% for pressure relief *before* wiping without extrusion.
+            relief, _tail = split_retract_lengths(self.parameters.retract_length_mm)
+            if relief > _EPSILON:
+                self._event("retract", layer, region, stage_id, amount_override=-relief)
             for wpt in wipe_points_along_loop(wipe_loop, self.parameters.wipe_distance_mm):
                 target = _at_z(wpt, layer.z_mm)
                 if math.dist(previous, target) > _EPSILON:
                     self._point(layer, region, target, _unit(_subtract(target, previous)), "travel", stage_id=stage_id)
                     previous = target
+            self._last_wipe_done = True
 
     def _emit_travel(
         self,
@@ -176,19 +200,31 @@ class _ZigzagBuilder:
         target_tangent: Vector3,
         stage_id: str,
     ) -> None:
-        """Emit direct travel or Z-hop (lift -> horizontal traverse -> plunge).
-        生成直接空移或抬刀空移（垂直抬升 -> 水平移动 -> 垂直下刀）。
-        """
+        """Emit combed intra-layer travel or Z-hop (lift -> horizontal traverse -> plunge)."""
         previous = self.points[-1].position
         hop = self.parameters.z_hop_mm
+        same_layer = abs(target[2] - previous[2]) <= _EPSILON
         if hop > 0.0 and math.hypot(target[0] - previous[0], target[1] - previous[1]) > _EPSILON:
-            hop_z = max(previous[2], target[2]) + hop
-            lift = (previous[0], previous[1], hop_z)
-            over = (target[0], target[1], hop_z)
-            self._point(layer, region, lift, (0.0, 0.0, 1.0), "travel", stage_id=stage_id)
-            self._point(
-                layer, region, over, _unit(_subtract(over, lift)), "travel", stage_id=stage_id
+            route = (
+                route_intra_layer_travel(previous[:2], target[:2], region, CombingParameters(z_hop_mm=hop))
+                if same_layer
+                else None
             )
+            if route is not None and route.used_combing and not route.needs_z_hop:
+                prev_pt = previous
+                for wpt in route.waypoints[1:-1]:
+                    mid = (wpt[0], wpt[1], target[2])
+                    if math.dist(prev_pt, mid) > _EPSILON:
+                        self._point(layer, region, mid, _unit(_subtract(mid, prev_pt)), "travel", stage_id=stage_id)
+                        prev_pt = mid
+            else:
+                hop_z = max(previous[2], target[2]) + hop
+                lift = (previous[0], previous[1], hop_z)
+                over = (target[0], target[1], hop_z)
+                self._point(layer, region, lift, (0.0, 0.0, 1.0), "travel", stage_id=stage_id)
+                self._point(
+                    layer, region, over, _unit(_subtract(over, lift)), "travel", stage_id=stage_id
+                )
         self._point(layer, region, target, target_tangent, "travel", stage_id=stage_id)
 
     def _point(
@@ -234,8 +270,14 @@ class _ZigzagBuilder:
         layer: PlanarSliceLayer,
         region: PlanarRegion,
         stage_id: str = "planar",
+        *,
+        amount_override: float | None = None,
     ) -> None:
-        amount = self.parameters.retract_length_mm * (-1.0 if event_type == "retract" else 1.0)
+        amount = (
+            amount_override
+            if amount_override is not None
+            else self.parameters.retract_length_mm * (-1.0 if event_type == "retract" else 1.0)
+        )
         self.events.append(
             ToolpathEvent(
                 f"event-{len(self.events) + 1:07d}",

@@ -96,8 +96,20 @@ def wipe_points_along_loop(
     return tuple(out)
 
 
+def split_retract_lengths(
+    retract_length_mm: float,
+    relief_fraction: float = 0.8,
+) -> tuple[float, float]:
+    """Split a retract into pre-wipe pressure relief (default 80%) and post-wipe finish (20%)."""
+    total = max(0.0, float(retract_length_mm))
+    frac = max(0.0, min(1.0, float(relief_fraction)))
+    relief = total * frac
+    return relief, total - relief
+
+
 __all__ = [
     "SEAM_POSITIONS",
     "rotate_loop_to_seam",
+    "split_retract_lengths",
     "wipe_points_along_loop",
 ]

@@ -259,11 +259,9 @@ def _maybe_mitigate(
     fixed_axis: Vector3,
     T_workpiece_from_build: RigidTransform | None,
 ) -> MachineAxisTrajectory:
-    if config is None or not config.enabled:
-        return trajectory
-    from .singularity import apply_singularity_mitigation
+    from .singularity import maybe_mitigate_near_pole
 
-    return apply_singularity_mitigation(
+    return maybe_mitigate_near_pole(
         toolpath, trajectory, profile, config,
         tool_length_mm=tool_length_mm,
         fixed_machine_nozzle_axis=fixed_axis,

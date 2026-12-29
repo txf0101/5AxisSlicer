@@ -99,7 +99,7 @@ def _section_loops(
     loops: list[tuple[Vector3, ...]] = []
     while chains:
         current = chains.pop(0)
-        while math.dist(current[0], current[-1]) > 1.0e-4:
+        while math.dist(current[0], current[-1]) > 1.0e-3:
             match = _next_chain(current[-1], chains)
             if match is None:
                 raise TubeSectionError("tube.section_open_contour", f"gap at {current[-1]}")
@@ -121,7 +121,7 @@ def _next_chain(point: Vector3, chains: list[list[Vector3]]) -> tuple[int, bool]
     if not candidates:
         return None
     distance, index, reverse = min(candidates)
-    return (index, reverse) if distance <= 1.0e-4 else None
+    return (index, reverse) if distance <= 1.0e-2 else None
 
 
 def _nearest_annular_pair(

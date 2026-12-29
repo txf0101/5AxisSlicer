@@ -37,16 +37,50 @@ HIDDEN_REFERENCE_MACHINE_IDS = frozenset(
 class FilamentExtraSpec:
     flow_ratio: float = 1.0
     fan_percent: int = 100
+    pressure_advance: float | None = None
+    max_volumetric_speed_mm3_s: float | None = None
+    nozzle_temp_c: float | None = None
+    bed_temp_c: float | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {"flow_ratio": float(self.flow_ratio), "fan_percent": int(self.fan_percent)}
+        payload: dict[str, Any] = {
+            "flow_ratio": float(self.flow_ratio),
+            "fan_percent": int(self.fan_percent),
+        }
+        if self.pressure_advance is not None:
+            payload["pressure_advance"] = float(self.pressure_advance)
+        if self.max_volumetric_speed_mm3_s is not None:
+            payload["max_volumetric_speed_mm3_s"] = float(self.max_volumetric_speed_mm3_s)
+        if self.nozzle_temp_c is not None:
+            payload["nozzle_temp_c"] = float(self.nozzle_temp_c)
+        if self.bed_temp_c is not None:
+            payload["bed_temp_c"] = float(self.bed_temp_c)
+        return payload
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> FilamentExtraSpec:
         return cls(
             flow_ratio=max(0.5, min(1.5, float(data.get("flow_ratio", 1.0)))),
             fan_percent=max(0, min(100, int(data.get("fan_percent", 100)))),
+            pressure_advance=_opt_clamped(data.get("pressure_advance"), 0.0, 2.0),
+            max_volumetric_speed_mm3_s=_opt_clamped(
+                data.get("max_volumetric_speed_mm3_s"), 0.1, 200.0
+            ),
+            nozzle_temp_c=_opt_clamped(data.get("nozzle_temp_c"), 150.0, 380.0),
+            bed_temp_c=_opt_clamped(data.get("bed_temp_c"), 0.0, 150.0),
         )
+
+
+def _opt_clamped(raw: Any, lo: float, hi: float) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(lo, min(hi, val))
 
 
 _LOCAL_SOURCE = SourceReference(
@@ -283,6 +317,8 @@ def save_custom_material(
     bed_temp_c: float,
     flow_ratio: float,
     fan_percent: int,
+    pressure_advance: float | None = None,
+    max_volumetric_speed_mm3_s: float | None = None,
     existing_id: str | None = None,
 ) -> MaterialProfile:
     rid = (
@@ -308,7 +344,14 @@ def save_custom_material(
     lib = UserResourceLibrary(default_user_resource_library_root())
     lib.save(profile)
     store = _load_extras_store()
-    store[rid] = FilamentExtraSpec(flow_ratio=float(flow_ratio), fan_percent=int(fan_percent))
+    store[rid] = FilamentExtraSpec(
+        flow_ratio=float(flow_ratio),
+        fan_percent=int(fan_percent),
+        pressure_advance=pressure_advance,
+        max_volumetric_speed_mm3_s=max_volumetric_speed_mm3_s,
+        nozzle_temp_c=float(nozzle_temp_c),
+        bed_temp_c=float(bed_temp_c),
+    )
     _save_extras_store(store)
     return profile
 
@@ -416,9 +459,12 @@ def _build_custom_machine_profile(
         return _build_custom_robot_profile(rid, name, travels, table_diameter_mm)
     from .machine_catalog import corexy_ac_profile, head_table_bc_profile, i3_ac_profile
 
-    template = {"head_table_bc": head_table_bc_profile, "i3_ac": i3_ac_profile}.get(
-        architecture, corexy_ac_profile
-    )()
+    if architecture == "head_table_bc":
+        template = head_table_bc_profile()
+    elif architecture == "i3_ac":
+        template = i3_ac_profile()
+    else:
+        template = corexy_ac_profile()
     tilt_id = "B" if architecture == "head_table_bc" else "A"
     tx, ty, tz = travels
     t_lo, t_hi = tilt_limits

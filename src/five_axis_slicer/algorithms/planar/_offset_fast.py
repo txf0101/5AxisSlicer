@@ -166,13 +166,10 @@ def _regions_from_loops(
 ) -> tuple[PlanarRegion, ...]:
     outers = [lp for lp in loops if off_mod._area(lp) > 0.0]
     holes = [lp for lp in loops if off_mod._area(lp) < 0.0]
+    assigned = off_mod.assign_direct_holes(outers, holes, off_mod._contains, off_mod._area)
     return tuple(
-        PlanarRegion(
-            f"{region_id}-inset-{idx}",
-            outer,
-            tuple(hole for hole in holes if off_mod._contains(hole[0], outer)),
-        )
-        for idx, outer in enumerate(outers, 1)
+        PlanarRegion(f"{region_id}-inset-{idx}", outer, hole_group)
+        for idx, (outer, hole_group) in enumerate(zip(outers, assigned, strict=True), 1)
     )
 
 

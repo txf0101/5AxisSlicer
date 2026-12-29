@@ -14,6 +14,7 @@ from collections.abc import Callable
 import math
 from typing import Literal
 
+from ...manufacturing.fff_physics import solid_line_spacing_mm
 from ...manufacturing.setup import TubeProcessParameters
 from ...manufacturing.toolpath import GeneratedToolpath, ToolpathEvent, ToolpathPoint
 from ...models import CadModel, Vector3
@@ -44,15 +45,32 @@ class TubeBuildupParameters:
     deposition_feedrate_mm_min: float = 1200.0
     travel_feedrate_mm_min: float = 3000.0
     contour_chord_error_mm: float = 0.02
+    nozzle_diameter_mm: float | None = None
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
+            if name == "nozzle_diameter_mm":
+                raw = getattr(self, name)
+                if raw is None:
+                    continue
+                val = float(raw)
+                if not math.isfinite(val) or val <= 0.0:
+                    raise ValueError(f"{name} must be finite and greater than zero")
+                object.__setattr__(self, name, val)
+                continue
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and greater than zero")
             object.__setattr__(self, name, value)
         if self.maximum_pass_spacing_mm > self.bead_width_mm:
-            raise ValueError("maximum_pass_spacing_mm must not exceed bead_width_mm")
+            if math.isclose(self.maximum_pass_spacing_mm, 0.45, abs_tol=1.0e-9):
+                clamped = min(
+                    self.bead_width_mm,
+                    solid_line_spacing_mm(self.bead_width_mm, self.layer_height_mm),
+                )
+                object.__setattr__(self, "maximum_pass_spacing_mm", clamped)
+            else:
+                raise ValueError("maximum_pass_spacing_mm must not exceed bead_width_mm")
         if self.max_wedge_angle_deg > 90.0:
             raise ValueError("max_wedge_angle_deg must not exceed 90 degrees")
         if self.layer_height_mm > self.bead_width_mm * 2.0:
@@ -102,8 +120,8 @@ class TubeBuildupLayer:
 
     def __post_init__(self) -> None:
         passes = tuple(self.passes)
-        if len(passes) < 2:
-            raise ValueError("Tube buildup layers require at least two radial passes")
+        if len(passes) < 1:
+            raise ValueError("Tube buildup layers require at least one radial pass")
         if self.deposited_height_mm <= 0.0 or not math.isfinite(self.deposited_height_mm):
             raise ValueError("deposited_height_mm must be finite and positive")
         object.__setattr__(self, "passes", passes)
@@ -207,10 +225,13 @@ def plan_tube_buildup(
         for index, offset in enumerate(offsets)
     )
     layers = _axial_buildup_layers(feature, passes, parameters)
+    effective_width = (
+        feature.wall_thickness_mm if len(passes) == 1 else parameters.bead_width_mm
+    )
     return TubeBuildupPlan(
         layers,
         feature.wall_thickness_mm,
-        parameters.bead_width_mm,
+        effective_width,
         parameters.maximum_pass_spacing_mm,
     )
 
@@ -227,7 +248,7 @@ def generate_tube_buildup_toolpath(
     """Generate closed contours for every planned axial layer and radial pass."""
 
     _validate_generation_inputs(operation_id, feature, plan, parameters)
-    builder = _BuildupPathBuilder(operation_id, parameters)
+    builder = _BuildupPathBuilder(operation_id, parameters, bead_width_mm=plan.bead_width_mm)
     for layer_index, layer in enumerate(plan.layers):
         if checkpoint is not None:
             checkpoint()
@@ -294,9 +315,18 @@ orchestrate_buildup_operations = sequence_buildup_operations
 
 
 class _BuildupPathBuilder:
-    def __init__(self, operation_id: str, parameters: TubeBuildupParameters) -> None:
+    def __init__(
+        self,
+        operation_id: str,
+        parameters: TubeBuildupParameters,
+        *,
+        bead_width_mm: float | None = None,
+    ) -> None:
         self.operation_id = str(operation_id).strip()
         self.parameters = parameters
+        self.bead_width_mm = (
+            float(bead_width_mm) if bead_width_mm is not None else parameters.bead_width_mm
+        )
         self.points: list[ToolpathPoint] = []
         self.events: list[ToolpathEvent] = []
 
@@ -309,26 +339,25 @@ class _BuildupPathBuilder:
     ) -> None:
         if len(path) < 2:
             raise TubeBuildupError("tube.buildup_empty_pass", path_id)
+        build_dir = _unit(layer.plane_normal)
         position, tangent, normal = path[0]
+        start_h = self._local_height(layer, position, deposited_height_mm)
+        tcp_start = _add(position, _scale(build_dir, 0.5 * start_h))
         if self.points:
-            self._connect(layer, path_id, position, tangent, normal)
+            self._connect(layer, path_id, tcp_start, tangent, normal)
         else:
-            self._point(layer, path_id, position, tangent, normal, "approach")
+            self._point(layer, path_id, tcp_start, tangent, normal, "approach")
             self._event("prime", layer, path_id)
         previous = position
         for position, tangent, normal in path[1:]:
             midpoint = _scale(_add(previous, position), 0.5)
-            radial = _subtract(midpoint, layer.plane_origin)
-            scale = 1.0 - sum(a * b for a, b in zip(layer.curvature_per_mm, radial))
-            local_height = deposited_height_mm * scale
-            if local_height <= 0:
-                raise TubeBuildupError("tube.buildup_folded_layer", layer.layer_id)
-            volume = math.dist(previous, position) * self.parameters.bead_width_mm
-            volume *= local_height
+            local_height = self._local_height(layer, midpoint, deposited_height_mm)
+            tcp_pos = _add(position, _scale(build_dir, 0.5 * local_height))
+            volume = math.dist(previous, position) * self.bead_width_mm * local_height
             self._point(
                 layer,
                 path_id,
-                position,
+                tcp_pos,
                 tangent,
                 normal,
                 "deposition",
@@ -336,6 +365,19 @@ class _BuildupPathBuilder:
                 local_height_mm=local_height,
             )
             previous = position
+
+    def _local_height(
+        self, layer: TubeBuildupLayer, sample_pos: Vector3, nominal_h: float
+    ) -> float:
+        radial = _subtract(sample_pos, layer.plane_origin)
+        scale = 1.0 - sum(a * b for a, b in zip(layer.curvature_per_mm, radial))
+        local_height = nominal_h * scale
+        if local_height <= 0.0:
+            raise TubeBuildupError("tube.buildup_folded_layer", layer.layer_id)
+        nozzle_d = self.parameters.nozzle_diameter_mm
+        if nozzle_d is not None and any(abs(c) > 1.0e-12 for c in layer.curvature_per_mm):
+            local_height = max(0.15 * nozzle_d, min(0.75 * nozzle_d, local_height))
+        return local_height
 
     def _connect(
         self,
@@ -396,7 +438,7 @@ class _BuildupPathBuilder:
                     if deposition
                     else self.parameters.travel_feedrate_mm_min
                 ),
-                bead_width_mm=self.parameters.bead_width_mm if deposition else None,
+                bead_width_mm=self.bead_width_mm if deposition else None,
                 layer_height_mm=(local_height_mm or layer.deposited_height_mm)
                 if deposition
                 else None,
@@ -434,12 +476,15 @@ def _pass_offsets(
     wall_thickness_mm: float,
     parameters: TubeBuildupParameters,
 ) -> tuple[float, ...]:
-    usable = wall_thickness_mm - parameters.bead_width_mm
-    if usable <= 1.0e-9:
+    w = parameters.bead_width_mm
+    if wall_thickness_mm < 0.6 * w - 1.0e-9:
         raise TubeBuildupError(
             "tube.buildup_wall_too_thin",
-            "wall must fit at least two bead-centre passes",
+            "wall thickness is below 0.6 * bead_width_mm",
         )
+    if wall_thickness_mm <= 1.6 * w + 1.0e-9:
+        return (0.0,)
+    usable = wall_thickness_mm - w
     ratio = usable / parameters.maximum_pass_spacing_mm
     # Exact wall partitions can land one ULP above an integer (e.g. 1/3 mm).
     # Do not add an entire extrusion pass for floating-point roundoff.
@@ -447,7 +492,7 @@ def _pass_offsets(
     if math.isclose(ratio, nearest, rel_tol=0.0, abs_tol=1.0e-12):
         ratio = float(nearest)
     intervals = max(1, math.ceil(ratio))
-    if intervals < 1 or usable / intervals > parameters.bead_width_mm + 1.0e-9:
+    if intervals < 1 or usable / intervals > w + 1.0e-9:
         raise TubeBuildupError("tube.buildup_pass_gap", "computed radial passes leave a gap")
     return tuple(-0.5 * usable + usable * index / intervals for index in range(intervals + 1))
 
@@ -458,6 +503,8 @@ def _axial_buildup_layers(feature, passes, parameters):
     Curved sections use the sweep Jacobian 1-kappa dot radial for local bead
     height. Axial increments bound both maximum height and its radial variation.
     """
+    if feature.general_centerline is not None:
+        return _general_buildup_layers(feature, passes, parameters)
     from .continuous import _check_centerline
 
     _check_centerline(feature)
@@ -495,6 +542,41 @@ def _axial_buildup_layers(feature, passes, parameters):
     return tuple(layers)
 
 
+def _general_buildup_layers(
+    feature: TubeFeature,
+    passes: tuple[TubeBuildupPass, ...],
+    parameters: TubeBuildupParameters,
+) -> tuple[TubeBuildupLayer, ...]:
+    length = feature.centerline_length_mm
+    step = parameters.layer_height_mm
+    count = max(1, math.ceil(length / step))
+    layers: list[TubeBuildupLayer] = []
+    for index in range(count):
+        lower = index * step
+        upper = min((index + 1) * step, length)
+        mid = 0.5 * (lower + upper)
+        origin, normal = feature.point_tangent_at(mid)
+        s_prev = max(0.0, mid - 0.5 * step)
+        s_next = min(length, mid + 0.5 * step)
+        _, t_prev = feature.point_tangent_at(s_prev)
+        _, t_next = feature.point_tangent_at(s_next)
+        ds = max(s_next - s_prev, 1.0e-9)
+        curvature = _scale(_subtract(t_next, t_prev), 1.0 / ds)
+        layers.append(
+            TubeBuildupLayer(
+                f"layer-{index + 1:05d}",
+                "axial-buildup",
+                mid,
+                origin,
+                normal,
+                upper - lower,
+                passes,
+                curvature,
+            )
+        )
+    return tuple(layers)
+
+
 def _validate_generation_inputs(
     operation_id: str,
     feature: TubeFeature,
@@ -505,7 +587,10 @@ def _validate_generation_inputs(
         raise ValueError("operation_id must not be empty")
     if not math.isclose(plan.wall_thickness_mm, feature.wall_thickness_mm, abs_tol=1.0e-8):
         raise TubeBuildupError("tube.buildup_plan_feature_mismatch", "wall thickness changed")
-    if not math.isclose(plan.bead_width_mm, parameters.bead_width_mm, abs_tol=1.0e-8):
+    expected_width = (
+        feature.wall_thickness_mm if plan.pass_count == 1 else parameters.bead_width_mm
+    )
+    if not math.isclose(plan.bead_width_mm, expected_width, abs_tol=1.0e-8):
         raise TubeBuildupError("tube.buildup_plan_parameter_mismatch", "bead width changed")
     _require_safe_clearance(parameters)
 

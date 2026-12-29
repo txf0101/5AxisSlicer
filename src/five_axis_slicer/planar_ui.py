@@ -931,6 +931,9 @@ class PlanarPage(_PlanarPageView):
                 hud=hud,
                 language=getattr(win, "language", self.language),
             )
+            from .ux.viewport_ux_helpers import export_workbench_dir_with_transpiled_gcode
+
+            export_workbench_dir_with_transpiled_gcode(self, destination, op_id)
         except GenerationCancelled:
             return
 

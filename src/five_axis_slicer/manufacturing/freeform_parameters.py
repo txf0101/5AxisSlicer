@@ -35,8 +35,8 @@ class FreeformGeometrySelection:
 
     def __post_init__(self) -> None:
         faces, guides = tuple(self.faces), tuple(self.guides)
-        if len(faces) > 16 or len(guides) > 32:
-            raise ValueError("restricted Freeform accepts at most 16 faces and 32 guides")
+        if len(faces) > 128 or len(guides) > 128:
+            raise ValueError("restricted Freeform accepts at most 128 faces and 128 guides")
         if any(
             not isinstance(item, GeometryReference) or item.geometry_type != "face"
             for item in faces
@@ -86,7 +86,7 @@ class FreeformProcessParameters:
     path_spacing_mm: float = 0.4
     path_count: int = 1
     layer_count: int = 1
-    feedrate_mm_min: float = 9000.0
+    feedrate_mm_min: float = 1800.0
     travel_feedrate_mm_min: float = 3000.0
     retract_length_mm: float = 1.0
     maximum_normal_change_rad: float = math.radians(10.0)
@@ -111,7 +111,7 @@ class FreeformProcessParameters:
             elif value <= 0.0:
                 raise ValueError(f"{name} must be positive")
             object.__setattr__(self, name, value)
-        for name, limit in (("path_count", 64), ("layer_count", 32)):
+        for name, limit in (("path_count", 4096), ("layer_count", 2048)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= limit:
                 raise ValueError(f"{name} must be an integer in [1, {limit}]")

@@ -6,7 +6,7 @@ import math
 
 import cadquery as cq
 
-from .offset import _area, _contains, _offset_loops, _prepare_region, _wire_loop
+from .offset import _area, _contains, _offset_loops, _prepare_region, _wire_loop, assign_direct_holes
 from .region import PlanarRegion, PlanarSliceLayer
 
 AREA_EPSILON = 1.0e-7
@@ -75,16 +75,8 @@ def offset_shape(shape: cq.Shape, distance_mm: float) -> cq.Shape:
             raise PlanarSupportError("planar.support_offset_failed", str(error))
         outers = [loop for loop in loops if _area(loop) > AREA_EPSILON]
         holes = [loop for loop in loops if _area(loop) < -AREA_EPSILON]
-        for outer in outers:
-            direct_holes = [
-                hole
-                for hole in holes
-                if _contains(hole[0], outer)
-                and not any(
-                    abs(_area(other)) < abs(_area(outer)) and _contains(hole[0], other)
-                    for other in outers
-                )
-            ]
+        assigned = assign_direct_holes(outers, holes, _contains, _area)
+        for outer, direct_holes in zip(outers, assigned, strict=True):
             faces.append(
                 cq.Face.makeFromWires(
                     cq.Wire.makePolygon(outer[:-1], close=True),

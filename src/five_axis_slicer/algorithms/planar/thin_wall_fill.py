@@ -5,6 +5,11 @@ from __future__ import annotations
 import math
 
 from ...models import Vector3
+from .medial_thin_wall import (
+    MedialThinWallPath,
+    SliverWarning,
+    extract_medial_thin_wall_paths,
+)
 from .region import PlanarRegion
 
 Segment3 = tuple[Vector3, Vector3]
@@ -38,54 +43,65 @@ def _polygon_perimeter(loop: tuple[Vector3, ...]) -> float:
     return total
 
 
+def thin_wall_medial_paths(
+    region: PlanarRegion,
+    bead_width_mm: float,
+    z_mm: float,
+    *,
+    nozzle_diameter_mm: float | None = None,
+) -> tuple[tuple[MedialThinWallPath, ...], tuple[SliverWarning, ...]]:
+    """Extract variable-width medial-axis thin-wall polylines and micro-sliver warnings."""
+    return extract_medial_thin_wall_paths(
+        region, bead_width_mm, z_mm, nozzle_diameter_mm=nozzle_diameter_mm
+    )
+
+
+def _fallback_axis_segment(
+    region: PlanarRegion, bead_width_mm: float, z_mm: float
+) -> tuple[Segment3, ...]:
+    if bead_width_mm <= 0.0 or region.holes or len(region.outer) < 4:
+        return ()
+    loop = region.outer
+    perim = _polygon_perimeter(loop)
+    if perim <= 1.0e-6:
+        return ()
+    mean_width = 2.0 * _polygon_area(loop) / perim
+    if mean_width < 0.35 * bead_width_mm or mean_width > 1.05 * bead_width_mm:
+        return ()
+    best_d = -1.0
+    p0: Vector3 = loop[0]
+    p1: Vector3 = loop[0]
+    sampled = loop[:: max(1, len(loop) // 48)]
+    for i, a in enumerate(sampled):
+        for b in sampled[i + 1 :]:
+            d = _dist2(a, b)
+            if d > best_d:
+                best_d, p0, p1 = d, a, b
+    if best_d < 1.2 * bead_width_mm:
+        return ()
+    ux, uy = (p1[0] - p0[0]) / best_d, (p1[1] - p0[1]) / best_d
+    trim = min(0.45 * bead_width_mm, 0.2 * best_d)
+    s: Vector3 = (p0[0] + ux * trim, p0[1] + uy * trim, z_mm)
+    e: Vector3 = (p1[0] - ux * trim, p1[1] - uy * trim, z_mm)
+    return ((s, e),) if _dist2(s, e) >= 0.4 * bead_width_mm else ()
+
+
 def thin_wall_centerline_segments(
     region: PlanarRegion,
     bead_width_mm: float,
     z_mm: float,
 ) -> tuple[Segment3, ...]:
-    """Emit a conservative single-bead centerline for sliver regions with collapsed offset.
-
-    When a narrow blade trailing edge or fin has mean thickness ``t = 2 * A / P``
-    between ``0.22 * w`` and ``1.05 * w``, wall-inset collapses to empty. Sampling
-    the principal axis between opposite extreme vertices yields a clean, non-self-
-    intersecting single bead that fills the narrow tip without over-extruding.
-    """
-    if bead_width_mm <= 0.0 or region.holes:
-        return ()
-    loop = region.outer
-    if len(loop) < 4:
-        return ()
-    area = _polygon_area(loop)
-    perim = _polygon_perimeter(loop)
-    if perim <= 1.0e-6:
-        return ()
-    mean_width = 2.0 * area / perim
-    if mean_width < 0.22 * bead_width_mm or mean_width > 1.05 * bead_width_mm:
-        return ()
-
-    # Find principal axis endpoints (two farthest vertices along the ribbon).
-    best_d = -1.0
-    p0 = loop[0]
-    p1 = loop[0]
-    step = max(1, len(loop) // 48)
-    sampled = loop[::step]
-    for i, a in enumerate(sampled):
-        for b in sampled[i + 1 :]:
-            d = _dist2(a, b)
-            if d > best_d:
-                best_d = d
-                p0, p1 = a, b
-    if best_d < 1.2 * bead_width_mm:
-        return ()
-    ux = (p1[0] - p0[0]) / best_d
-    uy = (p1[1] - p0[1]) / best_d
-    # Trim ends by half bead width so the single bead stays inside the boundary.
-    trim = min(0.45 * bead_width_mm, 0.2 * best_d)
-    s = (p0[0] + ux * trim, p0[1] + uy * trim, z_mm)
-    e = (p1[0] - ux * trim, p1[1] - uy * trim, z_mm)
-    if _dist2(s, e) < 0.4 * bead_width_mm:
-        return ()
-    return ((s, e),)
+    """Emit conservative centerline segments for narrow regions with collapsed offset."""
+    paths, _warnings = extract_medial_thin_wall_paths(region, bead_width_mm, z_mm)
+    if paths:
+        segs = tuple(
+            (a.position, b.position)
+            for path in paths
+            for a, b in zip(path.points, path.points[1:], strict=False)
+        )
+        if segs:
+            return segs
+    return _fallback_axis_segment(region, bead_width_mm, z_mm)
 
 
-__all__ = ["thin_wall_centerline_segments"]
+__all__ = ["thin_wall_centerline_segments", "thin_wall_medial_paths"]

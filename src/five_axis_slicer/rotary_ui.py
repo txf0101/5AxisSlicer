@@ -818,13 +818,9 @@ class RotaryPage(QWidget):
             return self.commands.execute_command("export_operation", op_id, destination, origin="gui")
 
         try:
-            run_export_with_hud(
-                _do_export,
-                parent=self,
-                target_name=Path(destination).name or destination,
-                hud=hud,
-                language=getattr(win, "language", self.language),
-            )
+            run_export_with_hud(_do_export, parent=self, target_name=Path(destination).name or destination, hud=hud, language=getattr(win, "language", self.language))
+            from .ux.viewport_ux_helpers import export_workbench_dir_with_transpiled_gcode
+            export_workbench_dir_with_transpiled_gcode(self, destination, op_id)
             self._last_error = None
         except GenerationCancelled:
             self._last_error = None

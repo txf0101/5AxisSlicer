@@ -46,10 +46,7 @@ class TubeGeometrySelection:
 
     @property
     def is_complete(self) -> bool:
-        return all(
-            item is not None
-            for item in (self.tube_body, self.entry_port, self.exit_port, self.substrate_body)
-        )
+        return all(item is not None for item in (self.tube_body, self.entry_port, self.exit_port))
 
     def to_json(self) -> dict[str, Any]:
         return {

@@ -360,6 +360,16 @@ def _next_island_c_extrema(raw: _RawArrays, ext_code: int) -> list[tuple[float, 
     return out
 
 
+def _up_axis_from_rot(rot: np.ndarray, architecture: str) -> np.ndarray:
+    a_r = math.radians(float(rot[1] if architecture == "head_table_bc" else rot[0]))
+    c_r = math.radians(float(rot[2]))
+    if architecture == "head_table_bc":
+        sb, cb = math.sin(a_r), math.cos(a_r)
+        return np.array([sb * math.cos(c_r), -sb * math.sin(c_r), cb], dtype=np.float32)
+    sa, ca = math.sin(a_r), math.cos(a_r)
+    return np.array([sa * math.sin(c_r), sa * math.cos(c_r), ca], dtype=np.float32)
+
+
 def _append_unwind_sequence(
     rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int, int, float, float, float, float]],
     anchor_xyz: np.ndarray,
@@ -373,14 +383,21 @@ def _append_unwind_sequence(
     feed: float,
     retract_mm: float,
     mid_extrude: bool,
+    *,
+    tool_retract_mm: float = 10.0,
+    architecture: str = "corexy_ac",
 ) -> None:
     travel = MOVE_CODES["travel"]
-    lift_xyz = np.array([anchor_xyz[0], anchor_xyz[1], max(float(anchor_xyz[2]), z_safe)], dtype=np.float32)
     r_start = rot_base.copy()
     r_start[2] = c_from
+    up_ax = _up_axis_from_rot(r_start, architecture)
+    retract_xyz = (anchor_xyz + up_ax * float(max(0.0, tool_retract_mm))).astype(np.float32)
+    lift_xyz = np.array([retract_xyz[0], retract_xyz[1], max(float(retract_xyz[2]), z_safe)], dtype=np.float32)
     if mid_extrude and retract_mm > 1e-6:
         rows.append((anchor_xyz, anchor_xyz, r_start, r_start, line_no, layer, travel, role, 1800.0, -retract_mm, 0.0))
-    rows.append((anchor_xyz, lift_xyz, r_start, r_start, line_no, layer, travel, role, 3600.0, 0.0, 0.0))
+    if tool_retract_mm > 1e-6:
+        rows.append((anchor_xyz, retract_xyz, r_start, r_start, line_no, layer, travel, role, 3600.0, 0.0, 0.0))
+    rows.append((retract_xyz, lift_xyz, r_start, r_start, line_no, layer, travel, role, 3600.0, 0.0, 0.0))
     total_delta = 360.0 * k_turns
     steps = max(1, int(math.ceil(abs(total_delta) / _UNWIND_STEP_DEG)))
     for s in range(steps):
@@ -390,7 +407,9 @@ def _append_unwind_sequence(
         rows.append((lift_xyz, lift_xyz, ra, rb, line_no, layer, travel, role, 3600.0, 0.0, 0.0))
     r_end = rot_base.copy()
     r_end[2] = c_from + total_delta
-    rows.append((lift_xyz, anchor_xyz, r_end, r_end, line_no, layer, travel, role, 3600.0, 0.0, 0.0))
+    rows.append((lift_xyz, retract_xyz, r_end, r_end, line_no, layer, travel, role, 3600.0, 0.0, 0.0))
+    if tool_retract_mm > 1e-6:
+        rows.append((retract_xyz, anchor_xyz, r_end, r_end, line_no, layer, travel, role, 3600.0, 0.0, 0.0))
     if mid_extrude and retract_mm > 1e-6:
         rows.append((anchor_xyz, anchor_xyz, r_end, r_end, line_no, layer, travel, role, max(600.0, feed), retract_mm, 0.0))
 
@@ -442,27 +461,205 @@ def _unwind_turns_needed(
     return _compute_unwind_turns(ref_c, c_lo, c_hi)
 
 
-def apply_safe_c_unwind(
-    preview: GCodePreview,
-    gcode_text: str | None,
+def _solve_ik_with_c(
+    p_wp: tuple[float, float, float],
+    tilt_deg: float,
+    c_deg: float,
+    dst_arch: str,
+    tool_len: float,
+    pivot_arm: float,
+) -> tuple[float, float, float]:
+    c_r, t_r = math.radians(c_deg), math.radians(tilt_deg)
+    cc, sc = math.cos(c_r), math.sin(c_r)
+    rx = cc * p_wp[0] - sc * p_wp[1]
+    ry = sc * p_wp[0] + cc * p_wp[1]
+    if dst_arch == "head_table_bc":
+        eff = pivot_arm + tool_len
+        return rx + eff * math.sin(t_r), ry, p_wp[2] + eff * math.cos(t_r) - pivot_arm
+    ca, sa = math.cos(t_r), math.sin(t_r)
+    y_rot = ca * ry - sa * p_wp[2]
+    z_rot = sa * ry + ca * p_wp[2] + tool_len
+    return rx, (-y_rot if dst_arch == "i3_ac" else y_rot), z_rot
+
+
+def _emit_gcode_unwind_block(
+    p_wp: tuple[float, float, float],
+    up_wp: tuple[float, float, float],
+    tilt_deg: float,
+    c_from: float,
+    k_turns: int,
+    z_safe_wp: float,
+    retract_mm: float,
+    tool_retract_mm: float,
+    feed: float,
+    dst_arch: str,
+    tilt_word: str,
+    tool_len: float,
+    pivot_arm: float,
+    is_relative_e: bool,
+    e_abs: float,
+) -> tuple[list[str], float]:
+    out: list[str] = [f"; ROTARY_REPAIR c_unwind {k_turns * 360:+.1f} deg"]
+    if retract_mm > 1e-6:
+        e_val = -retract_mm if is_relative_e else e_abs - retract_mm
+        e_abs = e_abs if is_relative_e else e_val
+        out.append(f"G1 E{e_val:.6f} F1800.0")
+    p_ret = (p_wp[0] + up_wp[0] * tool_retract_mm, p_wp[1] + up_wp[1] * tool_retract_mm, p_wp[2] + up_wp[2] * tool_retract_mm)
+    xr, yr, zr = _solve_ik_with_c(p_ret, tilt_deg, c_from, dst_arch, tool_len, pivot_arm)
+    out.append(f"G0 X{xr:.4f} Y{yr:.4f} Z{zr:.4f} {tilt_word}{tilt_deg:.4f} C{c_from:.4f} F3600.0")
+    p_safe = (p_ret[0], p_ret[1], max(p_ret[2], z_safe_wp))
+    xs, ys, zs = _solve_ik_with_c(p_safe, tilt_deg, c_from, dst_arch, tool_len, pivot_arm)
+    out.append(f"G0 X{xs:.4f} Y{ys:.4f} Z{zs:.4f} {tilt_word}{tilt_deg:.4f} C{c_from:.4f} F3600.0")
+    total_delta = 360.0 * k_turns
+    steps = max(1, int(math.ceil(abs(total_delta) / _UNWIND_STEP_DEG)))
+    for s in range(1, steps + 1):
+        c_sub = c_from + total_delta * (s / steps)
+        xu, yu, zu = _solve_ik_with_c(p_safe, tilt_deg, c_sub, dst_arch, tool_len, pivot_arm)
+        out.append(f"G0 X{xu:.4f} Y{yu:.4f} Z{zu:.4f} {tilt_word}{tilt_deg:.4f} C{c_sub:.4f} F3600.0")
+    c_new = c_from + total_delta
+    xr2, yr2, zr2 = _solve_ik_with_c(p_ret, tilt_deg, c_new, dst_arch, tool_len, pivot_arm)
+    out.append(f"G0 X{xr2:.4f} Y{yr2:.4f} Z{zr2:.4f} {tilt_word}{tilt_deg:.4f} C{c_new:.4f} F3600.0")
+    xa, ya, za = _solve_ik_with_c(p_wp, tilt_deg, c_new, dst_arch, tool_len, pivot_arm)
+    out.append(f"G0 X{xa:.4f} Y{ya:.4f} Z{za:.4f} {tilt_word}{tilt_deg:.4f} C{c_new:.4f} F3600.0")
+    if retract_mm > 1e-6:
+        e_val = retract_mm if is_relative_e else e_abs + retract_mm
+        e_abs = e_abs if is_relative_e else e_val
+        out.append(f"G1 E{e_val:.6f} F{max(600.0, feed):.1f}")
+    return out, e_abs
+
+
+def _format_shifted_motion(
+    cmd: str,
+    words: dict[str, float],
+    m_xyz: tuple[float, float, float],
+    tilt_word: str,
+    tilt_deg: float,
+    c_eff: float,
+    comment: str,
+    sep: str,
+) -> str:
+    patched = dict(words)
+    patched["X"], patched["Y"], patched["Z"] = m_xyz[0], m_xyz[1], m_xyz[2]
+    patched[tilt_word] = tilt_deg
+    patched["C"] = c_eff
+    body = " ".join([cmd] + [f"{k}{v:.6f}" if k == "E" else f"{k}{v:.4f}" for k, v in patched.items()])
+    return f"{body} ;{comment}" if sep else body
+
+
+@dataclass(slots=True)
+class _UnwindState:
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    tilt: float = 0.0
+    c_raw: float = 0.0
+    feed: float = 1800.0
+    c_offset: float = 0.0
+    max_wp_z: float = 0.0
+    is_rel_e: bool = True
+    e_abs: float = 0.0
+    prev_p_wp: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    prev_up_wp: tuple[float, float, float] = (0.0, 0.0, 1.0)
+
+
+def _process_unwind_motion_line(
+    raw_line: str,
+    code: str,
+    sep: str,
+    comment: str,
+    st: _UnwindState,
+    ctx: tuple[str, str, str, float, float, float, float, float, float, float, float, Any | None],
+) -> list[str]:
+    from ..postprocessing.arch_transpiler import reconstruct_workpiece_pose
+
+    src_arch, dst_arch, tilt_word, tool_len, src_pivot, pivot_arm, c_lo, c_hi, lift_mm, retract_mm, tool_retract_mm, mp = ctx
+    stripped = code.strip().upper()
+    head = stripped.split()[0]
+    words = {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(stripped[len(head):])}
+    st.x, st.y, st.z = words.get("X", st.x), words.get("Y", st.y), words.get("Z", st.z)
+    st.tilt = words.get(tilt_word, words.get("A", st.tilt))
+    st.c_raw = words.get("C", st.c_raw)
+    st.feed = words.get("F", st.feed)
+    if not st.is_rel_e and "E" in words:
+        st.e_abs = words["E"]
+    p_wp, up_wp = reconstruct_workpiece_pose(src_arch, st.x, st.y, st.z, st.tilt, st.c_raw, tool_len, src_pivot, machine_profile=mp)
+    c_eff = st.c_raw + st.c_offset
+    emitted: list[str] = []
+    if c_eff < c_lo - 1e-4 or c_eff > c_hi + 1e-4:
+        k = _compute_unwind_turns(c_eff, c_lo, c_hi)
+        if k != 0:
+            z_safe = max(st.max_wp_z, st.prev_p_wp[2]) + max(1.0, lift_mm)
+            blk, st.e_abs = _emit_gcode_unwind_block(
+                st.prev_p_wp, st.prev_up_wp, st.tilt, c_eff, k, z_safe, retract_mm,
+                tool_retract_mm, st.feed, dst_arch, tilt_word, tool_len, pivot_arm, st.is_rel_e, st.e_abs,
+            )
+            emitted.extend(blk)
+            st.c_offset += 360.0 * k
+            c_eff = st.c_raw + st.c_offset
+    if abs(st.c_offset) > 1e-6 or dst_arch != src_arch:
+        emitted.append(_format_shifted_motion(head, words, _solve_ik_with_c(p_wp, st.tilt, c_eff, dst_arch, tool_len, pivot_arm), tilt_word, st.tilt, c_eff, comment, sep))
+    else:
+        emitted.append(raw_line)
+    st.prev_p_wp, st.prev_up_wp, st.max_wp_z = p_wp, up_wp, max(st.max_wp_z, p_wp[2])
+    return emitted
+
+
+def _rewrite_gcode_safe_c_unwind(
+    gcode_text: str,
     c_limits_deg: tuple[float, float],
     *,
-    lift_mm: float = 5.0,
-    retract_mm: float = 1.2,
-) -> RepairOutcome:
-    """Insert travel-first / mid-extrusion safe lift & C unwinds keeping C inside limits."""
-    raw = _extract_raw_arrays(preview)
+    lift_mm: float,
+    retract_mm: float,
+    tool_retract_mm: float,
+    architecture: str,
+    pivot_arm_mm: float,
+    machine_profile: Any | None = None,
+) -> str:
+    from ..postprocessing.arch_transpiler import sniff_source_metadata
+
+    meta = sniff_source_metadata(gcode_text)
+    src_arch = meta.src_arch or architecture
+    dst_arch = architecture or src_arch
+    tool_len = meta.tool_length_mm if meta.has_tool_length else 0.0
+    src_pivot = meta.pivot_arm_mm if meta.pivot_arm_mm is not None else pivot_arm_mm
+    tilt_word = "B" if dst_arch == "head_table_bc" else "A"
+    c_lo, c_hi = float(c_limits_deg[0]), float(c_limits_deg[1])
+    st = _UnwindState()
+    ctx = (src_arch, dst_arch, tilt_word, tool_len, src_pivot, pivot_arm_mm, c_lo, c_hi, float(lift_mm), float(retract_mm), float(tool_retract_mm), machine_profile)
+    out: list[str] = [f"; ROTARY_REPAIR safe_c_unwind [{c_lo:.1f},{c_hi:.1f}]"]
+    for raw_line in gcode_text.splitlines():
+        code, sep, comment = raw_line.partition(";")
+        stripped = code.strip().upper()
+        if stripped in ("M82", "M83"):
+            st.is_rel_e = stripped == "M83"
+            out.append(raw_line)
+        elif stripped.startswith("G92") and "E" in stripped:
+            st.e_abs = 0.0
+            out.append(raw_line)
+        elif stripped and stripped.split()[0] in ("G0", "G1"):
+            out.extend(_process_unwind_motion_line(raw_line, code, sep, comment, st, ctx))
+        else:
+            out.append(raw_line)
+    return "\n".join(out) + "\n"
+
+
+def _build_unwound_preview_rows(
+    raw: _RawArrays,
+    c_limits_deg: tuple[float, float],
+    lift_mm: float,
+    retract_mm: float,
+    tool_retract_mm: float,
+    architecture: str,
+) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int, int, float, float, float, float]], int, int]:
     c_lo, c_hi = float(c_limits_deg[0]), float(c_limits_deg[1])
     ext_code = MOVE_CODES["extrude"]
     island_c = _next_island_c_extrema(raw, ext_code)
     rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int, int, float, float, float, float]] = []
-    c_offset = 0.0
+    c_offset, travel_u, mid_u = 0.0, 0, 0
     max_z = float(raw.starts[0, 2]) if raw.starts.shape[0] else 0.0
-    travel_u = mid_u = 0
     for i in range(int(raw.starts.shape[0])):
         is_ext = int(raw.moves[i]) == ext_code
-        cs_eff = float(raw.rot_s[i, 2]) + c_offset
-        ce_eff = float(raw.rot_e[i, 2]) + c_offset
+        cs_eff, ce_eff = float(raw.rot_s[i, 2]) + c_offset, float(raw.rot_e[i, 2]) + c_offset
         k = _unwind_turns_needed(cs_eff, ce_eff, c_offset, is_ext, island_c[i], c_lo, c_hi)
         if k != 0:
             z_safe = max(max_z, float(raw.starts[i, 2])) + max(1.0, float(lift_mm))
@@ -470,6 +667,7 @@ def apply_safe_c_unwind(
                 rows, raw.starts[i], raw.rot_s[i], cs_eff, k, z_safe,
                 int(raw.layers[i]), int(raw.lines[i]), int(raw.roles[i]),
                 float(raw.feeds[i]), float(retract_mm), is_ext,
+                tool_retract_mm=tool_retract_mm, architecture=architecture,
             )
             c_offset += 360.0 * k
             travel_u += 0 if is_ext else 1
@@ -477,19 +675,42 @@ def apply_safe_c_unwind(
         rs_i, re_i = raw.rot_s[i].copy(), raw.rot_e[i].copy()
         rs_i[2] += c_offset
         re_i[2] += c_offset
-        rows.append((
-            raw.starts[i], raw.ends[i], rs_i, re_i, int(raw.lines[i]), int(raw.layers[i]),
-            int(raw.moves[i]), int(raw.roles[i]), float(raw.feeds[i]), float(raw.delta_es[i]), 0.0,
-        ))
+        rows.append((raw.starts[i], raw.ends[i], rs_i, re_i, int(raw.lines[i]), int(raw.layers[i]), int(raw.moves[i]), int(raw.roles[i]), float(raw.feeds[i]), float(raw.delta_es[i]), 0.0))
         max_z = max(max_z, float(raw.starts[i, 2]), float(raw.ends[i, 2]))
+    return rows, travel_u, mid_u
+
+
+def apply_safe_c_unwind(
+    preview: GCodePreview,
+    gcode_text: str | None,
+    c_limits_deg: tuple[float, float],
+    *,
+    lift_mm: float = 5.0,
+    retract_mm: float = 1.2,
+    tool_retract_mm: float = 10.0,
+    machine_profile: Any | None = None,
+    architecture: str = "corexy_ac",
+    hardware_config: Any | None = None,
+) -> RepairOutcome:
+    """Insert travel-first / mid-extrusion tool-axis retract & C unwinds preserving G-code headers."""
+    raw = _extract_raw_arrays(preview)
+    rows, travel_u, mid_u = _build_unwound_preview_rows(
+        raw, c_limits_deg, lift_mm, retract_mm, tool_retract_mm, architecture
+    )
     repaired_raw = _pack_rows_to_raw(rows, raw)
+    pivot_arm = float(getattr(hardware_config, "head_pivot_arm_mm", 42.0)) if hardware_config is not None else 42.0
+    out_gcode = (
+        _rewrite_gcode_safe_c_unwind(
+            gcode_text, c_limits_deg, lift_mm=lift_mm, retract_mm=retract_mm,
+            tool_retract_mm=tool_retract_mm, architecture=architecture,
+            pivot_arm_mm=pivot_arm, machine_profile=machine_profile,
+        )
+        if gcode_text and gcode_text.strip()
+        else _synthesize_gcode_from_raw(repaired_raw, architecture=architecture)
+    )
     return RepairOutcome(
-        "c_unwind",
-        _rebuild_preview(preview, repaired_raw),
-        _synthesize_gcode_from_raw(repaired_raw),
-        unwind_count=travel_u + mid_u,
-        travel_unwind_count=travel_u,
-        mid_extrude_unwind_count=mid_u,
+        "c_unwind", _rebuild_preview(preview, repaired_raw), out_gcode,
+        unwind_count=travel_u + mid_u, travel_unwind_count=travel_u, mid_extrude_unwind_count=mid_u,
     )
 
 

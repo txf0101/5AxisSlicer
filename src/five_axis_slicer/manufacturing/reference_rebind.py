@@ -25,6 +25,7 @@ from .reference_descriptors import (
     require_cad_model,
     resolve_direction,
     resolve_point,
+    score_reference_similarity,
     subtract,
 )
 from .setup import (
@@ -81,21 +82,26 @@ class RebindTolerance:
 
 
 DEFAULT_REBIND_TOLERANCE = RebindTolerance()
+_EXACT_SCORE_THRESHOLD = 0.98
+_REBOUND_SCORE_THRESHOLD = 0.72
+_AMBIGUITY_MARGIN = 0.08
 
 
 @dataclass(frozen=True, slots=True)
 class CandidateAudit:
     candidate_id: str
     mismatch_fields: tuple[str, ...] = ()
+    score: float = 0.0
 
     @property
     def matched(self) -> bool:
-        return not self.mismatch_fields
+        return not self.mismatch_fields or self.score >= _REBOUND_SCORE_THRESHOLD
 
     def to_json(self) -> dict[str, Any]:
         return {
             "candidate_id": self.candidate_id,
             "matched": self.matched,
+            "score": self.score,
             "mismatch_fields": list(self.mismatch_fields),
         }
 
@@ -107,9 +113,21 @@ class GeometryRebindResult:
     rebound_reference: GeometryReference | None = None
     audits: tuple[CandidateAudit, ...] = ()
     issue: ValidationIssue | None = None
+    match_kind: str = ""
+    score: float | None = None
+    margin: float | None = None
 
     @property
     def candidate_ids(self) -> tuple[str, ...]:
+        if not self.audits:
+            return ()
+        if self.status is RebindStatus.AMBIGUOUS:
+            top = max(audit.score for audit in self.audits)
+            return tuple(
+                audit.candidate_id
+                for audit in self.audits
+                if top - audit.score < _AMBIGUITY_MARGIN and audit.score >= _REBOUND_SCORE_THRESHOLD
+            )
         return tuple(audit.candidate_id for audit in self.audits if audit.matched)
 
     @property
@@ -535,7 +553,12 @@ def _candidate_audits(
         mismatches = _signature_mismatches(
             reference.signature, candidate_reference.signature, tolerance
         )
-        result.append(CandidateAudit(candidate_reference.object_id, mismatches))
+        score = (
+            1.0
+            if not mismatches
+            else score_reference_similarity(reference.signature, candidate_reference.signature)
+        )
+        result.append(CandidateAudit(candidate_reference.object_id, mismatches, score))
     return tuple(result)
 
 
@@ -545,11 +568,47 @@ def _geometry_match_result(
     target: CadDescriptorIndex,
     audits: tuple[CandidateAudit, ...],
 ) -> GeometryRebindResult:
-    matched_ids = tuple(audit.candidate_id for audit in audits if audit.matched)
-    if len(matched_ids) == 1:
-        rebound = target.reference(matched_ids[0], stable.geometry_type)
-        return GeometryRebindResult(original, RebindStatus.MATCHED, rebound, audits)
-    status = RebindStatus.MISSING if not matched_ids else RebindStatus.AMBIGUOUS
+    if not audits:
+        return _failed_rebind_result(original, stable, audits, RebindStatus.MISSING, (), None, None)
+    ranked = sorted(audits, key=lambda audit: audit.score, reverse=True)
+    top = ranked[0]
+    runner_up = ranked[1].score if len(ranked) > 1 else 0.0
+    margin = top.score - runner_up
+    if top.score < _REBOUND_SCORE_THRESHOLD:
+        return _failed_rebind_result(
+            original, stable, audits, RebindStatus.MISSING, (), top.score, margin
+        )
+    if len(ranked) > 1 and margin < _AMBIGUITY_MARGIN:
+        ambiguous_ids = tuple(
+            a.candidate_id
+            for a in audits
+            if top.score - a.score < _AMBIGUITY_MARGIN and a.score >= _REBOUND_SCORE_THRESHOLD
+        )
+        return _failed_rebind_result(
+            original, stable, audits, RebindStatus.AMBIGUOUS, ambiguous_ids, top.score, margin
+        )
+    rebound = target.reference(top.candidate_id, stable.geometry_type)
+    kind = "exact" if top.score >= _EXACT_SCORE_THRESHOLD else "rebound"
+    return GeometryRebindResult(
+        original,
+        RebindStatus.MATCHED,
+        rebound,
+        audits,
+        match_kind=kind,
+        score=top.score,
+        margin=margin,
+    )
+
+
+def _failed_rebind_result(
+    original: GeometryReference,
+    stable: GeometryReference,
+    audits: tuple[CandidateAudit, ...],
+    status: RebindStatus,
+    candidate_ids: Sequence[str],
+    score: float | None,
+    margin: float | None,
+) -> GeometryRebindResult:
     code = (
         "GEOMETRY_REFERENCE_REBIND_MISSING"
         if status is RebindStatus.MISSING
@@ -558,8 +617,11 @@ def _geometry_match_result(
     reason = (
         "no_geometric_match" if status is RebindStatus.MISSING else "multiple_geometric_matches"
     )
-    issue = _reference_issue(code, stable, matched_ids, reason=reason)
-    return GeometryRebindResult(original, status, audits=audits, issue=issue)
+    kind = "missing" if status is RebindStatus.MISSING else "ambiguous"
+    issue = _reference_issue(code, stable, candidate_ids, reason=reason)
+    return GeometryRebindResult(
+        original, status, audits=audits, issue=issue, match_kind=kind, score=score, margin=margin
+    )
 
 
 def _upgrade_reference(

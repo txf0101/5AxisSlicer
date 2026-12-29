@@ -167,46 +167,18 @@ def merge_toolpath_sequence(
 
 
 def _append_transition(
-    operation_id,
-    operation_index,
-    points,
-    events,
-    target,
-    clearance,
-    travel_feed,
-    retract_length,
+    operation_id, operation_index, points, events, target, clearance, travel_feed, retract_length,
 ):
     start = len(points)
     previous = points[-1]
-    for label, point in (("depart", previous), ("travel", target)):
-        position = tuple(
-            coordinate - axis * clearance
-            for coordinate, axis in zip(point.position, point.nozzle_axis, strict=True)
-        )
-        points.append(
-            replace(
-                point,
-                point_id=f"transition-{operation_index:02d}-{label}",
-                operation_id=operation_id,
-                stage_id="operation-transition",
-                position=position,
-                point_type=label,
-                extrusion_role="none",
-                bead_width_mm=None,
-                layer_height_mm=None,
-                material_volume_mm3=0.0,
-                feedrate_mm_min=travel_feed,
-                material_id=None,
-                channel_id=None,
-                issue_ids=(),
-            )
-        )
+    _emit_transition_points(operation_id, operation_index, points, previous, target, clearance, travel_feed)
+    approach_index = len(points) - 1
     for event_index, (kind, sequence_index) in enumerate(
         (
             ("retract", start),
             ("safe_depart", start + 1),
             ("operation_change", start + 1),
-            ("safe_approach", start + 2),
+            ("safe_approach", approach_index),
         ),
         1,
     ):
@@ -216,14 +188,61 @@ def _append_transition(
         events.append(
             ToolpathEvent(
                 f"transition-{operation_index:02d}-{event_index:02d}-{kind}",
-                kind,
-                operation_id,
-                "operation-transition",
-                target.layer_id,
-                target.region_id,
-                context=context,
+                kind, operation_id, "operation-transition", target.layer_id, target.region_id, context=context,
             )
         )
+
+
+def _emit_transition_points(operation_id, operation_index, points, previous, target, clearance, travel_feed):
+    depart_pos = tuple(c - a * clearance for c, a in zip(previous.position, previous.nozzle_axis, strict=True))
+    approach_pos = tuple(c - a * clearance for c, a in zip(target.position, target.nozzle_axis, strict=True))
+    arc_points = _safe_hub_clearance_arc(points, previous, depart_pos, approach_pos, clearance)
+    for label, point, pos in (
+        ("depart", previous, depart_pos),
+        *(("travel", target, mid) for mid in arc_points),
+        ("travel", target, approach_pos),
+    ):
+        pid = (
+            f"transition-{operation_index:02d}-{label}"
+            if pos is depart_pos or pos is approach_pos
+            else f"transition-{operation_index:02d}-arc-{len(points):04d}"
+        )
+        points.append(
+            replace(
+                point, point_id=pid, operation_id=operation_id, stage_id="operation-transition",
+                position=pos, point_type=label, extrusion_role="none", bead_width_mm=None,
+                layer_height_mm=None, material_volume_mm3=0.0, feedrate_mm_min=travel_feed,
+                material_id=None, channel_id=None, issue_ids=(),
+            )
+        )
+
+
+def _safe_hub_clearance_arc(points, previous, depart_pos, approach_pos, clearance) -> tuple:
+    """Subdivide hub-crossing transitions into azimuthal arcs (<= 10 deg steps)."""
+    r0 = math.hypot(depart_pos[0], depart_pos[1])
+    r1 = math.hypot(approach_pos[0], approach_pos[1])
+    if min(r0, r1) <= 1.0e-6:
+        return ()
+    a0 = math.atan2(depart_pos[1], depart_pos[0])
+    a1 = math.atan2(approach_pos[1], approach_pos[0])
+    delta = math.remainder(a1 - a0, math.tau)
+    if abs(delta) <= math.radians(10.0):
+        return ()
+    # Lift above previous/next positions and all previously printed radii on radial stages.
+    is_radial = "radial" in (previous.stage_id or "") or "sphere" in (previous.stage_id or "")
+    if not is_radial:
+        return ()
+    r_max = max(r0, r1, *(math.hypot(p.position[0], p.position[1]) for p in points[-64:]))
+    r_arc = max(r0, r1, r_max + clearance if is_radial else 0.0)
+    steps = max(2, math.ceil(abs(delta) / math.radians(10.0)))
+    return tuple(
+        (
+            r_arc * math.cos(a0 + delta * i / steps),
+            r_arc * math.sin(a0 + delta * i / steps),
+            depart_pos[2] + (approach_pos[2] - depart_pos[2]) * i / steps,
+        )
+        for i in range(1, steps)
+    )
 
 
 __all__ = ["merge_toolpath_sequence", "transform_toolpath"]

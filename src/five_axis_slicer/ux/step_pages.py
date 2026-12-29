@@ -47,6 +47,17 @@ from .setup_initializer import (
     sync_setup_to_all_workbenches,
 )
 from .step2_hardware_page import Step2HardwarePage
+from .step3_placement_viewport import (
+    build_step3_placement_ui,
+    compute_align_rotary_axis_transform,
+    compute_center_xy_transform,
+    compute_drop_to_bed_transform,
+    compute_lay_on_face_transform,
+    matrix_to_offset_and_euler_deg,
+    offset_and_euler_deg_to_matrix,
+    retranslate_step3_placement_ui,
+    transform_bounds_summary,
+)
 
 _SAMPLES: tuple[tuple[str, str, str], ...] = (
     ("扇叶", "Fan Blade", "example/扇叶/风扇扇叶(1).STEP"),
@@ -341,9 +352,7 @@ class Step1ModelPage(QWidget):
 
 
 class Step3CoordinatesPage(QWidget):
-    """Step 3: Clean Coordinate System & Rotary-Table Placement configurator.
-    第 3 步：模型基准原点与转台装夹定位设置（支持一键底面居中或打开 3D 拾取高级视图）。
-    """
+    """Step 3: 6-DOF Coordinate System, Live 3D Build-Plate Placement & Quick Alignment."""
 
     def __init__(
         self,
@@ -357,121 +366,139 @@ class Step3CoordinatesPage(QWidget):
         self._host = host
         self._language = "zh"
         self._on_next_step = on_next_step
-
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(18, 14, 18, 14)
-        outer.setSpacing(18)
-
-        self.card = QGroupBox("3. 坐标系与转台装夹", self)
-        self.card.setMaximumWidth(560)
-        lay = QVBoxLayout(self.card)
-
-        preset_row = QHBoxLayout()
-        self.b_world = QPushButton("设为 CAD 原始原点 (0, 0, 0)（默认推荐）", self.card)
-        self.b_world.setToolTip("保持 CAD 建模时的回转轴与底面基准，适合风扇、叶轮、弯管等已对中模型。")
-        self.b_world.clicked.connect(lambda: self._set_origin((0.0, 0.0, 0.0)))
-        self.b_center = QPushButton("移至包围盒底面中心", self.card)
-        self.b_center.setToolTip("仅用于远离原点的对称块体；三叶扇/弯管等非对称件请勿使用，以免偏离回转中心。")
-        self.b_center.clicked.connect(self._preset_bottom_center)
-        preset_row.addWidget(self.b_world)
-        preset_row.addWidget(self.b_center)
-        lay.addLayout(preset_row)
-
-        form = QFormLayout()
-        self.ox, self.oy, self.oz = _dspin(-999, 999, 1.0, 0.0), _dspin(-999, 999, 1.0, 0.0), _dspin(-999, 999, 1.0, 0.0)
-        self.dx, self.dy, self.dz = _dspin(-500, 500, 1.0, 0.0), _dspin(-500, 500, 1.0, 0.0), _dspin(-500, 500, 1.0, 0.0)
-        self.rz = _dspin(-360, 360, 5.0, 0.0)
-        self._lbl_origin = QLabel("模型基准原点 X/Y/Z (mm):", self.card)
-        self._lbl_offset = QLabel("转台装夹偏置 ΔX/ΔY/ΔZ (mm):", self.card)
-        self._lbl_rz = QLabel("转台绕 Z 旋转角 Rz (°):", self.card)
-        self._lbl_status = QLabel("坐标校验状态:", self.card)
-        form.addRow(self._lbl_origin, _triple_row(self.ox, self.oy, self.oz))
-        form.addRow(self._lbl_offset, _triple_row(self.dx, self.dy, self.dz))
-        form.addRow(self._lbl_rz, self.rz)
-        self.status_label = QLabel("", self.card)
-        form.addRow(self._lbl_status, self.status_label)
-        lay.addLayout(form)
-
-        self.adv_btn = QPushButton("高级：在 3D 视图中拾取面/边定义坐标轴与查看机床装夹...", self.card)
-        self.adv_btn.clicked.connect(on_open_advanced_3d_cs)
-        lay.addWidget(self.adv_btn)
-
-        self.apply_next_btn = QPushButton("应用坐标并下一步：4. 切片与打印参数 →", self.card)
-        self.apply_next_btn.setObjectName("primaryButton")
-        self.apply_next_btn.setMinimumHeight(36)
-        self.apply_next_btn.clicked.connect(self._apply_and_next)
-        lay.addWidget(self.apply_next_btn)
-
-        outer.addWidget(self.card, 1)
-        outer.addStretch(1)
+        self._syncing = False
+        build_step3_placement_ui(self, on_open_advanced_3d_cs, self._apply_and_next)
+        self.b_world.clicked.connect(self._reset_cad_origin)
+        self.b_center.clicked.connect(self._preset_center_xy)
+        self.drop_bed_btn.clicked.connect(self._drop_to_bed)
+        self.lay_face_btn.clicked.connect(lambda: self.placement_viewport.set_pick_mode("lay_on_face"))
+        self.align_axis_btn.clicked.connect(lambda: self.placement_viewport.set_pick_mode("align_axis"))
+        self.placement_viewport.facePicked.connect(self._on_lay_face_picked)
+        self.placement_viewport.axisPicked.connect(self._on_align_axis_picked)
+        for sp in (self.ox, self.oy, self.oz, self.dx, self.dy, self.dz, self.rx, self.ry, self.rz):
+            sp.valueChanged.connect(self._update_viewport_scene)
 
     def set_language(self, language: str) -> None:
         from ..i18n_catalog import base_ui_language
 
         self._language = base_ui_language(language)
-        is_en = self._language == "en"
-        self.card.setTitle("3. Coordinate System && Placement" if is_en else "3. 坐标系与转台装夹")
-        self.b_world.setText(
-            "Use CAD Origin (0, 0, 0) (Recommended)" if is_en else "设为 CAD 原始原点 (0, 0, 0)（默认推荐）"
-        )
-        self.b_world.setToolTip(
-            "Keep the CAD rotary axis and base datum; ideal for centered fans, impellers, and tubes."
-            if is_en
-            else "保持 CAD 建模时的回转轴与底面基准，适合风扇、叶轮、弯管等已对中模型。"
-        )
-        self.b_center.setText("Move to BBox Bottom Center" if is_en else "移至包围盒底面中心")
-        self.b_center.setToolTip(
-            "Use only for off-origin symmetric blocks; avoid for asymmetric fans/tubes."
-            if is_en
-            else "仅用于远离原点的对称块体；三叶扇/弯管等非对称件请勿使用，以免偏离回转中心。"
-        )
-        self._lbl_origin.setText("Model Datum Origin X/Y/Z (mm):" if is_en else "模型基准原点 X/Y/Z (mm):")
-        self._lbl_offset.setText("Table Placement Offset ΔX/ΔY/ΔZ (mm):" if is_en else "转台装夹偏置 ΔX/ΔY/ΔZ (mm):")
-        self._lbl_rz.setText("Table Rotation Rz (°):" if is_en else "转台绕 Z 旋转角 Rz (°):")
-        self._lbl_status.setText("Validation Status:" if is_en else "坐标校验状态:")
-        self.adv_btn.setText(
-            "Advanced: Pick Faces/Edges in 3D View && Inspect Machine Placement..."
-            if is_en
-            else "高级：在 3D 视图中拾取面/边定义坐标轴与查看机床装夹..."
-        )
-        self.apply_next_btn.setText(
-            "Apply Coordinates && Next: 4. Slice && Parameters →" if is_en else "应用坐标并下一步：4. 切片与打印参数 →"
-        )
+        retranslate_step3_placement_ui(self, self._language == "en")
         self.refresh_from_host()
 
+    def _current_tf_matrix(self) -> Any:
+        return offset_and_euler_deg_to_matrix(
+            (self.dx.value() - self.ox.value(), self.dy.value() - self.oy.value(), self.dz.value() - self.oz.value()),
+            (self.rx.value(), self.ry.value(), self.rz.value()),
+        )
+
+    def _apply_tf_matrix(self, mat: Any) -> None:
+        off, rot = matrix_to_offset_and_euler_deg(mat)
+        self._syncing = True
+        try:
+            self.dx.setValue(off[0] + self.ox.value())
+            self.dy.setValue(off[1] + self.oy.value())
+            self.dz.setValue(off[2] + self.oz.value())
+            self.rx.setValue(rot[0])
+            self.ry.setValue(rot[1])
+            self.rz.setValue(rot[2])
+        finally:
+            self._syncing = False
+        self._update_viewport_scene()
+
+    def _update_viewport_scene(self) -> None:
+        if self._syncing:
+            return
+        model = getattr(self._host, "model", None)
+        ctrl = getattr(getattr(self._host, "tube_page", None), "controller", None)
+        machine = None
+        if ctrl is not None and hasattr(ctrl, "machine_profile"):
+            try:
+                machine = ctrl.machine_profile()
+            except ValueError:
+                machine = None
+        self.placement_viewport.set_scene(
+            model=model, machine_profile=machine, transform=self._current_tf_matrix()
+        )
+
     def refresh_from_host(self) -> None:
+        import math
+
         is_en = self._language == "en"
         model = getattr(self._host, "model", None)
         ctrl = self._host.tube_page.controller
-        mcs = ctrl.setup.model_coordinate_system
-        if mcs is not None and mcs.origin_reference is not None:
-            pt = mcs.origin_reference.point_in_source_mm
-            self._set_origin((pt[0], pt[1], pt[2]))
-        elif model is not None:
-            self._set_origin((0.0, 0.0, 0.0))
-        adj = ctrl.setup.placement_adjustment
-        self.dx.setValue(adj.translation_mm[0])
-        self.dy.setValue(adj.translation_mm[1])
-        self.dz.setValue(adj.translation_mm[2])
+        self._syncing = True
+        try:
+            mcs = ctrl.setup.model_coordinate_system
+            if mcs is not None and mcs.origin_reference is not None:
+                self._set_origin(tuple(mcs.origin_reference.point_in_source_mm))
+            elif model is not None:
+                self._set_origin((0.0, 0.0, 0.0))
+            adj = ctrl.setup.placement_adjustment
+            self.dx.setValue(adj.translation_mm[0])
+            self.dy.setValue(adj.translation_mm[1])
+            self.dz.setValue(adj.translation_mm[2])
+            ex, ey, ez = (math.degrees(v) for v in adj.euler_xyz_rad)
+            self.rx.setValue(ex)
+            self.ry.setValue(ey)
+            self.rz.setValue(ez)
+        finally:
+            self._syncing = False
+        self._update_viewport_scene()
         _, _, cs_ok = real_setup_flags(self._host)
         self.status_label.setText(
-            (
-                "✓ Model CS, Build CS, and rotary placement are valid"
-                if cs_ok
-                else "✕ Coordinate system not applied yet (import a model and click Apply below)"
-            )
+            ("✓ Model CS, Build CS, and placement are valid" if cs_ok else "✕ Coordinate system pending apply")
             if is_en
-            else (
-                "✓ 模型坐标系、构建坐标系与转台装夹全部有效"
-                if cs_ok
-                else "✕ 尚未应用坐标系（请先导入模型并点击下方应用）"
-            )
+            else ("✓ 模型坐标系、构建坐标系与转台装夹全部有效" if cs_ok else "✕ 尚未应用坐标系（请先导入模型并点击下方应用）")
         )
+
+    def _reset_cad_origin(self) -> None:
+        self._syncing = True
+        try:
+            self._set_origin((0.0, 0.0, 0.0))
+            for spin in (self.dx, self.dy, self.dz, self.rx, self.ry, self.rz):
+                spin.setValue(0.0)
+        finally:
+            self._syncing = False
+        self._update_viewport_scene()
+
+    def _drop_to_bed(self) -> None:
+        model = getattr(self._host, "model", None)
+        if model is None:
+            return
+        mat = self._current_tf_matrix()
+        bounds = transform_bounds_summary(model, mat)
+        if bounds is not None:
+            self._apply_tf_matrix(compute_drop_to_bed_transform(bounds[4], mat))
+
+    def _preset_center_xy(self) -> None:
+        model = getattr(self._host, "model", None)
+        if model is None:
+            return
+        mat = self._current_tf_matrix()
+        bounds = transform_bounds_summary(model, mat)
+        if bounds is not None:
+            self._apply_tf_matrix(compute_center_xy_transform(bounds[:4], mat))
 
     def _preset_bottom_center(self) -> None:
         model = getattr(self._host, "model", None)
         if model is not None:
             self._set_origin(model_bottom_center(model))
+            self._update_viewport_scene()
+
+    def _nudge_rotation(self, axis: str, delta_deg: float) -> None:
+        target = {"Rx": self.rx, "Ry": self.ry, "Rz": self.rz}[axis]
+        nxt = target.value() + delta_deg
+        while nxt > 180.0:
+            nxt -= 360.0
+        while nxt < -180.0:
+            nxt += 360.0
+        target.setValue(nxt)
+
+    def _on_lay_face_picked(self, _fid: str, normal: Any, centroid: Any) -> None:
+        self._apply_tf_matrix(compute_lay_on_face_transform(normal, centroid, self._current_tf_matrix()))
+
+    def _on_align_axis_picked(self, _fid: str, origin: Any, axis_dir: Any) -> None:
+        self._apply_tf_matrix(compute_align_rotary_axis_transform(origin, axis_dir, self._current_tf_matrix()))
 
     def _set_origin(self, pt: tuple[float, float, float]) -> None:
         self.ox.setValue(pt[0])
@@ -491,7 +518,7 @@ class Step3CoordinatesPage(QWidget):
             self._host.tube_page.controller,
             origin_xyz=(self.ox.value(), self.oy.value(), self.oz.value()),
             offset_xyz=(self.dx.value(), self.dy.value(), self.dz.value()),
-            rot_deg_xyz=(0.0, 0.0, self.rz.value()),
+            rot_deg_xyz=(self.rx.value(), self.ry.value(), self.rz.value()),
         )
         self._host.tube_page.refresh()
         sync_setup_to_all_workbenches(self._host)

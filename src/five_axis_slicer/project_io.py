@@ -64,6 +64,9 @@ class ProjectLoaded:
     migrated_from_v1: bool
     payload: dict[str, Any]
     gcode_preview: GCodePreview | None = None
+    hardware_output_config: dict[str, Any] | None = None
+    filament_extra_spec: dict[str, Any] | None = None
+    craft_settings: dict[str, Any] | None = None
 
     @property
     def setup(self) -> Any | None:
@@ -93,6 +96,9 @@ class ProjectSaveDocument:
     operations: tuple[Any, ...]
     resources: Any
     original_source_path: Path | None
+    hardware_output_config: Any | None = None
+    filament_extra_spec: Any | None = None
+    craft_settings: Any | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +132,9 @@ def save_project(
     operations: Iterable[Any] | Any | None = None,
     resources: Any | None = None,
     original_source_path: str | Path | None = None,
+    hardware_output_config: Any | None = None,
+    filament_extra_spec: Any | None = None,
+    craft_settings: Any | None = None,
 ) -> Path:
     """Save a schema-v2 project while retaining the original positional API.
 
@@ -151,6 +160,9 @@ def save_project(
         operations=_collection_values(operations),
         resources={} if resources is None else resources,
         original_source_path=(None if original_source_path is None else Path(original_source_path)),
+        hardware_output_config=hardware_output_config,
+        filament_extra_spec=filament_extra_spec,
+        craft_settings=craft_settings,
     )
     return _save_project_document(document)
 
@@ -352,6 +364,21 @@ def _build_project_manifest(
             document.result_preview_state,
             path="result_preview",
         )
+    if document.hardware_output_config is not None:
+        payload["hardware_output_config"] = _json_value(
+            document.hardware_output_config,
+            path="hardware_output_config",
+        )
+    if document.filament_extra_spec:
+        payload["filament_extra_spec"] = _json_value(
+            document.filament_extra_spec,
+            path="filament_extra_spec",
+        )
+    if document.craft_settings:
+        payload["craft_settings"] = _json_value(
+            document.craft_settings,
+            path="craft_settings",
+        )
     return payload
 
 
@@ -411,21 +438,33 @@ def load_project(
         cancel_check=cancel_check,
     )
 
-    loaded = ProjectLoaded(
-        project_directory=manifest.project_directory,
-        project_json=manifest.project_json,
-        model=model,
-        selection=domain.selection,
-        workbench=domain.workbench,
-        setups=domain.setups,
-        operations=domain.operations,
-        resources=domain.resources,
-        migrated_from_v1=manifest.migrated_from_v1,
-        payload=manifest.payload,
-        gcode_preview=gcode_preview,
-    )
+    loaded = _build_loaded_project(manifest, model, domain, gcode_preview)
     _report_load_progress(progress_callback, "project_ready", 1.0)
     return loaded
+
+
+def _build_loaded_project(
+    manifest: _ProjectManifest,
+    model: CadModel | None,
+    domain: _ProjectDomainState,
+    gcode_preview: GCodePreview | None,
+) -> ProjectLoaded:
+    return ProjectLoaded(
+        manifest.project_directory,
+        manifest.project_json,
+        model,
+        domain.selection,
+        domain.workbench,
+        domain.setups,
+        domain.operations,
+        domain.resources,
+        manifest.migrated_from_v1,
+        manifest.payload,
+        gcode_preview,
+        _optional_json_object(manifest.payload.get("hardware_output_config")),
+        _optional_json_object(manifest.payload.get("filament_extra_spec")),
+        _optional_json_object(manifest.payload.get("craft_settings")),
+    )
 
 
 def _load_project_manifest(
@@ -591,6 +630,12 @@ def _json_mapping(value: Mapping[Any, Any], path: str) -> dict[str, Any]:
 
 def _json_clone(value: Any) -> Any:
     return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+
+def _optional_json_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, Mapping):
+        return _json_clone(value)
+    return None
 
 
 def _read_existing_for_save(output: Path) -> dict[str, Any] | None:

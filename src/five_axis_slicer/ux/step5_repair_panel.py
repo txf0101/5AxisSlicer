@@ -69,6 +69,7 @@ class SimLimitRepairCard(QFrame):
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         self._locale, self._has_repaired = "en", False
         self._diag: RotaryLimitDiagnosis | None = None
+        self._last_repair_badge = ""
         self._on_apply, self._on_restore = on_apply_repair, on_restore
 
         lay = QVBoxLayout(self)
@@ -135,13 +136,13 @@ class SimLimitRepairCard(QFrame):
         loc = self._locale
         d = self._diag
         if self._has_repaired and (d is None or (d.c_exceed_count == 0 and d.tilt_exceed_count == 0)):
-            self.diag_label.setText(
-                tr_text(
-                    "Repair applied and re-verified. Export uses the repaired G-code.",
-                    loc,
-                    "已应用修复并重新核验；导出将使用修复后的 G-code。",
-                )
+            base_msg = tr_text(
+                "Repair applied and re-verified. Export uses the repaired G-code.",
+                loc,
+                "已应用修复并重新核验；导出将使用修复后的 G-code。",
             )
+            badge = getattr(self, "_last_repair_badge", "")
+            self.diag_label.setText(f"{badge}\n{base_msg}" if badge else base_msg)
             return
         if d is None:
             return
@@ -503,7 +504,9 @@ def execute_page_repair(page: Any, kind: str) -> None:
             outcome = apply_c_zero_shift(preview, src_text, d.recommended_c_shift_deg)
         elif kind == "c_unwind" and d.c_limits_deg is not None and d.unwind_feasible:
             outcome = apply_safe_c_unwind(
-                preview, src_text, d.c_limits_deg, lift_mm=lift_mm, retract_mm=retract_mm
+                preview, src_text, d.c_limits_deg,
+                lift_mm=lift_mm, retract_mm=retract_mm,
+                machine_profile=mach, architecture=arch, hardware_config=hw,
             )
         elif kind == "tilt_clamp" and d.can_clamp_tilt:
             arm = float(getattr(hw, "head_pivot_arm_mm", 42.0)) if hw is not None else 42.0
@@ -513,6 +516,12 @@ def execute_page_repair(page: Any, kind: str) -> None:
             )
         else:
             return preview, None, False
+        from .viewport_ux_helpers import format_repair_outcome_badge
+
+        if hasattr(page, "repair_card"):
+            page.repair_card._last_repair_badge = format_repair_outcome_badge(
+                outcome, getattr(page, "_language", "zh")
+            )
         return outcome.preview, outcome.gcode_text, True
 
     run_step5_repair_async(page, _work)

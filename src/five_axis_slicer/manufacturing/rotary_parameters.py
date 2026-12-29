@@ -78,7 +78,7 @@ class RotaryFrame:
 
 @dataclass(frozen=True, slots=True)
 class RotaryProfile:
-    """Cylinder or linearly varying cone profile along the rotary axis."""
+    """Cylinder, cone, or general 1D meridional profile r_mandrel(s) along the rotary axis."""
 
     axial_start_mm: float = 0.0
     axial_end_mm: float = 10.0
@@ -86,6 +86,7 @@ class RotaryProfile:
     radius_end_mm: float = 10.0
     contour_references: tuple[GeometryReference, ...] = ()
     surface_references: tuple[GeometryReference, ...] = ()
+    meridional_samples: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("axial_start_mm", "axial_end_mm", "radius_start_mm", "radius_end_mm"):
@@ -100,14 +101,32 @@ class RotaryProfile:
             raise ValueError("contour_references must identify edges")
         if any(item.geometry_type != "face" for item in surfaces):
             raise ValueError("surface_references must identify faces")
+        samples = tuple((_finite(s, "axial_mm"), _finite(r, "radius_mm")) for s, r in self.meridional_samples)
+        if samples:
+            if len(samples) < 2 or any(r <= 0.0 for _, r in samples):
+                raise ValueError("rotary.radius_invalid")
+            samples = tuple(sorted(samples, key=lambda pair: pair[0]))
         object.__setattr__(self, "contour_references", contours)
         object.__setattr__(self, "surface_references", surfaces)
+        object.__setattr__(self, "meridional_samples", samples)
 
     @property
     def is_conical(self) -> bool:
-        return abs(self.radius_end_mm - self.radius_start_mm) > 1.0e-12
+        return bool(self.meridional_samples) or abs(self.radius_end_mm - self.radius_start_mm) > 1.0e-12
 
     def radius_at(self, axial_mm: float) -> float:
+        if self.meridional_samples:
+            pts = self.meridional_samples
+            if axial_mm <= pts[0][0]:
+                return pts[0][1]
+            if axial_mm >= pts[-1][0]:
+                return pts[-1][1]
+            for (s0, r0), (s1, r1) in zip(pts, pts[1:], strict=False):
+                if s0 <= axial_mm <= s1:
+                    span = s1 - s0
+                    t = 0.0 if span <= 1.0e-12 else (axial_mm - s0) / span
+                    return r0 + t * (r1 - r0)
+            return pts[-1][1]
         fraction = (axial_mm - self.axial_start_mm) / (
             self.axial_end_mm - self.axial_start_mm
         )
@@ -115,8 +134,22 @@ class RotaryProfile:
             self.radius_end_mm - self.radius_start_mm
         )
 
+    def slope_at(self, axial_mm: float) -> float:
+        """Return dr/ds at *axial_mm*."""
+        if not self.meridional_samples:
+            return (self.radius_end_mm - self.radius_start_mm) / (
+                self.axial_end_mm - self.axial_start_mm
+            )
+        pts = self.meridional_samples
+        for (s0, r0), (s1, r1) in zip(pts, pts[1:], strict=False):
+            if axial_mm <= s1 and s1 - s0 > 1.0e-12:
+                return (r1 - r0) / (s1 - s0)
+        s0, r0 = pts[-2]
+        s1, r1 = pts[-1]
+        return 0.0 if s1 - s0 <= 1.0e-12 else (r1 - r0) / (s1 - s0)
+
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "axial_start_mm": self.axial_start_mm,
             "axial_end_mm": self.axial_end_mm,
             "radius_start_mm": self.radius_start_mm,
@@ -124,9 +157,14 @@ class RotaryProfile:
             "contour_references": [item.to_json() for item in self.contour_references],
             "surface_references": [item.to_json() for item in self.surface_references],
         }
+        if self.meridional_samples:
+            payload["meridional_samples"] = [[s, r] for s, r in self.meridional_samples]
+        return payload
 
     @classmethod
     def from_json(cls, payload: Mapping[str, Any]) -> "RotaryProfile":
+        raw_samples = payload.get("meridional_samples", ())
+        samples = tuple((float(pair[0]), float(pair[1])) for pair in raw_samples)
         return cls(
             payload.get("axial_start_mm", 0.0),
             payload.get("axial_end_mm", 10.0),
@@ -134,6 +172,7 @@ class RotaryProfile:
             payload.get("radius_end_mm", 10.0),
             tuple(GeometryReference.from_json(item) for item in payload.get("contour_references", ())),
             tuple(GeometryReference.from_json(item) for item in payload.get("surface_references", ())),
+            samples,
         )
 
 
@@ -260,6 +299,7 @@ class RotaryProcessParameters:
     wall_thickness_mm: float = 0.6
     thin_wall_width_policy: str = "error"
     connection_clearance_mm: float = 1.0
+    nozzle_lead_tilt_deg: float = 0.0
 
     def __post_init__(self) -> None:
         positive = (
@@ -298,9 +338,16 @@ class RotaryProcessParameters:
         if policy not in {"error", "reduce"}:
             raise ValueError("rotary.thin_wall_width_policy_invalid")
         object.__setattr__(self, "thin_wall_width_policy", policy)
+        tilt = _finite(self.nozzle_lead_tilt_deg, "nozzle_lead_tilt_deg")
+        if abs(tilt) >= 90.0:
+            raise ValueError("rotary.nozzle_lead_tilt_deg_invalid")
+        object.__setattr__(self, "nozzle_lead_tilt_deg", tilt)
 
     def to_json(self) -> dict[str, float | int | str]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        payload = {name: getattr(self, name) for name in self.__dataclass_fields__}
+        if payload.get("nozzle_lead_tilt_deg", 0.0) == 0.0:
+            payload.pop("nozzle_lead_tilt_deg", None)
+        return payload
 
     @classmethod
     def from_json(cls, payload: Mapping[str, Any]) -> "RotaryProcessParameters":

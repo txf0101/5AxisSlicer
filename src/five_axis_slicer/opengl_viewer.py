@@ -58,7 +58,6 @@ try:  # pragma: no cover - import availability is environment dependent.
         glDeleteFramebuffers,
         glDeleteRenderbuffers,
         glDeleteTextures,
-        glDisable,
         glDrawArrays,
         glDrawElements,
         glEnable,
@@ -939,6 +938,9 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         self.refresh_path_preview()
 
     def _configure_display(self) -> None:
+        from .ux.viewport_ux_helpers import init_viewer_ux_state
+
+        init_viewer_ux_state(self)
         surface_format = self.format()
         surface_format.setSamples(4)
         self.setFormat(surface_format)
@@ -1058,14 +1060,23 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         if endpoints is not None:
             self._refresh_endpoint_buffers(*endpoints)
 
+    def set_ghost_reference_visible(self, enabled: bool, alpha: float = 0.22) -> None:
+        from .ux.viewport_ux_helpers import set_ghost_reference_visible
+
+        set_ghost_reference_visible(self, enabled, alpha=alpha)
+
     def _view_left_click(self, pos: QPoint) -> None:
         hit = self._pick(pos)
         if hit is not None:
             self._apply_pick(hit)
             return
-        self.clear_selection()
-        if self.selection_callback is not None:
-            self.selection_callback(None, None)
+        from .ux.viewport_ux_helpers import handle_empty_viewer_click
+
+        handle_empty_viewer_click(self)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._hover_controller.handle_move(event.pos())
+        super().mouseMoveEvent(event)
 
     def _view_interaction_started(self) -> None:
         if self.gcode_preview is None:
@@ -1307,7 +1318,9 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
                     # 适当降低未选中实体的不透明度，让高亮实体一眼可辨。
                     color = (*body.color, 0.58)
                 else:
-                    color = (*body.color, 0.92)
+                    from .ux.viewport_ux_helpers import ghost_body_color
+
+                    color = ghost_body_color(self, body.color)
                 vertices.extend(map(tuple, triangles))
                 colors.extend([color] * len(triangles))
         self._set_buffer("model", vertices, colors, GL_TRIANGLES)
@@ -1449,8 +1462,9 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         if entity is not None:
             if entity[0] == kind and self._entity_allowed(entity[1]):
                 return PickHit(kind, entity[1], self._hit_position_source(kind, entity[1], pos))
-            return None
-        return self._pick_by_projection(pos, kind)
+            return _picking.pick_with_tube_port_fallback(self, pos, kind)
+        hit = self._pick_by_projection(pos, kind)
+        return hit if hit is not None else _picking.pick_with_tube_port_fallback(self, pos, kind)
 
     def _pick_edge(self, pos: QPoint) -> str | None:
         picked = self._pick_edge_by_color_id(pos)
@@ -1469,91 +1483,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
         return entity[1]
 
     def _pick_entity_by_color_id(self, pos: QPoint, kind: str) -> tuple[str, str] | None:
-        buffer_key = f"{kind}_pick"
-        buffer = self._buffers.get(buffer_key)
-        if (
-            self._program == 0
-            or buffer is None
-            or buffer.count == 0
-            or self.width() <= 0
-            or self.height() <= 0
-        ):
-            return None
-        framebuffer = texture = depth = 0
-        previous_framebuffer = 0
-        context_ready = False
-        try:
-            self.makeCurrent()
-            context_ready = True
-            width = max(1, int(self.width()))
-            height = max(1, int(self.height()))
-            previous_framebuffer = int(glGetIntegerv(GL_FRAMEBUFFER_BINDING))
-
-            framebuffer = int(glGenFramebuffers(1))
-            texture = int(glGenTextures(1))
-            depth = int(glGenRenderbuffers(1))
-
-            glBindTexture(GL_TEXTURE_2D, texture)
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA,
-                width,
-                height,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                None,
-            )
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-
-            glBindRenderbuffer(GL_RENDERBUFFER, depth)
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height)
-
-            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer)
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0)
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth)
-            if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
-                return None
-
-            glViewport(0, 0, width, height)
-            glDisable(GL_BLEND)
-            glClearColor(0.0, 0.0, 0.0, 0.0)
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-            glUseProgram(self._program)
-            mvp = self._projection_matrix() @ self._view_matrix() @ self._model_transform
-            self._set_shader_mvp(mvp)
-            if kind in {"edge", "vertex"}:
-                self._draw_buffer("body_pick", line_width=1.0)
-            line_width = 11.0 if kind == "vertex" else 9.0
-            self._draw_buffer(buffer_key, line_width=line_width, depth_bias=0.0008)
-            read_y = max(0, min(height - 1, height - int(pos.y()) - 1))
-            read_x = max(0, min(width - 1, int(pos.x())))
-            pixel = glReadPixels(read_x, read_y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE)
-            values = np.frombuffer(pixel, dtype=np.uint8)
-            if values.size < 3:
-                return None
-            pick_id = int(values[0]) | (int(values[1]) << 8) | (int(values[2]) << 16)
-            return self._pick_id_to_entity.get(pick_id)
-        except Exception:
-            return None
-        finally:
-            if context_ready:
-                if previous_framebuffer:
-                    glBindFramebuffer(GL_FRAMEBUFFER, previous_framebuffer)
-                else:
-                    glBindFramebuffer(GL_FRAMEBUFFER, 0)
-                glViewport(0, 0, max(1, int(self.width())), max(1, int(self.height())))
-                glClearColor(*BG_COLOR)
-                glEnable(GL_BLEND)
-                if depth:
-                    glDeleteRenderbuffers(1, [depth])
-                if texture:
-                    glDeleteTextures(1, [texture])
-                if framebuffer:
-                    glDeleteFramebuffers(1, [framebuffer])
-                self.doneCurrent()
+        return _picking.pick_entity_from_fbo(self, pos, kind)
 
     def _pick_by_projection(self, pos: QPoint, kind: str) -> PickHit | None:
         if kind == "edge":
@@ -1855,6 +1785,7 @@ class OpenGLModelViewer(BambuNavigationMixin, QOpenGLWidget):
 
     def close(self) -> bool:  # noqa: D102 - Qt API
         self.makeCurrent()
+        self._picking_fbo.release()
         self._prusa.release_gl()
         for buffer in self._buffers.values():
             if getattr(buffer, "vbo", 0):

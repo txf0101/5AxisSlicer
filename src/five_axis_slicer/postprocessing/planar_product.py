@@ -46,7 +46,6 @@ from ..validation.planar_qualification import (
     operation_geometry_issues as _independent_geometry_issues,
 )
 from .indexed_tube import GCodeReadbackReport, postprocess_indexed_gcode, readback_indexed_gcode
-from .planar_support_product import build_planar_support_geometry
 
 PLANAR_PRODUCT_STATE_SCHEMA_VERSION = 1
 PLANAR_REGION_ALGORITHM_VERSION = "planar-region-product-v4"
@@ -391,20 +390,10 @@ def _operation_toolpath(operation, layers, cancelled):
         passes = thin_wall_pass_count(parameters.wall_thickness_mm, thin)
         for layer in layers:
             for region in layer.regions:
-                # A region boundary is the material edge, so the first bead
-                # centre is half a bead inside it.  Further passes are one
-                # bead apart.  The OCCT region offset also handles holes and
-                # split islands without placing symmetric passes outside the
-                # selected solid.
                 result = inward_offsets_for_regions(
-                    (region,),
-                    parameters.bead_width_mm,
-                    passes,
-                    initial_offset_mm=parameters.bead_width_mm / 2.0,
+                    (region,), parameters.bead_width_mm, passes, initial_offset_mm=parameters.bead_width_mm / 2.0
                 )[0][1]
-                paths.extend(
-                    (layer, region.region_id, contour, "thin_wall") for contour in result.contours
-                )
+                paths.extend((layer, region.region_id, contour, "thin_wall") for contour in result.contours)
                 diagnostics.extend(item.code for item in result.diagnostics)
         return _paths_toolpath(operation, paths), tuple(diagnostics), layers
     if operation.operation_type == "planar_spiral":
@@ -420,7 +409,9 @@ def _operation_toolpath(operation, layers, cancelled):
         )
         return spiral, (), layers
     if operation.operation_type == "planar_support":
-        return build_planar_support_geometry(operation, layers, cancelled=cancelled)
+        from .infill_bridge import build_support_geometry_with_placement
+
+        return build_support_geometry_with_placement(operation, layers, cancelled=cancelled)
     raise ValueError(f"unsupported Planar path operation: {operation.operation_type}")
 
 
@@ -644,16 +635,15 @@ def _postprocess_path(
             readback,
         )
     gcode = postprocess_indexed_gcode(
-        toolpath,
-        trajectory,
-        machine,
-        nozzle,
-        header=f"5AxisSclicer {marker} {operation.name}",
-        marker_tag=marker,
+        toolpath, trajectory, machine, nozzle, header=f"5AxisSclicer {marker} {operation.name}", marker_tag=marker
     )
+    from .infill_bridge import unwrap_planar_process_gcode, wrap_planar_process_gcode
+
+    wrapped = wrap_planar_process_gcode(gcode, toolpath, operation.parameters)
     readback = readback_indexed_gcode(
-        gcode, toolpath, trajectory, machine, nozzle, marker_tag=marker
+        unwrap_planar_process_gcode(wrapped, operation.parameters), toolpath, trajectory, machine, nozzle, marker_tag=marker
     )
+    gcode = wrapped
     if not readback.passed:
         manifest = replace(
             manifest,
@@ -674,7 +664,7 @@ def _postprocess_path(
 
 
 def _zigzag_geometry(model, operation, transform, cancelled):
-    from .infill_bridge import try_build_planar_feature_toolpath
+    from .infill_bridge import apply_planar_process_toolpath, try_build_planar_feature_toolpath
 
     parameters, body = operation.parameters, operation.geometry.body
     assert body is not None
@@ -684,14 +674,16 @@ def _zigzag_geometry(model, operation, transform, cancelled):
         last_layer_z_mm=parameters.last_layer_z_mm, T_model_from_build=transform, cancelled=cancelled,
     )
     _checkpoint(cancelled)
-    toolpath = try_build_planar_feature_toolpath(operation, layers) or generate_zigzag_toolpath(
+    raw_tp = try_build_planar_feature_toolpath(operation, layers) or generate_zigzag_toolpath(
         operation.operation_id, layers,
         ZigzagParameters(
             parameters.line_spacing_mm, parameters.bead_width_mm, parameters.layer_height_mm,
             parameters.feedrate_mm_min, parameters.travel_feedrate_mm_min, parameters.retract_length_mm,
+            z_hop_mm=parameters.z_hop_mm, seam_position=parameters.seam_position,
+            wipe_distance_mm=parameters.wipe_distance_mm if parameters.wipe_on_retract else 0.0,
         ),
     )
-    return layers, toolpath
+    return layers, apply_planar_process_toolpath(raw_tp, parameters)
 
 
 def _zigzag_manifest(model, operation, machine, source_path, toolpath, validation):
@@ -728,16 +720,15 @@ def _postprocess_zigzag(
             readback,
         )
     gcode = postprocess_indexed_gcode(
-        toolpath,
-        trajectory,
-        machine,
-        nozzle,
-        header="5AxisSclicer P02 Planar Zigzag",
-        marker_tag="P02",
+        toolpath, trajectory, machine, nozzle, header="5AxisSclicer P02 Planar Zigzag", marker_tag="P02"
     )
+    from .infill_bridge import unwrap_planar_process_gcode, wrap_planar_process_gcode
+
+    wrapped = wrap_planar_process_gcode(gcode, toolpath, operation.parameters)
     readback = readback_indexed_gcode(
-        gcode, toolpath, trajectory, machine, nozzle, marker_tag="P02"
+        unwrap_planar_process_gcode(wrapped, operation.parameters), toolpath, trajectory, machine, nozzle, marker_tag="P02"
     )
+    gcode = wrapped
     if not readback.passed:
         manifest = replace(
             manifest,

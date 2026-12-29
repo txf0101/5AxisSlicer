@@ -310,6 +310,8 @@ class MachineOverlayRenderer:
         self._nozzle_xf = np.eye(4, dtype=np.float32)
         self._gantry_xf = np.eye(4, dtype=np.float32)
         self._robot_geom: Any = None
+        self._prev_robot_joints: dict[str, float] | None = None
+        self._machine_profile: Any | None = None
         self._alert_rgb = np.array([0.85, 0.18, 0.13], dtype=np.float32)
         self._rebuild_geometry(None)
 
@@ -328,9 +330,24 @@ class MachineOverlayRenderer:
         xf = self._nozzle_xf if self.architecture == "robotic_arm_6axis" else self._head_xf
         return (float(xf[0, 3]), float(xf[1, 3]), float(xf[2, 3]))
 
+    def _robot_scene_box(self) -> tuple[float, float, float, float, float, float]:
+        from .kinematics.robot_arm import extract_robot_geometry
+
+        geom = self._robot_geom or extract_robot_geometry(self._machine_profile)
+        reach = abs(geom.a1_mm) + geom.l2_mm + geom.d4_mm + geom.flange_len_mm + self._layout.noz_top
+        bx, by, bz = float(geom.base_x_mm), float(geom.base_y_mm), float(geom.base_z_mm)
+        bed_r = float(self._layout.chuck_r)
+        min_x = min(bx - 175.0, -bed_r - 60.0)
+        max_x = max(bed_r + 80.0, 220.0, bx + reach * 0.85)
+        half_y = max(bed_r * 1.25, 210.0, abs(by) + 180.0)
+        min_z = -154.0
+        max_z = max(bz + geom.l2_mm + 0.35 * geom.d4_mm, self._part_h + 120.0)
+        return min_x, max_x, by - half_y, by + half_y, min_z, max_z
+
     def scene_focus_center(self) -> tuple[float, float, float]:
         if self.architecture == "robotic_arm_6axis":
-            return (-160.0, 0.0, 210.0)
+            x0, x1, y0, y1, z0, z1 = self._robot_scene_box()
+            return (0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1))
         lay = self._layout
         return (0.0, 0.0, 0.5 * (lay.stage_top_z + lay.top_z))
 
@@ -339,7 +356,8 @@ class MachineOverlayRenderer:
         if not self.enabled:
             return 0.0
         if self.architecture == "robotic_arm_6axis":
-            return 520.0
+            x0, x1, y0, y1, z0, z1 = self._robot_scene_box()
+            return float(0.5 * math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2) + 40.0)
         lay = self._layout
         hz = 0.5 * (lay.top_z - lay.base_z)
         return float(math.sqrt(lay.half_x**2 + lay.half_y**2 + hz**2) + 20.0)
@@ -379,6 +397,8 @@ class MachineOverlayRenderer:
         travel_xyz_mm: tuple[float, float, float] | None = None,
     ) -> None:
         if architecture is not None:
+            if architecture != self.architecture:
+                self._prev_robot_joints = None
             self.architecture = architecture
         if pivot_arm_mm is not None:
             self._pivot_arm_mm = max(12.0, float(pivot_arm_mm))
@@ -386,6 +406,7 @@ class MachineOverlayRenderer:
             self._custom_meshes = dict(custom_meshes)
             self._last_rig_key = None
         if machine_profile is not None:
+            self._machine_profile = machine_profile
             pd, pt, sr = _extract_machine_dims(machine_profile)
             self._table_diameter_mm = pd if table_diameter_mm is None else table_diameter_mm
             self._travel_xyz_mm = pt if travel_xyz_mm is None else travel_xyz_mm
@@ -393,7 +414,10 @@ class MachineOverlayRenderer:
             if self.architecture == "robotic_arm_6axis":
                 from .kinematics.robot_arm import extract_robot_geometry
 
-                self._robot_geom = extract_robot_geometry(machine_profile)
+                new_geom = extract_robot_geometry(machine_profile)
+                if new_geom != self._robot_geom:
+                    self._prev_robot_joints = None
+                self._robot_geom = new_geom
         else:
             self._table_diameter_mm = (
                 self._table_diameter_mm if table_diameter_mm is None else table_diameter_mm
@@ -403,9 +427,14 @@ class MachineOverlayRenderer:
             low, high = bounds
             span_xy = 0.5 * max(high[0] - low[0], high[1] - low[1])
             r_xy = max(abs(low[0]), abs(high[0]), abs(low[1]), abs(high[1]), span_xy, 28.0)
-            self._table_radius = max(36.0, min(80.0, r_xy * 0.72))
-            self._pivot_z = min(0.0, float(low[2]))
-            self._part_h = max(36.0, float(high[2]) - self._pivot_z)
+            r_bounds = max(36.0, min(80.0, r_xy * 0.72))
+            if self._table_diameter_mm is not None and self._table_diameter_mm > 0.0:
+                self._table_radius = max(r_bounds, 0.5 * self._table_diameter_mm)
+            else:
+                self._table_radius = r_bounds
+            # Keep physical machine pivot Z independent of negative toolpath bounds.
+            self._pivot_z = 0.0
+            self._part_h = max(36.0, float(high[2]) - min(0.0, float(low[2])))
         self._rebuild_geometry(nozzle_profile)
         self.set_pose(tuple(self._tcp_part), self._a_deg, self._c_deg, alert=self._alert)
 
@@ -449,15 +478,19 @@ class MachineOverlayRenderer:
         else:
             tilt_r = math.radians(self._a_deg)
             az_r = math.radians(self._c_deg)
-            # Convert preview (tilt, azim) sliders into downward nozzle axis.
+            # Align (tilt, azim) sliders to canonical AC downward axis:
+            # down_wp = (-sin(A)*sin(C), -sin(A)*cos(C), -cos(A)).
             down = (
-                -math.sin(tilt_r) * math.cos(az_r),
                 -math.sin(tilt_r) * math.sin(az_r),
+                -math.sin(tilt_r) * math.cos(az_r),
                 -math.cos(tilt_r),
             )
         tip = (float(self._tcp_part[0]), float(self._tcp_part[1]), float(self._tcp_part[2]))
         eff_noz = float(self._layout.noz_top)
-        joints, _sing, _oor = solve_robot_arm_pose(tip, down, geom, tool_length_mm=eff_noz)
+        joints, _sing, _oor = solve_robot_arm_pose(
+            tip, down, geom, tool_length_mm=eff_noz, previous=self._prev_robot_joints
+        )
+        self._prev_robot_joints = dict(joints)
         fk = robot_arm_fk_matrices(joints, geom)
         self._workpiece_xf = fk["j1_link"].astype(np.float32)
         self._gantry_xf = fk["j2_link"].astype(np.float32)
@@ -467,12 +500,19 @@ class MachineOverlayRenderer:
         self._head_xf = fk["tool_flange"].astype(np.float32)
         self._nozzle_xf = self._head_xf @ _translate(0.0, 0.0, -eff_noz)
 
+    def _custom_z_is_workpiece(self) -> bool:
+        jm = getattr(self._machine_profile, "joint_map", None)
+        jm = jm() if callable(jm) else jm
+        if isinstance(jm, Mapping) and "Z" in jm:
+            return str(getattr(jm["Z"], "motion_side", "tool")).lower() == "workpiece"
+        return False
+
     def _set_pose_corexy_ac(self, t_to: np.ndarray, t_from: np.ndarray, p_hom: np.ndarray) -> None:
         self._x_carriage_xf = np.eye(4, dtype=np.float32)
         rot_a = t_to @ _rot_x(self._a_deg) @ t_from
         rot_ac = t_to @ _rot_x(self._a_deg) @ _rot_z(self._c_deg) @ t_from
         p_rot = rot_ac @ p_hom
-        if self._custom_meshes:
+        if self._custom_meshes and not self._custom_z_is_workpiece():
             self._z_stage_xf = np.eye(4, dtype=np.float32)
             self._cradle_xf, self._workpiece_xf = rot_a, rot_ac
             self._head_xf = _translate(float(p_rot[0]), float(p_rot[1]), float(p_rot[2]))
@@ -480,10 +520,17 @@ class MachineOverlayRenderer:
                 0.0, float(p_rot[1]), float(p_rot[2]) - self._layout.z_nozzle
             )
             return
-        t_bed = _translate(0.0, 0.0, float(self._layout.z_nozzle) - float(p_rot[2]))
+        lay = self._layout
+        skirt_clearance = 20.0
+        dz_min = (lay.base_z + skirt_clearance) - lay.stage_top_z
+        dz_max = lay.z_nozzle - lay.stage_top_z
+        dz = float(lay.z_nozzle) - float(p_rot[2])
+        dz_clamped = max(dz_min, min(dz_max, dz))
+        t_bed = _translate(0.0, 0.0, dz_clamped)
         self._z_stage_xf, self._cradle_xf, self._workpiece_xf = t_bed, t_bed @ rot_a, t_bed @ rot_ac
-        self._head_xf = _translate(float(p_rot[0]), float(p_rot[1]), float(self._layout.z_nozzle))
-        self._gantry_xf = _translate(0.0, float(p_rot[1]), 0.0)
+        head_z = float(p_rot[2]) + dz_clamped
+        self._head_xf = _translate(float(p_rot[0]), float(p_rot[1]), head_z)
+        self._gantry_xf = _translate(0.0, float(p_rot[1]), head_z - float(lay.z_nozzle))
 
     def _set_pose_i3_ac(self, t_to: np.ndarray, t_from: np.ndarray, p_hom: np.ndarray) -> None:
         self._x_carriage_xf = np.eye(4, dtype=np.float32)

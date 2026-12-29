@@ -298,6 +298,96 @@ def diagnose_path_prescriptions(
     return tuple(out)
 
 
+def _slerp_unit_vec(
+    u0: tuple[float, float, float],
+    u1: tuple[float, float, float],
+    t: float,
+) -> tuple[float, float, float]:
+    """Spherical linear interpolation between two unit tool axes."""
+    dot = max(-1.0, min(1.0, u0[0] * u1[0] + u0[1] * u1[1] + u0[2] * u1[2]))
+    theta = math.acos(dot)
+    if theta < 1e-6:
+        vx = u0[0] + (u1[0] - u0[0]) * t
+        vy = u0[1] + (u1[1] - u0[1]) * t
+        vz = u0[2] + (u1[2] - u0[2]) * t
+    elif math.pi - theta < 1e-5:
+        ref = (0.0, 1.0, 0.0) if abs(u0[0]) > 0.9 else (1.0, 0.0, 0.0)
+        ox = u0[1] * ref[2] - u0[2] * ref[1]
+        oy = u0[2] * ref[0] - u0[0] * ref[2]
+        oz = u0[0] * ref[1] - u0[1] * ref[0]
+        ol = math.sqrt(ox * ox + oy * oy + oz * oz)
+        ox, oy, oz = ox / ol, oy / ol, oz / ol
+        ang = theta * t
+        ca, sa = math.cos(ang), math.sin(ang)
+        vx, vy, vz = ca * u0[0] + sa * ox, ca * u0[1] + sa * oy, ca * u0[2] + sa * oz
+    else:
+        st = math.sin(theta)
+        w0 = math.sin((1.0 - t) * theta) / st
+        w1 = math.sin(t * theta) / st
+        vx = w0 * u0[0] + w1 * u1[0]
+        vy = w0 * u0[1] + w1 * u1[1]
+        vz = w0 * u0[2] + w1 * u1[2]
+    norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+    return (vx / norm, vy / norm, vz / norm) if norm > 1e-12 else u0
+
+
+def _solve_substep_ik(
+    p_wp: tuple[float, float, float],
+    u_wp: tuple[float, float, float],
+    c_lin_deg: float,
+    arch: str,
+    tool_len: float,
+    pivot_arm: float,
+    prev_rot_deg: tuple[float, float],
+) -> tuple[float, float, float, float, float]:
+    from ..postprocessing.arch_transpiler import solve_target_ac, solve_target_bc
+
+    near_pole = math.hypot(u_wp[0], u_wp[1]) <= 1e-5
+    if arch == "head_table_bc":
+        x, y, z, tilt, c_out = solve_target_bc(p_wp, u_wp, tool_len, pivot_arm, prev_rot_deg)
+        if near_pole:
+            c_r = math.radians(c_lin_deg)
+            cc, sc = math.cos(c_r), math.sin(c_r)
+            return cc * p_wp[0] - sc * p_wp[1], sc * p_wp[0] + cc * p_wp[1], p_wp[2] + tool_len, 0.0, c_lin_deg
+        return x, y, z, tilt, c_out
+    moving_y = arch == "i3_ac"
+    x, y, z, tilt, c_out = solve_target_ac(p_wp, u_wp, tool_len, moving_y, prev_rot_deg)
+    if near_pole:
+        c_r = math.radians(c_lin_deg)
+        cc, sc = math.cos(c_r), math.sin(c_r)
+        rx = cc * p_wp[0] - sc * p_wp[1]
+        ry = sc * p_wp[0] + cc * p_wp[1]
+        return rx, (-ry if moving_y else ry), p_wp[2] + tool_len, 0.0, c_lin_deg
+    return x, y, z, tilt, c_out
+
+
+def _subdivide_joint_linear(
+    cmd: str,
+    prev: dict[str, float],
+    curr: dict[str, float],
+    words_present: set[str],
+    de: float,
+    n_sub: int,
+    comment: str,
+) -> list[str]:
+    out: list[str] = []
+    f_tok = f" F{curr['F']:.1f}" if "F" in words_present or abs(curr["F"]) > 0.0 else ""
+    for k in range(1, n_sub + 1):
+        t = k / n_sub
+        parts = [cmd]
+        for ax in ("X", "Y", "Z", "A", "B", "C"):
+            val = prev[ax] + (curr[ax] - prev[ax]) * t
+            if ax in words_present or abs(val - prev[ax]) > 1e-9:
+                parts.append(f"{ax}{val:.4f}")
+        if "E" in words_present:
+            parts.append(f"E{de / n_sub:.6f}")
+        line = "".join([parts[0], " ", " ".join(parts[1:])]) + f_tok
+        if k == 1 and comment:
+            line += f" ;{comment}"
+        out.append(line)
+    return out
+
+
 def _subdivide_segment_line(
     cmd: str,
     prev: dict[str, float],
@@ -306,30 +396,44 @@ def _subdivide_segment_line(
     de: float,
     max_step_deg: float,
     comment: str,
+    *,
+    arch: str = "corexy_ac",
+    tool_len: float = 0.0,
+    pivot_arm: float = 42.0,
+    machine_profile: Any | None = None,
+    use_kinematics: bool = True,
 ) -> list[str]:
-    da = abs(curr["A"] - prev["A"])
-    db = abs(curr["B"] - prev["B"])
-    dc = abs(curr["C"] - prev["C"])
-    dmax = max(da, db, dc)
+    from ..postprocessing.arch_transpiler import reconstruct_workpiece_pose
+
+    dmax = max(abs(curr["A"] - prev["A"]), abs(curr["B"] - prev["B"]), abs(curr["C"] - prev["C"]))
     if dmax <= max_step_deg:
         return []
     n_sub = max(2, math.ceil(dmax / max_step_deg))
+    if not use_kinematics:
+        return _subdivide_joint_linear(cmd, prev, curr, words_present, de, n_sub, comment)
+    tilt_word = "B" if arch == "head_table_bc" else "A"
+    p0_wp, u0_wp = reconstruct_workpiece_pose(
+        arch, prev["X"], prev["Y"], prev["Z"], prev[tilt_word], prev["C"], tool_len, pivot_arm, machine_profile=machine_profile
+    )
+    p1_wp, u1_wp = reconstruct_workpiece_pose(
+        arch, curr["X"], curr["Y"], curr["Z"], curr[tilt_word], curr["C"], tool_len, pivot_arm, machine_profile=machine_profile
+    )
+    f_cmd = max(60.0, float(curr["F"]))
+    prev_m, prev_p, prev_rot = (prev["X"], prev["Y"], prev["Z"]), p0_wp, (prev[tilt_word], prev["C"])
     out: list[str] = []
     for k in range(1, n_sub + 1):
-        f = k / n_sub
-        parts = [cmd]
-        for ax in ("X", "Y", "Z", "A", "B", "C"):
-            if ax in words_present or ax in ("A", "B", "C") and abs(curr[ax] - prev[ax]) > 1e-6:
-                val = prev[ax] + (curr[ax] - prev[ax]) * f
-                parts.append(f"{ax}{val:.4f}")
-        if "E" in words_present:
-            parts.append(f"E{de / n_sub:.6f}")
-        if "F" in words_present:
-            parts.append(f"F{curr['F']:.1f}")
-        line = " ".join(parts)
-        if k == 1 and comment:
-            line = f"{line} ;{comment}"
-        out.append(line)
+        t = k / n_sub
+        p_t = (p0_wp[0] + (p1_wp[0] - p0_wp[0]) * t, p0_wp[1] + (p1_wp[1] - p0_wp[1]) * t, p0_wp[2] + (p1_wp[2] - p0_wp[2]) * t)
+        u_t = _slerp_unit_vec(u0_wp, u1_wp, t)
+        mx, my, mz, tilt_t, c_t = _solve_substep_ik(
+            p_t, u_t, prev["C"] + (curr["C"] - prev["C"]) * t, arch, tool_len, pivot_arm, prev_rot
+        )
+        ds_wp, ds_m = math.dist(p_t, prev_p), math.dist((mx, my, mz), prev_m)
+        f_sub = max(60.0, min(f_cmd * 6.0, max(f_cmd * 0.1, f_cmd * (ds_m / ds_wp)))) if (ds_wp > 1e-6 and ds_m > 1e-6) else f_cmd
+        e_tok = f" E{de / n_sub:.6f}" if "E" in words_present else ""
+        c_tok = f" ;{comment}" if (k == 1 and comment) else ""
+        out.append(f"{cmd} X{mx:.4f} Y{my:.4f} Z{mz:.4f} {tilt_word}{tilt_t:.4f} C{c_t:.4f}{e_tok} F{f_sub:.1f}{c_tok}")
+        prev_m, prev_p, prev_rot = (mx, my, mz), p_t, (tilt_t, c_t)
     return out
 
 
@@ -371,6 +475,12 @@ def _maybe_subdivide_line(
     comment: str,
     prev_state: list[float],
     max_step_deg: float,
+    *,
+    arch: str = "corexy_ac",
+    tool_len: float = 0.0,
+    pivot_arm: float = 42.0,
+    machine_profile: Any | None = None,
+    use_kinematics: bool = True,
 ) -> list[str]:
     words = {m.group(1): float(m.group(2)) for m in _WORD_RE.finditer(rest.upper())}
     prev = dict(zip(_AX_NAMES, prev_state))
@@ -379,7 +489,11 @@ def _maybe_subdivide_line(
         if ax in words:
             curr[ax] = words[ax]
     de = float(words.get("E", 0.0))
-    return _subdivide_segment_line(head, prev, curr, set(words), de, max_step_deg, comment)
+    return _subdivide_segment_line(
+        head, prev, curr, set(words), de, max_step_deg, comment,
+        arch=arch, tool_len=tool_len, pivot_arm=pivot_arm, machine_profile=machine_profile,
+        use_kinematics=use_kinematics,
+    )
 
 
 def _parse_motion_head(raw: str, is_relative_e: bool) -> tuple[str | None, str, str, bool]:
@@ -398,14 +512,40 @@ def _parse_motion_head(raw: str, is_relative_e: bool) -> tuple[str | None, str, 
     return head, stripped[len(head) :], (comment if sep else ""), is_relative_e
 
 
+def _repair_tick(
+    idx: int,
+    total: int,
+    progress: Callable[[int, str], None] | None,
+    is_cancelled: Callable[[], bool] | None,
+) -> None:
+    if (idx & 0x3FFF) != 0:
+        return
+    if is_cancelled is not None and is_cancelled():
+        raise QuickSimCancelled("Repair cancelled.")
+    if progress is not None and total > 0:
+        progress(15 + int(65 * idx / total), "repair_subdivide")
+
+
 def apply_rotary_jump_subdivision(
     gcode_text: str,
     *,
     max_rotary_step_deg: float = 10.0,
     progress: Callable[[int, str], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    machine_profile: Any | None = None,
+    architecture: str | None = None,
+    pivot_arm_mm: float | None = None,
 ) -> tuple[str, int]:
-    """Subdivide large rotary-axis G0/G1 steps into smooth <= *max_rotary_step_deg* micro-moves."""
+    """Subdivide large rotary moves via workpiece SLERP + exact MachineProfile IK + CSS feed."""
+    from ..postprocessing.arch_transpiler import sniff_source_metadata
+
+    meta = sniff_source_metadata(gcode_text)
+    use_kinematics = (
+        machine_profile is not None or architecture is not None or meta.has_explicit_arch
+    )
+    arch = architecture or meta.src_arch or "corexy_ac"
+    tool_len = meta.tool_length_mm if meta.has_tool_length else 0.0
+    pivot_arm = pivot_arm_mm if pivot_arm_mm is not None else (meta.pivot_arm_mm or 42.0)
     lines = gcode_text.splitlines()
     total = len(lines)
     state = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1800.0]
@@ -414,27 +554,25 @@ def apply_rotary_jump_subdivision(
     out: list[str] = [f"; ROTARY_REPAIR subdivide_rotary <= {max_rotary_step_deg:.1f} deg"]
     subdivided = 0
     for idx, raw in enumerate(lines):
-        if (idx & 0x3FFF) == 0:
-            if is_cancelled is not None and is_cancelled():
-                raise QuickSimCancelled("Repair cancelled.")
-            if progress is not None and total > 0:
-                progress(15 + int(65 * idx / total), "repair_subdivide")
+        _repair_tick(idx, total, progress, is_cancelled)
         head, rest, comment, is_relative_e = _parse_motion_head(raw, is_relative_e)
         if head is None:
             out.append(raw)
             continue
         nxt = _scan_motion_words(rest, state)
         dmax = max(abs(nxt[3] - state[3]), abs(nxt[4] - state[4]), abs(nxt[5] - state[5]))
-        if seen_motion and dmax > max_rotary_step_deg:
-            segs = _maybe_subdivide_line(head, rest, comment, state, max_rotary_step_deg)
-            if segs:
-                out.extend(segs)
-                subdivided += 1
-                state = nxt
-                continue
-        out.append(raw)
-        state = nxt
-        seen_motion = True
+        segs = (
+            _maybe_subdivide_line(
+                head, rest, comment, state, max_rotary_step_deg,
+                arch=arch, tool_len=tool_len, pivot_arm=pivot_arm, machine_profile=machine_profile,
+                use_kinematics=use_kinematics,
+            )
+            if seen_motion and dmax > max_rotary_step_deg
+            else []
+        )
+        out.extend(segs if segs else (raw,))
+        subdivided += 1 if segs else 0
+        state, seen_motion = nxt, True
     return "\n".join(out) + "\n", subdivided
 
 

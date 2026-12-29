@@ -132,7 +132,7 @@ def detect_hub_and_blades_payload(
         )
     if not blade_entries:
         return None
-    axis_origin = [0.0, 0.0, 0.0] if math.hypot(cx, cy) < 5.0 else [round(cx, 4), round(cy, 4), 0.0]
+    axis_origin = [round(cx, 4), round(cy, 4), 0.0]
     payload: dict[str, Any] = {
         "hub_body_id": hub_body_id,
         "axis_origin_mm": axis_origin,

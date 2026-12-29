@@ -24,6 +24,7 @@ from OCP.TColStd import TColStd_SequenceOfAsciiString
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_AttributeIterator, TDF_Label, TDF_LabelSequence
 from OCP.TDocStd import TDocStd_Document
+from OCP.TopLoc import TopLoc_Location
 from OCP.XCAFApp import XCAFApp_Application
 from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
@@ -295,40 +296,69 @@ def _collect_product_metadata(
     free_labels = TDF_LabelSequence()
     shape_tool.GetFreeShapes(free_labels)
     result: list[ProductBodyMetadata] = []
+    identity = TopLoc_Location()
     for index in range(1, free_labels.Length() + 1):
-        _visit_product_label(free_labels.Value(index), (), result, cancel_check)
+        _visit_product_label(free_labels.Value(index), (), identity, result, cancel_check, 0)
     return tuple(result)
 
 
 def _visit_product_label(
     label: TDF_Label,
     parent_path: tuple[str, ...],
+    parent_loc: TopLoc_Location,
     result: list[ProductBodyMetadata],
     cancel_check: CancelCheck | None,
+    depth: int,
 ) -> None:
     _raise_if_cancelled(cancel_check)
+    if depth > 64:
+        return
     effective_name, current_path = _label_identity(label, parent_path)
-    components = TDF_LabelSequence()
-    has_components = XCAFDoc_ShapeTool.GetComponents_s(label, components, False)
-    if has_components and components.Length() > 0:
-        for index in range(1, components.Length() + 1):
-            _visit_product_label(components.Value(index), current_path, result, cancel_check)
+    accum_loc = parent_loc.Multiplied(XCAFDoc_ShapeTool.GetLocation_s(label))
+    children = _child_component_labels(label)
+    if children is not None:
+        for index in range(1, children.Length() + 1):
+            _visit_product_label(
+                children.Value(index), current_path, accum_loc, result, cancel_check, depth + 1
+            )
         return
     shape = XCAFDoc_ShapeTool.GetShape_s(label)
     display_name = effective_name or (current_path[-1] if current_path else "")
     if shape.IsNull() or not display_name:
         return
+    world_shape = _locate_shape(shape, parent_loc)
     assembly_path = "/".join(current_path)
-    occurrence = _occurrence_matrix(label)
-    for kind, body_shape in body_shapes(shape):
+    occurrence = _location_matrix(accum_loc)
+    for kind, body_shape in body_shapes(world_shape):
         _raise_if_cancelled(cancel_check)
         result.append(
             ProductBodyMetadata(body_shape, kind, display_name, assembly_path, occurrence)
         )
 
 
-def _occurrence_matrix(label: TDF_Label) -> Matrix4:
-    transform = XCAFDoc_ShapeTool.GetLocation_s(label).Transformation()
+def _child_component_labels(label: TDF_Label) -> TDF_LabelSequence | None:
+    components = TDF_LabelSequence()
+    if XCAFDoc_ShapeTool.GetComponents_s(label, components, False) and components.Length() > 0:
+        return components
+    referred = TDF_Label()
+    if XCAFDoc_ShapeTool.GetReferredShape_s(label, referred):
+        ref_components = TDF_LabelSequence()
+        if (
+            XCAFDoc_ShapeTool.GetComponents_s(referred, ref_components, False)
+            and ref_components.Length() > 0
+        ):
+            return ref_components
+    return None
+
+
+def _locate_shape(shape: Any, parent_loc: TopLoc_Location) -> Any:
+    if parent_loc.IsIdentity():
+        return shape
+    return shape.Located(parent_loc.Multiplied(shape.Location()))
+
+
+def _location_matrix(location: TopLoc_Location) -> Matrix4:
+    transform = location.Transformation()
     return tuple(
         tuple(float(transform.Value(row, column)) for column in range(1, 5)) for row in range(1, 4)
     ) + ((0.0, 0.0, 0.0, 1.0),)  # type: ignore[return-value]

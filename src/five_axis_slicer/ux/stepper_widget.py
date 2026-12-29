@@ -259,6 +259,8 @@ class WorkflowStepperBar(QFrame):
         self._last_raw_language = raw_lang
         self._lang_synced_once = True
         model = getattr(host, "model", None)
+        if getattr(host, "cad_reload_watcher", None) is not None:
+            host.cad_reload_watcher.watch_model(model)
         wb_key = str(getattr(host, "current_workbench_key", "planar"))
         rec = self.recommendation_for(model)
 
@@ -643,12 +645,9 @@ def _install_step_pages(window: Any, stepper: WorkflowStepperBar, switch_wb: Cal
         stepper.layout().addWidget(slicing_bar)
         stepper.slicing_bar = slicing_bar
 
-        for wb_key in ("planar", "curve", "freeform", "rotary"):
-            wb_page = getattr(window, f"{wb_key}_page", None)
-            if wb_page is not None:
-                dock_craft_panel_into_workbench(
-                    wb_page, window, default_craft_tab=(wb_key == "planar")
-                )
+        from .viewport_ux_helpers import finalize_step_pages_ux
+
+        finalize_step_pages_ux(window, _WORKBENCH_KEYS, dock_craft_panel_into_workbench)
 
 
 def _trigger_active_slice(window: Any, stepper: WorkflowStepperBar) -> None:
@@ -896,22 +895,24 @@ def _open_advanced_3d_cs(window: Any) -> None:
 
 
 def _navigate_step(window: Any, stepper: WorkflowStepperBar, step_key: str, switch_wb: Callable[[str], None]) -> None:
+    from .viewport_ux_helpers import navigate_with_camera_continuity
+
     landing = getattr(window, "import_landing_page", None)
     if step_key == "model" and landing is not None:
-        window.stack.setCurrentWidget(landing)
+        navigate_with_camera_continuity(window, landing)
     elif step_key == "hardware" and hasattr(window, "step2_hardware_page"):
         window.step2_hardware_page.refresh_from_host()
-        window.stack.setCurrentWidget(window.step2_hardware_page)
+        navigate_with_camera_continuity(window, window.step2_hardware_page)
     elif step_key == "coords" and hasattr(window, "step3_coords_page"):
         window.step3_coords_page.refresh_from_host()
-        window.stack.setCurrentWidget(window.step3_coords_page)
+        navigate_with_camera_continuity(window, window.step3_coords_page)
     elif step_key == "export":
         open_step5_simulation_page(window, on_export=lambda: _export_active_gcode(window, stepper))
     else:  # slice
         model = getattr(window, "model", None)
         if model is None:
             if landing is not None:
-                window.stack.setCurrentWidget(landing)
+                navigate_with_camera_continuity(window, landing)
             window._interactive_import_pending = True
             window.open_model_dialog()
         else:
@@ -946,9 +947,11 @@ def attach_workflow_stepper(window: Any) -> WorkflowStepperBar:
         stepper.sync_from_window(window)
 
     def _cancel_active_slice() -> None:
+        from .viewport_ux_helpers import find_active_cancel_button
+
         wb_key = str(getattr(window, "current_workbench_key", "planar"))
         page = getattr(window, f"{wb_key}_page", None)
-        cancel_btn = getattr(page, "cancel_button", None)
+        cancel_btn = find_active_cancel_button(page)
         if cancel_btn is not None and cancel_btn.isEnabled():
             cancel_btn.click()
         if hasattr(window, "slice_progress_hud"):

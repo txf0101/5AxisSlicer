@@ -78,51 +78,30 @@ def recommend_workbench_for_mesh(mesh: TriangleMesh) -> WorkbenchRecommendation:
     )
 
 
-def recommend_workbench_for_step(model: CadModel) -> WorkbenchRecommendation:
-    """Inspect loaded STEP bodies & face types in O(N) to recommend a workbench.
-    基于已加载 STEP 的实体数量与曲面类型做毫秒级体检，推荐最匹配的工作台。
-    """
-    bodies, faces = model.bodies, model.faces
-    body_count = len(bodies)
-    face_types = _count_face_types(faces)
+def _make_step_rules(
+    bodies: Sequence[Any],
+    faces: Sequence[Any],
+    face_types: dict[str, int],
+) -> tuple[tuple[bool, WorkbenchRecommendation], ...]:
+    n = len(bodies)
+    return (
+        (_looks_like_hub_and_blades(bodies) or _looks_like_single_body_impeller(bodies, faces, face_types), WorkbenchRecommendation("freeform", f"检测到轮毂与周期性径向叶片结构（{n} 个实体），推荐【自由曲面工作台】的五轴分层同步生长模式。", f"Detected hub with periodic radial blades ({n} body/bodies); Freeform 5-axis mode is recommended.", ("rotary", "planar"))),
+        (_looks_like_substrate_and_conformal_feature(bodies, faces, face_types), WorkbenchRecommendation("freeform", "检测到中心基体 + 外围螺旋/自由曲面特征，推荐【自由曲面工作台】共形生长。", "Detected central substrate + wrapping helical/freeform feature; Freeform Workbench is recommended.", ("rotary", "planar"))),
+        (n >= 5 and (face_types.get("sphere", 0) > 0 or face_types.get("bsplinesurface", 0) > 20), WorkbenchRecommendation("freeform", f"检测到 {n} 个实体且含大量曲面特征，推荐【自由曲面工作台】。", f"Detected {n} bodies with rich freeform/spherical faces; Freeform Workbench is recommended.", ("planar",))),
+        (_looks_like_tube(bodies, face_types), WorkbenchRecommendation("tube", "检测到连续管壁与圆柱/曲面特征，推荐【管状工作台】沿管路中心线逐层生长。", "Detected tubular/cylindrical wall features; Tube Workbench is recommended.", ("planar", "freeform"))),
+        (_looks_like_rotary_axisymmetric(bodies, faces, face_types), WorkbenchRecommendation("rotary", "检测到回转对称壳体/芯轴特征（圆柱/圆锥/圆角/阶梯轴），推荐【回转工作台】连续回转沉积。", "Detected axisymmetric shell/mandrel geometry; Rotary Workbench is recommended.", ("planar", "freeform"))),
+        (_looks_like_curve_rib_or_edge_shell(bodies, faces), WorkbenchRecommendation("curve", "检测到细长薄筋或开放曲面边线特征，推荐【曲线工作台】沿空间导引边线堆叠打印。", "Detected thin rib or open-edge surface geometry; Curve Workbench is recommended.", ("planar", "freeform"))),
+        (face_types.get("bsplinesurface", 0) >= 4, WorkbenchRecommendation("freeform", "检测到显著自由曲面特征，推荐【自由曲面工作台】共形切片。", "Detected prominent B-spline surfaces; Freeform Workbench is recommended.", ("planar", "curve"))),
+    )
 
-    if _looks_like_hub_and_blades(bodies):
-        return WorkbenchRecommendation(
-            "freeform",
-            f"检测到 {body_count} 个实体（1 个中心基体 + {body_count - 1} 个外围叶片结构），"
-            "推荐【自由曲面工作台】的五轴分层同步生长模式，可避免悬空叶片加支撑。",
-            f"Detected {body_count} bodies (1 central hub + {body_count - 1} outer blades); "
-            "Freeform 5-axis layer-synchronous mode prints blades without support.",
-            alternatives=("rotary", "planar"),
-        )
-    if _looks_like_substrate_and_conformal_feature(bodies, faces, face_types):
-        return WorkbenchRecommendation(
-            "freeform",
-            "检测到中心基体 + 外围螺旋/自由曲面特征，推荐【自由曲面工作台】在基体表面共形或五轴分层生长，避免悬空特征加支撑。",
-            "Detected central substrate + wrapping helical/freeform feature; Freeform Workbench prints it conformally without support.",
-            alternatives=("rotary", "planar"),
-        )
-    if body_count >= 5 and (face_types.get("sphere", 0) > 0 or face_types.get("bsplinesurface", 0) > 20):
-        return WorkbenchRecommendation(
-            "freeform",
-            f"检测到 {body_count} 个实体且含大量曲面特征，推荐【自由曲面工作台】进行曲面贴合或实体共形填充。",
-            f"Detected {body_count} bodies with rich freeform/spherical faces; Freeform Workbench is recommended.",
-            alternatives=("planar",),
-        )
-    if _looks_like_tube(bodies, face_types):
-        return WorkbenchRecommendation(
-            "tube",
-            "检测到连续管壁与圆柱/曲面特征，推荐【管状工作台】沿管路中心线逐层生长。",
-            "Detected tubular/cylindrical wall features; Tube Workbench is recommended.",
-            alternatives=("planar", "freeform"),
-        )
-    if face_types.get("bsplinesurface", 0) >= 4:
-        return WorkbenchRecommendation(
-            "freeform",
-            "检测到显著自由曲面特征，推荐【自由曲面工作台】共形切片，也可用【平面工作台】常规打印。",
-            "Detected prominent B-spline surfaces; Freeform Workbench is recommended (or Planar).",
-            alternatives=("planar", "curve"),
-        )
+
+def recommend_workbench_for_step(model: CadModel) -> WorkbenchRecommendation:
+    """Inspect loaded STEP bodies & face types in O(N) to recommend a workbench."""
+    bodies, faces = model.bodies, model.faces
+    face_types = _count_face_types(faces)
+    for matched, rec in _make_step_rules(bodies, faces, face_types):
+        if matched:
+            return rec
     return WorkbenchRecommendation(
         "planar",
         "当前零件结构规则，推荐从【平面工作台】开始（流程最简单，直接生成可用 G-code）。",
@@ -365,8 +344,105 @@ def _looks_like_substrate_and_conformal_feature(
     return all(bb is not None and _is_wrapping_feature(core_bb, bb) for bb in feat_bbs)
 
 
+def _looks_like_single_body_impeller(
+    bodies: Sequence[Any],
+    faces: Sequence[Any],
+    face_types: dict[str, int],
+) -> bool:
+    """Detect a single-body impeller/rotor via periodic radial fin centroids around a central hub."""
+    if len(bodies) != 1 or not faces:
+        return False
+    if face_types.get("cylinder", 0) < 1 and face_types.get("cone", 0) < 1:
+        return False
+    bb = _body_bounds_tuple(bodies[0])
+    if bb is None:
+        return False
+    cx0, cy0 = (bb[0] + bb[3]) * 0.5, (bb[1] + bb[4]) * 0.5
+    max_r = max(bb[3] - bb[0], bb[4] - bb[1]) * 0.5
+    if max_r < 2.0:
+        return False
+    angles = _outer_blade_angles(faces, cx0, cy0, max_r)
+    if len(angles) < 6:
+        return False
+    return _has_periodic_angular_clusters(angles)
+
+
+def _outer_blade_angles(
+    faces: Sequence[Any], cx0: float, cy0: float, max_r: float
+) -> list[float]:
+    angles: list[float] = []
+    for face in faces:
+        stype = str(getattr(face, "surface_type", "") or "").lower()
+        if stype not in {"bsplinesurface", "plane"}:
+            continue
+        c = getattr(face, "centroid", None)
+        if c is None or len(c) < 2:
+            continue
+        r = math.hypot(float(c[0]) - cx0, float(c[1]) - cy0)
+        if 0.35 * max_r <= r <= max_r * 1.05:
+            angles.append(math.degrees(math.atan2(float(c[1]) - cy0, float(c[0]) - cx0)) % 360.0)
+    return sorted(angles)
+
+
+def _has_periodic_angular_clusters(sorted_angles: list[float]) -> bool:
+    bins = [0] * 12
+    for ang in sorted_angles:
+        bins[min(11, int(ang // 30.0))] += 1
+    active = sum(1 for v in bins if v >= 1)
+    if active < 3:
+        return False
+    # Periodic radial blades leave repeated multi-sector occupancy with balanced counts.
+    return max(bins) >= 2 and (sum(bins) / max(active, 1)) >= 1.5 and active <= 12 and len(sorted_angles) >= 9
+
+
+def _looks_like_rotary_axisymmetric(
+    bodies: Sequence[Any],
+    faces: Sequence[Any],
+    face_types: dict[str, int],
+) -> bool:
+    """Detect axisymmetric shells/mandrels (cylinder, cone, filleted torus, stepped coaxial)."""
+    if len(bodies) != 1 or not faces:
+        return False
+    rotary_count = (
+        face_types.get("cylinder", 0)
+        + face_types.get("cone", 0)
+        + face_types.get("torus", 0)
+    )
+    if rotary_count < 1 or face_types.get("bsplinesurface", 0) > 0:
+        return False
+    total = max(len(faces), 1)
+    plane_count = face_types.get("plane", 0)
+    if (rotary_count + plane_count) < total * 0.85:
+        return False
+    bb = _body_bounds_tuple(bodies[0])
+    if bb is None:
+        return False
+    dx, dy, dz = bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]
+    if min(dx, dy) < 1.0 or dz < 1.0:
+        return False
+    return abs(dx - dy) <= max(dx, dy) * 0.25 and (rotary_count >= 2 or face_types.get("cone", 0) >= 1)
+
+
+def _looks_like_curve_rib_or_edge_shell(
+    bodies: Sequence[Any],
+    faces: Sequence[Any],
+) -> bool:
+    """Detect thin ribs or open surface-edge geometries suited for Curve Workbench."""
+    if not bodies or not faces:
+        return False
+    if any(not getattr(b, "is_solid", True) for b in bodies):
+        return True
+    if len(bodies) != 1:
+        return False
+    bb = _body_bounds_tuple(bodies[0])
+    if bb is None:
+        return False
+    dims = sorted((bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]))
+    return dims[0] > 0.0 and dims[0] <= 2.5 and (dims[2] / dims[0]) >= 12.0
+
+
 def _looks_like_tube(bodies: Sequence[Any], face_types: dict[str, int]) -> bool:
-    """Detect curved/straight hollow pipe assemblies (1-2 bodies with cylindrical/toroidal walls).
+    """Detect curved/straight hollow pipe assemblies (1-2 bodies with cylindrical/toroidal/spline walls).
     识别弯管/直管装配（1~2 个实体且含圆柱/圆环/B样条管壁特征）。
     """
     if not (1 <= len(bodies) <= 2):
@@ -376,7 +452,9 @@ def _looks_like_tube(bodies: Sequence[Any], face_types: dict[str, int]) -> bool:
     bspline = face_types.get("bsplinesurface", 0)
     if (torus >= 2) or (cyl >= 2 and torus >= 1):
         return True
-    if cyl >= 2 and len(bodies) == 2 and bspline >= 1:
+    if cyl >= 2 and bspline >= 1:
+        if len(bodies) == 1:
+            return True
         b0 = _body_bounds_tuple(bodies[0])
         b1 = _body_bounds_tuple(bodies[1])
         return b0 is None or b1 is None or _bodies_z_overlap_ratio(b0, b1) <= 0.15

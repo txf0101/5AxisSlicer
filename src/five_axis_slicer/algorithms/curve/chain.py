@@ -5,12 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import math
-from typing import cast
 
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepClass import BRepClass_FaceClassifier
-from OCP.GCPnts import GCPnts_AbscissaPoint, GCPnts_UniformAbscissa
+from OCP.GCPnts import GCPnts_AbscissaPoint, GCPnts_QuasiUniformDeflection
 from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
 from OCP.GeomLProp import GeomLProp_SLProps
 from OCP.TopAbs import TopAbs_IN, TopAbs_ON, TopAbs_REVERSED
@@ -95,10 +94,11 @@ def build_curve_plan(
     transform = T_build_from_source or RigidTransform.identity("source")
     if transform.source_frame not in {"source", "model"}:
         raise ValueError("Curve input transform must start in Source/Model frame")
-    normal_face_id = _validate_normal_source(model, geometry)
+    normal_face_ids = _validate_normal_source(model, geometry)
     edge_samples, lengths = _sample_chain_edges(model, geometry, parameters, cancelled)
+    _auto_orient_chain(edge_samples, parameters.chain_tolerance_mm)
     _validate_chain(edge_samples, geometry, parameters.chain_tolerance_mm)
-    output = _samples_in_build(model, geometry, edge_samples, lengths, transform, normal_face_id)
+    output = _samples_in_build(model, geometry, edge_samples, lengths, transform, normal_face_ids)
     if len(output) < 2:
         raise CurveGeometryError("curve.chain_degenerate", detail="chain has fewer than two points")
     closed = math.dist(output[0].position, output[-1].position) <= parameters.chain_tolerance_mm
@@ -110,7 +110,7 @@ def build_curve_plan(
         tuple(lengths),
         sum(lengths),
         closed,
-        _normal_source_label(geometry, normal_face_id),
+        _normal_source_label(geometry, normal_face_ids),
     )
 
 
@@ -131,7 +131,12 @@ def _sample_chain_edges(
             raise CurveGeometryError("curve.edge_missing", edge_id)
         if edge_info.exact_length is not None and edge_info.exact_length <= 1.0e-9:
             raise CurveGeometryError("curve.edge_degenerate", edge_id, "zero-length edge")
-        sampled, length = _sample_edge(shape, parameters.sampling_step_mm, selected.reversed)
+        sampled, length = _sample_edge(
+            shape,
+            parameters.sampling_step_mm,
+            selected.reversed,
+            chord_error_mm=parameters.chord_error_mm,
+        )
         if length <= 1.0e-9 or len(sampled) < 2:
             raise CurveGeometryError("curve.edge_degenerate", edge_id, "insufficient extent")
         edge_samples.append(sampled)
@@ -145,7 +150,7 @@ def _samples_in_build(
     edge_samples: list[list[tuple[Vector3, Vector3, float, float]]],
     lengths: list[float],
     transform: RigidTransform,
-    normal_face_id: str | None,
+    normal_face_ids: tuple[str, ...],
 ) -> list[CurveSample]:
     output: list[CurveSample] = []
     chain_base = 0.0
@@ -157,7 +162,7 @@ def _samples_in_build(
             normal = (
                 geometry.specified_normal
                 if geometry.normal_mode == "specified"
-                else _face_normal(model, cast(str, normal_face_id), point)
+                else _nearest_face_normal(model, normal_face_ids, point)
             )
             assert normal is not None
             build_point = transform.transform_point(point)
@@ -181,24 +186,30 @@ def _samples_in_build(
     return output
 
 
-def _normal_source_label(geometry: CurveGeometrySelection, face_id: str | None) -> str:
+def _normal_source_label(geometry: CurveGeometrySelection, face_ids: tuple[str, ...]) -> str:
     if geometry.normal_mode == "specified":
         return f"specified:{geometry.specified_normal}"
-    return f"adjacent_face:{face_id}"
+    if len(face_ids) == 1:
+        return f"adjacent_face:{face_ids[0]}"
+    return f"adjacent_faces:{','.join(face_ids)}"
 
 
 def _sample_edge(
-    edge_shape: object, step_mm: float, reversed_direction: bool
+    edge_shape: object,
+    step_mm: float,
+    reversed_direction: bool,
+    *,
+    chord_error_mm: float = 0.05,
 ) -> tuple[list[tuple[Vector3, Vector3, float, float]], float]:
     curve = BRepAdaptor_Curve(edge_shape)
     first, last = float(curve.FirstParameter()), float(curve.LastParameter())
     length = float(GCPnts_AbscissaPoint.Length_s(curve, first, last, 1.0e-9))
-    count = max(2, int(math.ceil(length / step_mm)) + 1)
-    sampler = GCPnts_UniformAbscissa()
-    sampler.Initialize(curve, count, first, last, 1.0e-9)
+    deflection = max(1.0e-4, float(chord_error_mm))
+    sampler = GCPnts_QuasiUniformDeflection(curve, deflection, first, last)
     if not sampler.IsDone() or sampler.NbPoints() < 2:
         raise CurveGeometryError("curve.edge_sampling_failed")
-    parameters = [float(sampler.Parameter(index)) for index in range(1, sampler.NbPoints() + 1)]
+    raw_params = [float(sampler.Parameter(index)) for index in range(1, sampler.NbPoints() + 1)]
+    parameters = _reconcile_deflection_and_step(curve, raw_params, first, last, length, step_mm)
     if reversed_direction:
         parameters.reverse()
     start_parameter = parameters[0]
@@ -213,6 +224,123 @@ def _sample_edge(
         local = abs(float(GCPnts_AbscissaPoint.Length_s(curve, start_parameter, parameter, 1e-9)))
         result.append((_point(point), tangent, parameter, local))
     return result, length
+
+
+def _reconcile_deflection_and_step(
+    curve: BRepAdaptor_Curve,
+    raw_params: list[float],
+    first: float,
+    last: float,
+    length: float,
+    max_step_mm: float,
+) -> list[float]:
+    """Use QuasiUniformDeflection parameters, bounded uniformly by *max_step_mm*."""
+    from OCP.GCPnts import GCPnts_UniformAbscissa
+
+    step_count = max(2, int(math.ceil(length / max_step_mm)) + 1)
+    if len(raw_params) <= step_count:
+        uniform = GCPnts_UniformAbscissa()
+        uniform.Initialize(curve, step_count, first, last, 1.0e-9)
+        if uniform.IsDone() and uniform.NbPoints() >= 2:
+            return [float(uniform.Parameter(i)) for i in range(1, uniform.NbPoints() + 1)]
+    return _subdivide_params_by_step(curve, raw_params, max_step_mm)
+
+
+def _subdivide_params_by_step(curve: BRepAdaptor_Curve, raw_params: list[float], max_step_mm: float) -> list[float]:
+    """Ensure deflection-sampled parameters never leave spans exceeding *max_step_mm*."""
+    out = [raw_params[0]]
+    for left, right in zip(raw_params, raw_params[1:], strict=False):
+        span = abs(float(GCPnts_AbscissaPoint.Length_s(curve, left, right, 1.0e-9)))
+        n_div = max(1, math.ceil(span / max_step_mm))
+        for k in range(1, n_div + 1):
+            out.append(left + (right - left) * k / n_div)
+    return out
+
+
+def _reverse_edge_samples(
+    samples: list[tuple[Vector3, Vector3, float, float]],
+) -> list[tuple[Vector3, Vector3, float, float]]:
+    total = samples[-1][3]
+    return [
+        (pt, (-tx, -ty, -tz), param, total - dist)
+        for pt, (tx, ty, tz), param, dist in reversed(samples)
+    ]
+
+
+def _auto_orient_chain(
+    sampled_edges: list[list[tuple[Vector3, Vector3, float, float]]],
+    tolerance: float,
+) -> None:
+    """Auto-orient adjacent edges head-to-tail when swapping matches within *tolerance*."""
+    if len(sampled_edges) < 2:
+        return
+    # Orient first edge if reversing it connects cleanly to the second edge.
+    e0, e1 = sampled_edges[0], sampled_edges[1]
+    if (
+        math.dist(e0[-1][0], e1[0][0]) > tolerance
+        and math.dist(e0[-1][0], e1[-1][0]) > tolerance
+        and min(math.dist(e0[0][0], e1[0][0]), math.dist(e0[0][0], e1[-1][0])) <= tolerance
+    ):
+        sampled_edges[0] = _reverse_edge_samples(e0)
+    for idx in range(1, len(sampled_edges)):
+        prev_end = sampled_edges[idx - 1][-1][0]
+        cur = sampled_edges[idx]
+        if math.dist(prev_end, cur[0][0]) > tolerance and math.dist(prev_end, cur[-1][0]) <= tolerance:
+            sampled_edges[idx] = _reverse_edge_samples(cur)
+
+
+def extend_tangent_edge_chain(
+    model: CadModel,
+    seed_edge_ids: tuple[str, ...] | list[str],
+    *,
+    max_angle_deg: float = 5.0,
+    tolerance_mm: float = 0.01,
+) -> tuple[str, ...]:
+    """Extend *seed_edge_ids* along connected G1-tangent edges (angle <= *max_angle_deg*)."""
+    if not seed_edge_ids:
+        return ()
+    cos_limit = math.cos(math.radians(max(0.0, float(max_angle_deg))))
+    chain = [eid for eid in seed_edge_ids if eid in model.edge_shapes]
+    visited = set(chain)
+    while chain:
+        extended = _try_extend_end(model, chain[-1], visited, cos_limit, tolerance_mm, at_start=False)
+        if extended is not None:
+            chain.append(extended)
+            visited.add(extended)
+            continue
+        extended = _try_extend_end(model, chain[0], visited, cos_limit, tolerance_mm, at_start=True)
+        if extended is not None:
+            chain.insert(0, extended)
+            visited.add(extended)
+            continue
+        break
+    return tuple(chain)
+
+
+def _edge_end_frame(shape: object, at_start: bool) -> tuple[Vector3, Vector3]:
+    curve = BRepAdaptor_Curve(shape)
+    param = float(curve.FirstParameter() if at_start else curve.LastParameter())
+    pt, deriv = gp_Pnt(), gp_Vec()
+    curve.D1(param, pt, deriv)
+    t = _unit((float(deriv.X()), float(deriv.Y()), float(deriv.Z())), "curve.tangent_degenerate")
+    return _point(pt), ((-t[0], -t[1], -t[2]) if at_start else t)
+
+
+def _try_extend_end(model: CadModel, edge_id: str, visited: set[str], cos_limit: float, tol: float, *, at_start: bool) -> str | None:
+    end_pt, end_tan = _edge_end_frame(model.edge_shapes[edge_id], at_start=at_start)
+    best: tuple[float, str] | None = None
+    for cand_id, cand_shape in model.edge_shapes.items():
+        if cand_id in visited:
+            continue
+        for cand_at_start in (True, False):
+            c_pt, c_tan = _edge_end_frame(cand_shape, at_start=cand_at_start)
+            if math.dist(end_pt, c_pt) > tol:
+                continue
+            outward = (-c_tan[0], -c_tan[1], -c_tan[2])
+            align = _dot(end_tan, outward)
+            if align >= cos_limit and (best is None or align > best[0]):
+                best = (align, cand_id)
+    return None if best is None else best[1]
 
 
 def _validate_chain(
@@ -230,23 +358,44 @@ def _validate_chain(
             )
 
 
-def _validate_normal_source(model: CadModel, geometry: CurveGeometrySelection) -> str:
+def _validate_normal_source(model: CadModel, geometry: CurveGeometrySelection) -> tuple[str, ...]:
     if geometry.normal_mode == "specified":
         if geometry.specified_normal is None:
             raise CurveGeometryError("curve.normal_missing")
-        return ""
-    if geometry.normal_face is None:
+        return ()
+    if geometry.support_face_ids:
+        face_ids = geometry.support_face_ids
+    elif geometry.normal_face is not None:
+        face_ids = (geometry.normal_face.object_id,)
+    else:
         raise CurveGeometryError("curve.normal_face_missing")
-    face_id = geometry.normal_face.object_id
-    if face_id not in model.face_map or face_id not in model.face_shapes:
-        raise CurveGeometryError("curve.normal_face_missing", face_id)
+    for face_id in face_ids:
+        if face_id not in model.face_map or face_id not in model.face_shapes:
+            raise CurveGeometryError("curve.normal_face_missing", face_id)
     for selected in geometry.edges:
         edge = model.edge_map.get(selected.edge.object_id)
-        if edge is None or face_id not in edge.face_ids:
+        if edge is None or not any(fid in edge.face_ids for fid in face_ids):
             raise CurveGeometryError(
-                "curve.normal_face_not_adjacent", selected.edge.object_id, face_id
+                "curve.normal_face_not_adjacent", selected.edge.object_id, ",".join(face_ids)
             )
-    return face_id
+    return face_ids
+
+
+def _nearest_face_normal(model: CadModel, face_ids: tuple[str, ...], point: Vector3) -> Vector3:
+    if len(face_ids) == 1:
+        return _face_normal(model, face_ids[0], point)
+    best_fid = face_ids[0]
+    best_dist = math.inf
+    qp = gp_Pnt(*point)
+    for fid in face_ids:
+        surface = BRep_Tool.Surface_s(model.face_shapes[fid])
+        projector = GeomAPI_ProjectPointOnSurf(qp, surface)
+        if projector.NbPoints() >= 1:
+            dist = float(projector.LowerDistance())
+            if dist < best_dist:
+                best_dist = dist
+                best_fid = fid
+    return _face_normal(model, best_fid, point)
 
 
 def _face_normal(model: CadModel, face_id: str, point: Vector3) -> Vector3:
@@ -315,11 +464,38 @@ def _checkpoint(cancelled: CancelCheck | None) -> None:
         raise GenerationCancelled("Curve generation cancelled")
 
 
+def project_point_to_face_group(model: CadModel, face_ids: tuple[str, ...], point: Vector3) -> Vector3:
+    """Project *point* to the nearest valid trimmed face across CAD seams."""
+    if not face_ids:
+        raise CurveGeometryError("curve.normal_face_missing")
+    if len(face_ids) == 1:
+        return project_point_to_face(model, face_ids[0], point)
+    best: tuple[float, Vector3] | None = None
+    qp = gp_Pnt(*point)
+    for fid in face_ids:
+        face = model.face_shapes.get(fid)
+        if face is None:
+            continue
+        projector = GeomAPI_ProjectPointOnSurf(qp, BRep_Tool.Surface_s(face))
+        if projector.NbPoints() < 1:
+            continue
+        projected = projector.NearestPoint()
+        if BRepClass_FaceClassifier(face, projected, 1.0e-7).State() in {TopAbs_IN, TopAbs_ON}:
+            dist = float(projector.LowerDistance())
+            if best is None or dist < best[0]:
+                best = (dist, _point(projected))
+    if best is None:
+        raise CurveGeometryError("curve.offset_outside_face", ",".join(face_ids), "offset crosses trimmed face group")
+    return best[1]
+
+
 __all__ = [
     "CurveGeometryError",
     "CurvePlan",
     "CurveSample",
     "build_curve_plan",
+    "extend_tangent_edge_chain",
     "face_normal_at",
     "project_point_to_face",
+    "project_point_to_face_group",
 ]

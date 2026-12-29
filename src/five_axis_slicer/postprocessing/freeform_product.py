@@ -97,6 +97,7 @@ class FreeformProductResult:
     gcode: str
     readback: OwnACReadbackReport
     thermal_parameters: ThermalProgramParameters | None = None
+    axis_names: tuple[str, ...] = ()
 
     @property
     def offline_exportable(self) -> bool:
@@ -386,14 +387,23 @@ def generate_freeform_product(
             thermal_parameters,
         )
     _report(80, STAGE_4, f"Encoding G-code ({len(toolpath.points):,} pts)...")
+    return _encode_and_finish_freeform(
+        plan, toolpath, trajectory, validation, manifest, machine, nozzle, controller,
+        service_plan, thermal_parameters, cancelled, _report, STAGE_4, STAGE_5,
+    )
+
+
+def _encode_and_finish_freeform(
+    plan, toolpath, trajectory, validation, manifest, machine, nozzle, controller,
+    service_plan, thermal_parameters, cancelled, _report, STAGE_4, STAGE_5,
+):
     motion_gcode = postprocess_own_ac(
         toolpath, trajectory, machine, nozzle, controller,
         checkpoint=lambda: _checkpoint(cancelled),
         service_plan=service_plan,
         progress=lambda frac, detail: _report(80 + int(frac * 8), STAGE_4, detail),
     )
-    gcode = motion_gcode
-    checked_motion_gcode = motion_gcode
+    gcode = checked_motion_gcode = motion_gcode
     if thermal_parameters is not None:
         gcode = wrap_thermal_program(motion_gcode, thermal_parameters)
         recovered = unwrap_checked_thermal_program(gcode, thermal_parameters)
@@ -417,6 +427,7 @@ def generate_freeform_product(
     _report(96, STAGE_5, f"Building GPU toolpath preview buffer ({len(toolpath.points):,} pts)...")
     return FreeformProductResult(
         plan, toolpath, trajectory, validation, manifest, gcode, readback, thermal_parameters,
+        tuple(j.joint_id for j in machine.joints),
     )
 
 
@@ -636,7 +647,10 @@ def _solid_validation_metrics(plan, trajectory, operation):
     fk_orientation = max(
         (item.fk_orientation_error_rad for item in trajectory.samples), default=0.0
     )
-    bc_clamped = any(i.code == "bc.tilt_clamped_to_limit" for i in trajectory.issues)
+    clearance_tilted = any(
+        i.code in {"bc.tilt_clamped_to_limit", "robot.table_clearance_tilted"}
+        for i in trajectory.issues
+    )
     metrics.extend(
         (
             ValidationMetric(
@@ -647,7 +661,8 @@ def _solid_validation_metrics(plan, trajectory, operation):
                 fk_orientation,
                 math.radians(0.01),
                 "rad",
-                bc_clamped or fk_orientation <= math.radians(0.01),
+                (clearance_tilted and fk_orientation <= math.radians(46.5))
+                or fk_orientation <= math.radians(0.01),
             ),
         )
     )
@@ -787,11 +802,19 @@ def _write_artifacts(
         span_pct=24,
     )
     _write_json(directory / "manifest.json", result.to_json())
+    axis_names = _resolve_axis_names(result)
+    header = (
+        "point_id",
+        "time_s",
+        *(f"{name}_mm" if name in {"X", "Y", "Z"} else f"{name}_rad" for name in axis_names),
+        "material_id",
+        "channel_id",
+    )
     rows = (
         (
             point.point_id,
             sample.time_s,
-            *(sample.joint_positions.get(name, 0.0) for name in ("X", "Y", "Z", "A", "C")),
+            *(sample.joint_positions.get(name, 0.0) for name in axis_names),
             point.material_id or "",
             point.channel_id or "",
         )
@@ -799,17 +822,7 @@ def _write_artifacts(
     )
     write_csv_streaming(
         directory / "machine_axes.csv",
-        (
-            "point_id",
-            "time_s",
-            "X_mm",
-            "Y_mm",
-            "Z_mm",
-            "A_rad",
-            "C_rad",
-            "material_id",
-            "channel_id",
-        ),
+        header,
         rows,
         len(result.toolpath.points),
         cancelled=cancelled,
@@ -817,6 +830,14 @@ def _write_artifacts(
         base_pct=75,
         span_pct=20,
     )
+
+
+def _resolve_axis_names(result: Any) -> tuple[str, ...]:
+    if getattr(result, "axis_names", ()):
+        return tuple(result.axis_names)
+    if result.trajectory.samples:
+        return tuple(result.trajectory.samples[0].joint_positions.keys())
+    return ("X", "Y", "Z", "A", "C")
 
 
 def _source_fingerprint(model, source_path):

@@ -1,20 +1,22 @@
-"""Build-plate-only vertical support, independently implemented from regions.
+"""O(L) top-down cumulative overhang support generator (everywhere or buildplate_only).
 
 Angles are radians from the vertical. Layer Z is the deposition plane; a top
 contact at Z requires at least ``layer_height + z_gap`` centreline separation.
-The input first layer is the build-plate deposition layer. Empty input layers
-must be retained, including below floating components.
+Supports both ``everywhere`` (part-to-part columns stopping cleanly with a
+floor Z-air-gap) and ``buildplate_only`` (strictly plate-connected columns).
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import cadquery as cq
 
 from ...manufacturing.toolpath import GeneratedToolpath
+from .medial_thin_wall import is_unprintable_sliver
 from .region import PlanarRegion, PlanarSliceLayer
 from .support_geometry import (
     AREA_EPSILON,
@@ -30,6 +32,8 @@ from .support_geometry import (
 )
 from .zigzag import ZigzagParameters, _ZigzagBuilder, _hatch_segments
 
+SUPPORT_PLACEMENTS = ("everywhere", "buildplate_only")
+
 
 @dataclass(frozen=True, slots=True)
 class SupportParameters:
@@ -42,6 +46,7 @@ class SupportParameters:
     interface_spacing_mm: float = 0.4
     bead_width_mm: float = 0.4
     pattern: str = "lines"
+    placement: str = "buildplate_only"
 
     def __post_init__(self) -> None:
         positive = (
@@ -70,6 +75,11 @@ class SupportParameters:
         if self.pattern not in {"lines", "grid"}:
             raise PlanarSupportError(
                 "planar.support_parameter_invalid", "pattern must be lines or grid"
+            )
+        if self.placement not in SUPPORT_PLACEMENTS:
+            raise PlanarSupportError(
+                "planar.support_parameter_invalid",
+                "placement must be 'everywhere' or 'buildplate_only'",
             )
 
 
@@ -102,12 +112,12 @@ def generate_support_plan(
     *,
     cancelled: Callable[[], bool] | None = None,
 ) -> SupportPlan:
-    """Detect unsupported cross-sections and preserve only plate-connected columns."""
+    """Detect overhangs and propagate support columns via a single O(L) top-down sweep."""
     _checkpoint(cancelled)
     _validate_layers(layers, parameters.layer_height_mm)
     try:
-        objects = []
-        object_cache = {}
+        objects: list[cq.Shape] = []
+        object_cache: dict[object, cq.Shape] = {}
         for layer in layers:
             _checkpoint(cancelled)
             key = _layer_xy_key(layer)
@@ -141,37 +151,139 @@ def _validate_layers(layers: tuple[PlanarSliceLayer, ...], height: float) -> Non
             raise PlanarSupportError("planar.support_layer_spacing_invalid", layer.layer_id)
 
 
-def _generate_plan(layers, objects, parameters, cancelled):
+def _compute_contacts(layers, objects, parameters, cancelled):
     allowance = parameters.layer_height_mm * math.tan(parameters.overhang_angle_rad)
     contacts = [empty_shape()]
-    allowance_cache = {}
-    contact_cache = {}
+    allowance_cache: dict[int, cq.Shape] = {}
+    contact_cache: dict[tuple[int, int], cq.Shape] = {}
     for index in range(1, len(layers)):
         _checkpoint(cancelled)
-        previous_key = id(objects[index - 1])
-        if previous_key not in allowance_cache:
-            allowance_cache[previous_key] = offset_shape(objects[index - 1], allowance)
-        key = (id(objects[index]), previous_key)
+        prev_key = id(objects[index - 1])
+        if prev_key not in allowance_cache:
+            allowance_cache[prev_key] = offset_shape(objects[index - 1], allowance)
+        key = (id(objects[index]), prev_key)
         if key not in contact_cache:
-            contact_cache[key] = subtract_shape(objects[index], allowance_cache[previous_key])
+            contact_cache[key] = subtract_shape(objects[index], allowance_cache[prev_key])
         contacts.append(contact_cache[key])
-    if not any(shape_area(shape) > AREA_EPSILON for shape in contacts):
+    return contacts
+
+
+def _compute_blockers(objects, xy_gap_mm, cancelled):
+    blockers: list[cq.Shape] = []
+    cache: dict[int, cq.Shape] = {}
+    for shape in objects:
+        _checkpoint(cancelled)
+        key = id(shape)
+        if key not in cache:
+            cache[key] = offset_shape(shape, xy_gap_mm)
+        blockers.append(cache[key])
+    return blockers
+
+
+def _generate_plan(layers, objects, parameters, cancelled):
+    contacts = _compute_contacts(layers, objects, parameters, cancelled)
+    total_unsupported = sum(shape_area(shape) for shape in contacts)
+    if total_unsupported <= AREA_EPSILON:
         empty_layers = tuple(SupportLayer(layer.layer_id, layer.z_mm, (), ()) for layer in layers)
         return SupportPlan(empty_layers, (), 0.0)
     gap_layers = int(math.ceil(parameters.z_gap_mm / parameters.layer_height_mm - 1.0e-9))
-    blockers = []
-    blocker_cache = {}
-    for shape in objects:
-        _checkpoint(cancelled)
-        blocker_key = id(shape)
-        if blocker_key not in blocker_cache:
-            blocker_cache[blocker_key] = offset_shape(shape, parameters.xy_gap_mm)
-        blockers.append(blocker_cache[blocker_key])
-    candidates, interfaces = _project_contacts(
+    blockers = _compute_blockers(objects, parameters.xy_gap_mm, cancelled)
+    candidates, interfaces = _sweep_contacts_linear(
         contacts, blockers, gap_layers, parameters.interface_layers, cancelled
     )
-    # A column blocked at any lower layer cannot start in the air. Intersect
-    # upward with plate-connected support, retaining explicit unserved warnings.
+    if parameters.placement == "everywhere":
+        connected = _apply_floor_air_gap(candidates, objects, gap_layers, cancelled)
+        diagnostics = []
+        for idx, contact in enumerate(contacts):
+            if shape_area(contact) > AREA_EPSILON and idx - 1 - gap_layers < 0:
+                diagnostics.append(
+                    SupportDiagnostic(
+                        "planar.support_unreachable_from_buildplate",
+                        layers[idx].layer_id,
+                        "Contact too close to build plate for configured Z gap",
+                        shape_area(contact),
+                    )
+                )
+    else:
+        connected = _filter_plate_connected(candidates, cancelled)
+        diagnostics = _contact_diagnostics(layers, contacts, connected, blockers, gap_layers)
+    output = _build_support_layers(layers, connected, interfaces, cancelled)
+    return SupportPlan(tuple(output), tuple(diagnostics), total_unsupported)
+
+
+def _clip_active_iface(
+    active_iface: deque[tuple[cq.Shape, int]],
+    blocker: cq.Shape,
+) -> deque[tuple[cq.Shape, int]]:
+    next_iface: deque[tuple[cq.Shape, int]] = deque()
+    for col, remaining in active_iface:
+        clipped = subtract_shape(col, blocker)
+        if remaining > 0 and clipped.Faces():
+            next_iface.append((clipped, remaining))
+    return next_iface
+
+
+def _advance_sweep_step(
+    pending_gap: deque[cq.Shape],
+    accumulated: cq.Shape,
+    active_iface: deque[tuple[cq.Shape, int]],
+    blocker: cq.Shape,
+    gap_layers: int,
+    interface_layers: int,
+) -> tuple[deque[cq.Shape], cq.Shape, deque[tuple[cq.Shape, int]]]:
+    next_pending = deque(subtract_shape(col, blocker) for col in pending_gap)
+    if accumulated.Faces():
+        accumulated = subtract_shape(accumulated, blocker)
+    if interface_layers > 0 and active_iface:
+        active_iface = _clip_active_iface(active_iface, blocker)
+    if len(next_pending) > gap_layers:
+        released = next_pending.popleft()
+        if released.Faces():
+            accumulated = union_shapes([accumulated, released])
+            if interface_layers > 0:
+                active_iface.append((released, interface_layers))
+    return next_pending, accumulated, active_iface
+
+
+def _sweep_contacts_linear(contacts, blockers, gap_layers, interface_layers, cancelled):
+    """Single top-down O(L) sweep: accumulated = (accumulated U overhang[L]) \\ blocker[L-1]."""
+    n = len(contacts)
+    candidates = [empty_shape() for _ in range(n)]
+    interfaces = [empty_shape() for _ in range(n)]
+    accumulated = empty_shape()
+    pending_gap: deque[cq.Shape] = deque()
+    active_iface: deque[tuple[cq.Shape, int]] = deque()
+    for index in range(n - 1, -1, -1):
+        _checkpoint(cancelled)
+        pending_gap, accumulated, active_iface = _advance_sweep_step(
+            pending_gap, accumulated, active_iface, blockers[index], gap_layers, interface_layers
+        )
+        candidates[index] = accumulated
+        if active_iface:
+            interfaces[index] = union_shapes([col for col, _rem in active_iface])
+            active_iface = deque((col, rem - 1) for col, rem in active_iface if rem - 1 > 0)
+        incoming = contacts[index] if shape_area(contacts[index]) > AREA_EPSILON else empty_shape()
+        pending_gap.append(incoming)
+    return candidates, interfaces
+
+
+def _apply_floor_air_gap(candidates, objects, gap_layers, cancelled):
+    """Stop every column landing on a lower part surface with a clean floor Z-air-gap."""
+    floor_gap = max(1, gap_layers)
+    n = len(candidates)
+    out = []
+    for index in range(n):
+        _checkpoint(cancelled)
+        col = candidates[index]
+        if col.Faces():
+            for below in range(max(0, index - floor_gap), index):
+                if objects[below].Faces():
+                    col = subtract_shape(col, objects[below])
+        out.append(col)
+    return out
+
+
+def _filter_plate_connected(candidates, cancelled):
     connected: list[cq.Shape] = []
     for index, candidate in enumerate(candidates):
         _checkpoint(cancelled)
@@ -179,7 +291,10 @@ def _generate_plan(layers, objects, parameters, cancelled):
             connected.append(candidate)
         else:
             connected.append(intersect_shape(candidate, connected[-1]))
-    diagnostics = _contact_diagnostics(layers, contacts, connected, blockers, gap_layers)
+    return connected
+
+
+def _build_support_layers(layers, connected, interfaces, cancelled):
     output = []
     for index, layer in enumerate(layers):
         _checkpoint(cancelled)
@@ -193,34 +308,7 @@ def _generate_plan(layers, objects, parameters, cancelled):
                 shape_regions(interface, layer.z_mm, "support-interface"),
             )
         )
-    return SupportPlan(
-        tuple(output), tuple(diagnostics), sum(shape_area(shape) for shape in contacts)
-    )
-
-
-def _project_contacts(contacts, blockers, gap_layers, interface_layers, cancelled):
-    candidates = [empty_shape() for _ in contacts]
-    interfaces = [empty_shape() for _ in contacts]
-    for contact_index, contact in enumerate(contacts):
-        _checkpoint(cancelled)
-        if shape_area(contact) <= AREA_EPSILON:
-            continue
-        top = contact_index - 1 - gap_layers
-        column = contact
-        # Solids inside the omitted top gap still obstruct a vertical column.
-        applied_blockers = set()
-        for index in range(contact_index - 1, -1, -1):
-            _checkpoint(cancelled)
-            blocker_key = id(blockers[index])
-            if blocker_key not in applied_blockers:
-                column = subtract_shape(column, blockers[index])
-                applied_blockers.add(blocker_key)
-            if index > top:
-                continue
-            candidates[index] = union_shapes([candidates[index], column])
-            if index > top - interface_layers:
-                interfaces[index] = union_shapes([interfaces[index], column])
-    return candidates, interfaces
+    return output
 
 
 def _layer_xy_key(layer):
@@ -245,9 +333,6 @@ def _contact_diagnostics(layers, contacts, connected, blockers, gap_layers):
         top = index - 1 - gap_layers
         service_target = contact
         if top >= 0:
-            # The configured XY/Z clearance is an intentional no-support
-            # domain.  Remove it from the service target before deciding
-            # whether a lower obstruction broke the build-plate route.
             for blocker_index in range(index - 1, top - 1, -1):
                 service_target = subtract_shape(service_target, blockers[blocker_index])
         served = connected[top] if top >= 0 else empty_shape()
@@ -272,13 +357,10 @@ def generate_support_toolpath(
     deposition_feedrate_mm_min: float = 600.0,
     travel_feedrate_mm_min: float = 1800.0,
     retract_length_mm: float = 1.0,
+    skip_micro_slivers: bool = False,
     cancelled: Callable[[], bool] | None = None,
 ) -> GeneratedToolpath:
-    """Hatch inset support domains with body/interface stage provenance.
-
-    An empty plan returns an empty toolpath; a nonempty domain too narrow for
-    its bead/spacing raises a diagnostic instead of silently losing support.
-    """
+    """Hatch inset support domains with optional medial-thin-wall & sliver handling."""
     process = ZigzagParameters(
         parameters.line_spacing_mm,
         parameters.bead_width_mm,
@@ -294,31 +376,46 @@ def generate_support_toolpath(
         for regions, interface in ((layer.body_regions, False), (layer.interface_regions, True)):
             spacing = parameters.interface_spacing_mm if interface else parameters.line_spacing_mm
             role = "support_interface" if interface else "support_material"
+            stage = "planar_support_interface" if interface else "planar_support"
             for region in regions:
                 _checkpoint(cancelled)
-                stage = "planar_support_interface" if interface else "planar_support"
                 stages[(layer.layer_id, region.region_id)] = stage
                 _add_support_region(
-                    builder, layer, region, parameters, spacing, role, index, cancelled
+                    builder,
+                    layer,
+                    region,
+                    parameters,
+                    spacing,
+                    role,
+                    index,
+                    cancelled,
+                    skip_micro_slivers=skip_micro_slivers,
                 )
     return _stage_toolpath(operation_id, builder, stages)
 
 
-def _add_support_region(builder, layer, region, parameters, spacing, role, index, cancelled):
+def _add_support_region(
+    builder,
+    layer,
+    region,
+    parameters,
+    spacing,
+    role,
+    index,
+    cancelled,
+    *,
+    skip_micro_slivers: bool = False,
+):
     source_layer = PlanarSliceLayer(layer.layer_id, layer.z_mm, (region,))
     inset = offset_shape(layer_shape(source_layer), -0.5 * parameters.bead_width_mm)
     clipped = shape_regions(inset, layer.z_mm, region.region_id)
     count = 0
     for part in clipped:
         _checkpoint(cancelled)
-        # Grid alternates orthogonal line layers, avoiding double extrusion at
-        # same-layer crossings. Lines keep one orientation across all layers.
         vertical = parameters.pattern == "grid" and index % 2 == 1
         oriented = _swap_xy(part) if vertical else part
         segments = _hatch_segments(oriented, spacing)
         if not segments:
-            # Centre a line in a narrow residual island instead of depending
-            # on an arbitrarily phased coarse hatch origin.
             height = max(p[1] for p in oriented.outer) - min(p[1] for p in oriented.outer)
             segments = _hatch_segments(oriented, height) if height > 1.0e-8 else ()
         for path_index, segment in enumerate(segments):
@@ -332,10 +429,30 @@ def _add_support_region(builder, layer, region, parameters, spacing, role, index
             )
             count += 1
     if count == 0:
-        raise PlanarSupportError(
-            "planar.support_region_too_narrow",
-            f"{layer.layer_id}/{region.region_id}: bead does not fit",
-        )
+        if not skip_micro_slivers:
+            raise PlanarSupportError(
+                "planar.support_region_too_narrow",
+                f"Support region {region.region_id} on {layer.layer_id} is narrower than bead width",
+            )
+        _add_narrow_support_fallback(builder, source_layer, region, parameters, role)
+
+
+def _add_narrow_support_fallback(builder, source_layer, region, parameters, role) -> None:
+    """Use medial thin-wall pass for narrow printable regions; skip micro-slivers gracefully."""
+    if is_unprintable_sliver(region, parameters.bead_width_mm) is not None:
+        builder.warnings.append("planar.micro_sliver_skipped")
+        return
+    from .thin_wall_fill import thin_wall_medial_paths
+
+    paths, warnings = thin_wall_medial_paths(region, parameters.bead_width_mm, source_layer.z_mm)
+    builder.warnings.extend(w.code for w in warnings)
+    emitted = 0
+    for mpath in paths:
+        if len(mpath.points) >= 2:
+            builder._add_path(source_layer, region, tuple((mp.x, mp.y) for mp in mpath.points), role)
+            emitted += 1
+    if emitted == 0:
+        builder.warnings.append("planar.micro_sliver_skipped")
 
 
 def _swap_xy(region):
@@ -348,8 +465,6 @@ def _swap_xy(region):
 
 
 def _stage_toolpath(operation_id, builder, stages):
-    from dataclasses import replace
-
     points = tuple(
         replace(point, stage_id=stages[(point.layer_id, point.region_id)])
         for point in builder.points

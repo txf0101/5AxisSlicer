@@ -156,11 +156,12 @@ class SimulationService:
         validator = MotionValidator(scene, profile, geometries,
                                     minimum_u_span=self.minimum_u_span,
                                     max_queries=self.max_queries_per_pair)
-        if not self.fast_fcl and any(shape.nozzle_profile is not None for shape in geometries.values()):
+        has_nozzle_occt = any(shape.nozzle_profile is not None for shape in geometries.values())
+        if not self.fast_fcl and has_nozzle_occt:
             validator.backend.backend_id += "+" + NominalMaterialBackend.backend_id
         candidates, pairs, ignored = self._scene_pairs(scene, geometries)
         unknown = self._initial_unknown(scene, source, geometries, input_issues)
-        if self.fast_fcl:
+        if self.fast_fcl and has_nozzle_occt:
             unknown.append("fast_fcl_screening_mode")
         state = _RunState(validator, candidates, pairs, ignored, unknown, [],
                           MaterialLedger(machine=profile), [0, 0, 0, 0])
@@ -650,8 +651,8 @@ class ReplayCursor:
 class SimulationJobOwner:
     """Atomic publication, cancellation and stale detection for background callers."""
 
-    def __init__(self, service: SimulationService | None = None) -> None:
-        self.service = service or SimulationService()
+    def __init__(self, service: SimulationService | None = None, *, fast_fcl: bool = True) -> None:
+        self.service = service or SimulationService(fast_fcl=fast_fcl)
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self.current: SimulationResult | None = None
@@ -761,3 +762,147 @@ def _deposit_key(item: DepositStep | None) -> dict[str, Any] | None:
     if item.curve_command is None:
         payload.pop("curve_command")
     return payload
+
+
+def _ta_to_segments_and_deposits(
+    ta: Any,
+    link_id: str,
+    ext_code: int,
+) -> tuple[tuple[SimulationSegment, ...], tuple[DepositStep | None, ...]]:
+    segments: list[SimulationSegment] = []
+    deposits: list[DepositStep | None] = []
+    for i in range(int(ta.count)):
+        rs, re_ = ta.rotary_starts[i], ta.rotary_ends[i]
+        q0 = {"X": float(ta.starts[i, 0]), "Y": float(ta.starts[i, 1]), "Z": float(ta.starts[i, 2]),
+              "A": math.radians(float(rs[0])) if rs.size >= 1 else 0.0,
+              "C": math.radians(float(rs[2])) if rs.size >= 3 else 0.0}
+        q1 = {"X": float(ta.ends[i, 0]), "Y": float(ta.ends[i, 1]), "Z": float(ta.ends[i, 2]),
+              "A": math.radians(float(re_[0])) if re_.size >= 1 else 0.0,
+              "C": math.radians(float(re_[2])) if re_.size >= 3 else 0.0}
+        is_ext = int(ta.move_codes[i]) == ext_code
+        segments.append(SimulationSegment(q0, q1, "extrude" if is_ext else "travel", nc_line=max(1, int(ta.line_numbers[i]))))
+        if is_ext:
+            w, h = max(0.05, float(ta.widths[i])), max(0.02, float(ta.heights[i]))
+            p0, p1 = (q0["X"], q0["Y"], q0["Z"]), (q1["X"], q1["Y"], q1["Z"])
+            deposits.append(DepositStep(i, p0, p1, link_id, f"L{int(ta.layers[i])}", "extrude", max(0.0, math.dist(p0, p1) * w * h), w, h))
+        else:
+            deposits.append(None)
+    return tuple(segments), tuple(deposits)
+
+
+def _preview_to_segments_and_deposits(
+    preview: Any,
+    profile: MachineProfile,
+) -> tuple[tuple[SimulationSegment, ...], tuple[DepositStep | None, ...]]:
+    from ..gcode_preview import MOVE_CODES
+
+    link_id = profile.workpiece_link_id or profile.root_link_id
+    ta = getattr(preview, "timeline_arrays", None)
+    if ta is not None and ta.count > 0:
+        return _ta_to_segments_and_deposits(ta, link_id, MOVE_CODES["extrude"])
+    segments: list[SimulationSegment] = []
+    deposits: list[DepositStep | None] = []
+    seq = getattr(preview, "timeline", None) or getattr(preview, "segments", None) or ()
+    for i, s in enumerate(seq):
+        q0 = {"X": float(s.start[0]), "Y": float(s.start[1]), "Z": float(s.start[2]),
+              "A": math.radians(float(s.rotary_start.get("A", 0.0))),
+              "C": math.radians(float(s.rotary_start.get("C", 0.0)))}
+        q1 = {"X": float(s.end[0]), "Y": float(s.end[1]), "Z": float(s.end[2]),
+              "A": math.radians(float(s.rotary_end.get("A", 0.0))),
+              "C": math.radians(float(s.rotary_end.get("C", 0.0)))}
+        is_ext = getattr(s, "move_type", "travel") == "extrude"
+        segments.append(SimulationSegment(q0, q1, "extrude" if is_ext else "travel", nc_line=max(1, int(getattr(s, "line_number", i + 1)))))
+        if is_ext:
+            w, h = max(0.05, float(getattr(s, "width", None) or 0.45)), max(0.02, float(getattr(s, "height", None) or 0.2))
+            deposits.append(DepositStep(i, s.start, s.end, link_id, f"L{int(getattr(s, 'layer', 0))}", "extrude", max(0.0, math.dist(s.start, s.end) * w * h), w, h))
+        else:
+            deposits.append(None)
+    return tuple(segments), tuple(deposits)
+
+
+def _product_to_segments_and_deposits(
+    toolpath: Any,
+    trajectory: Any,
+    profile: MachineProfile,
+) -> tuple[tuple[SimulationSegment, ...], tuple[DepositStep | None, ...]]:
+    link_id = profile.workpiece_link_id or profile.root_link_id
+    pts = toolpath.points
+    samples = trajectory.samples
+    segments: list[SimulationSegment] = []
+    deposits: list[DepositStep | None] = []
+    prev_q = dict(samples[0].joint_positions)
+    prev_t = float(samples[0].time_s)
+    for i, (pt, smp) in enumerate(zip(pts, samples)):
+        is_ext = pt.point_type == "deposition"
+        segments.append(SimulationSegment(
+            prev_q, dict(smp.joint_positions), "extrude" if is_ext else "travel",
+            time_start_s=prev_t, time_end_s=float(smp.time_s),
+        ))
+        if is_ext:
+            prior = pts[i - 1] if i else pt
+            w = float(pt.bead_width_mm or 0.45)
+            h = float(pt.layer_height_mm or 0.2)
+            ax = pt.nozzle_axis
+            deposits.append(DepositStep(
+                i, prior.position, pt.position, link_id, str(pt.layer_id), "extrude",
+                max(0.0, float(pt.material_volume_mm3 or 0.0)), w, h,
+                normal_link=(-float(ax[0]), -float(ax[1]), -float(ax[2])),
+            ))
+        else:
+            deposits.append(None)
+        prev_q, prev_t = dict(smp.joint_positions), float(smp.time_s)
+    return tuple(segments), tuple(deposits)
+
+
+def _extract_job_payload(
+    source_obj: Any,
+    active_profile: MachineProfile,
+    tool_length_mm: float,
+) -> tuple[SimulationSource, tuple[SimulationSegment, ...], tuple[DepositStep | None, ...], float]:
+    from .source import generated_source
+
+    if hasattr(source_obj, "toolpath") and hasattr(source_obj, "trajectory"):
+        tp, traj = source_obj.toolpath, source_obj.trajectory
+        segments, deposits = _product_to_segments_and_deposits(tp, traj, active_profile)
+        source = generated_source(tp, traj, initial_positions=dict(traj.samples[0].joint_positions))
+        return source, segments, deposits, float(getattr(traj, "tool_length_mm", None) or tool_length_mm)
+    segments, deposits = _preview_to_segments_and_deposits(source_obj, active_profile)
+    if not segments:
+        raise ValueError("preview contains no motion segments")
+    raw_fp = str(getattr(source_obj, "source_fingerprint", None) or "")
+    fp = raw_fp if len(raw_fp) == 64 else hashlib.sha256(str(source_obj).encode()).hexdigest()
+    source = SimulationSource("generated_toolpath", fp, "geometry_only", initial_positions=dict(segments[0].start_positions))
+    return source, segments, deposits, float(getattr(source_obj, "tool_length_mm", None) or tool_length_mm)
+
+
+def job_from_preview_or_product(
+    source_obj: Any,
+    profile: MachineProfile | None = None,
+    destination: str | Any = "simulation_job.json",
+    *,
+    nozzle_profile: Any | None = None,
+    tool_length_mm: float = 0.0,
+    max_segments: int | None = None,
+) -> Any:
+    """Build a ``SimulationJobInput`` for ANY workbench product or ``GCodePreview``.
+
+    Supports Planar, Tube, Curve, Freeform, and Rotary workbenches uniformly.
+    """
+    from ..manufacturing.machine import GENERIC_XYZAC_REFERENCE
+    from .illustrative import IllustrativeDimensions, build_illustrative_job
+
+    active_profile = profile or GENERIC_XYZAC_REFERENCE
+    if hasattr(source_obj, "toolpath") and hasattr(source_obj, "trajectory") and getattr(source_obj, "generation_context", None) is not None:
+        from .tube_bridge import job_from_tube_product
+
+        return job_from_tube_product(source_obj, active_profile, destination, max_segments=max_segments, nozzle_profile=nozzle_profile)
+    source, segments, deposits, eff_len = _extract_job_payload(source_obj, active_profile, tool_length_mm)
+    if max_segments is not None and len(segments) > max_segments:
+        segments, deposits = segments[:max_segments], deposits[:max_segments]
+    radius = next((s.diameter_mm / 2 for s in active_profile.build_surfaces if s.shape == "circle" and s.diameter_mm is not None), 75.0)
+    dims = IllustrativeDimensions(table_radius_mm=radius, base_width_mm=max(170.0, radius * 2.0 + 20.0), base_depth_mm=max(170.0, radius * 2.0 + 20.0))
+    return build_illustrative_job(
+        destination, source, segments, profile=active_profile,
+        deposit_steps=deposits, dimensions=dims,
+        tool_length_mm=eff_len, nozzle_profile=nozzle_profile,
+    )

@@ -294,14 +294,17 @@ def _build_regions(feature: TubeFeature, parameters: TubeProcessParameters) -> l
     result: list[TubeRegion] = []
     walked = 0.0
     for primitive in feature.centerline:
-        count = _primitive_region_count(primitive, parameters)
+        count = _primitive_region_count(primitive, parameters, feature.outer_radius_mm)
         for index in range(count):
             start = walked + primitive.length_mm * index / count
             end = walked + primitive.length_mm * (index + 1) / count
             _point, direction = feature.point_tangent_at((start + end) * 0.5)
             angle = abs(primitive.sweep_rad) / count if primitive.kind == "arc" else 0.0
-            radius = _arc_radius(primitive)
-            error = 0.0 if radius is None else radius * (1.0 - math.cos(angle * 0.5))
+            error = (
+                0.0
+                if primitive.kind != "arc"
+                else feature.outer_radius_mm * math.sin(angle * 0.5)
+            )
             result.append(
                 TubeRegion(
                     f"region-{len(result) + 1:04d}",
@@ -318,16 +321,22 @@ def _build_regions(feature: TubeFeature, parameters: TubeProcessParameters) -> l
 
 
 def _primitive_region_count(
-    primitive: CenterlinePrimitive, parameters: TubeProcessParameters
+    primitive: CenterlinePrimitive,
+    parameters: TubeProcessParameters,
+    outer_radius_mm: float | None = None,
 ) -> int:
     if primitive.kind == "line":
         return 1
     angle = abs(primitive.sweep_rad)
     angle_count = math.ceil(angle / math.radians(parameters.max_wedge_angle_deg))
-    radius = _arc_radius(primitive)
-    assert radius is not None
-    ratio = min(1.0, parameters.max_bead_height_error_mm / radius)
-    allowed = 2.0 * math.acos(max(-1.0, 1.0 - ratio))
+    if outer_radius_mm is not None and outer_radius_mm > 0.0:
+        ratio = min(1.0, parameters.max_bead_height_error_mm / outer_radius_mm)
+        allowed = 2.0 * math.asin(ratio)
+    else:
+        radius = _arc_radius(primitive)
+        assert radius is not None
+        ratio = min(1.0, parameters.max_bead_height_error_mm / radius)
+        allowed = 2.0 * math.acos(max(-1.0, 1.0 - ratio))
     error_count = math.ceil(angle / allowed) if allowed > 1.0e-12 else angle_count
     return max(1, angle_count, error_count)
 

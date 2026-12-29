@@ -130,9 +130,7 @@ def _build_adhesion_loops(
     first_layer: PlanarSliceLayer,
     params: AdhesionParameters,
 ) -> list[tuple[tuple[float, float], ...]]:
-    """Build outward-offset 2D loops for Skirt (convex hull) or Brim (per-region outer).
-    为裙边（整体凸包外扩）或边缘（各区域外轮廓外扩）生成 2D 闭合环。
-    """
+    """Build outward-offset 2D loops for Skirt (convex hull) or Brim (unioned outward offset)."""
     loops: list[tuple[tuple[float, float], ...]] = []
     if params.adhesion_type == "skirt":
         all_pts = [(p[0], p[1]) for reg in first_layer.regions for p in reg.outer[:-1]]
@@ -142,14 +140,35 @@ def _build_adhesion_loops(
         for idx in range(params.line_count):
             dist = params.skirt_distance_mm + (idx + 0.5) * params.bead_width_mm
             loops.append(_offset_ccw_loop_outward(hull, dist))
-    else:  # brim
-        for reg in first_layer.regions:
-            outer = _ensure_ccw([(p[0], p[1]) for p in reg.outer[:-1]])
-            if len(outer) < 3:
-                continue
-            for idx in range(params.line_count):
-                dist = (idx + 0.5) * params.bead_width_mm
-                loops.append(_offset_ccw_loop_outward(outer, dist))
+        return loops
+    return _build_unioned_brim_loops(first_layer, params)
+
+
+def _build_unioned_brim_loops(
+    first_layer: PlanarSliceLayer,
+    params: AdhesionParameters,
+) -> list[tuple[tuple[float, float], ...]]:
+    """Generate Brim rings via outward polygon offset + union so adjacent islands merge cleanly."""
+    from .support_geometry import PlanarSupportError, layer_shape, offset_shape, shape_regions
+
+    loops: list[tuple[tuple[float, float], ...]] = []
+    try:
+        base_shape = layer_shape(first_layer)
+        for idx in range(params.line_count):
+            dist = (idx + 0.5) * params.bead_width_mm
+            expanded = offset_shape(base_shape, dist)
+            for reg in shape_regions(expanded, first_layer.z_mm, f"brim-{idx}"):
+                loops.append(tuple((p[0], p[1]) for p in reg.outer[:-1]))
+        if loops:
+            return loops
+    except (PlanarSupportError, ValueError, RuntimeError):
+        loops.clear()
+    for reg in first_layer.regions:
+        outer = _ensure_ccw([(p[0], p[1]) for p in reg.outer[:-1]])
+        if len(outer) < 3:
+            continue
+        for idx in range(params.line_count):
+            loops.append(_offset_ccw_loop_outward(outer, (idx + 0.5) * params.bead_width_mm))
     return loops
 
 

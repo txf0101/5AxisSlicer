@@ -190,22 +190,40 @@ def _sync_named_spins(page: Any, vals: dict[str, Any]) -> None:
 def sync_craft_to_workbench(page: Any, window: Any, vals: dict[str, Any]) -> None:
     """Propagate shared craft & shell/infill values into any of the 5 workbenches."""
     from ..postprocessing.infill_bridge import set_active_infill_settings
+    from .viewport_ux_helpers import active_strategy_for_page, apply_craft_field_applicability
 
     infill = {k: vals[k] for k in _INFILL_KEYS if k in vals}
     window.active_infill_params = infill
+    window.active_craft_params = dict(vals)
     page._active_infill_params = dict(infill)
+    page._active_craft_params = dict(vals)
     if infill:
         set_active_infill_settings(infill)
     spins_map = getattr(page, "_spins", None) or getattr(page, "spins", None)
     if isinstance(spins_map, dict):
         _sync_spins_dict(spins_map, vals)
     _sync_named_spins(page, vals)
+    panel = getattr(page, "craft_panel", None)
+    if panel is not None:
+        wb_key = next(
+            (k for k in ("planar", "curve", "freeform", "rotary", "tube") if getattr(window, f"{k}_page", None) is page),
+            "",
+        )
+        if wb_key:
+            apply_craft_field_applicability(
+                panel,
+                wb_key,
+                active_strategy_for_page(page, wb_key),
+                language=str(getattr(page, "language", "zh")),
+            )
 
 
 def sync_tube_craft_values(page: Any, vals: dict[str, Any]) -> None:
     """Apply craft & shell/infill values into TubeSetupPage operation spins."""
     from ..postprocessing.infill_bridge import set_active_infill_settings
+    from .viewport_ux_helpers import active_strategy_for_page, apply_craft_field_applicability
 
+    page._active_craft_params = dict(vals)
     if "wall_loops" in vals:
         set_active_infill_settings(vals)
     spins = getattr(page, "_operation_parameter_spins", {})
@@ -224,6 +242,14 @@ def sync_tube_craft_values(page: Any, vals: dict[str, Any]) -> None:
     max_pass = getattr(page, "operation_maximum_pass_spacing_mm", None)
     if bead_w is not None and max_pass is not None and max_pass.value() > float(bead_w):
         max_pass.setValue(float(bead_w))
+    panel = getattr(page, "craft_panel", None)
+    if panel is not None:
+        apply_craft_field_applicability(
+            panel,
+            "tube",
+            active_strategy_for_page(page, "tube"),
+            language=str(getattr(page, "language", "zh")),
+        )
 
 
 def sync_craft_to_all_workbenches(window: Any, params: dict[str, Any]) -> None:

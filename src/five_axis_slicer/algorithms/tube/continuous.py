@@ -8,7 +8,7 @@ function also accepts sampled spatial curves with their analytic tangents.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from ...kinematics.xyzac import MachineAxisTrajectory, solve_xyzac_trajectory
@@ -91,12 +91,15 @@ def generate_continuous_toolpath(
     parameters: TubeProcessParameters,
     *,
     seam_angle_rad: float = 0.0,
+    nozzle_diameter_mm: float | None = None,
 ) -> GeneratedToolpath:
     """Generate one uninterrupted helix, with layer height as axial pitch.
 
-    Layer IDs track complete turns, with a partial final turn reaching the
-    exit. A single start seam avoids one retract/prime pair per layer. There
-    is an explicit approach and final retract/depart, carrying zero material.
+    Ramps the first turn smoothly from 0 -> 1.0 * pitch while keeping the TCP
+    at the top of the deposited bead (>= 0.5 * pitch above start port), tapers
+    flow proportionally on the start ramp and final flat-cap turn, and scales
+    local bead height/volume on curved sections by the Bishop/Frenet Jacobian
+    ``(1 - kappa . r_offset)``.
     """
     if not math.isfinite(seam_angle_rad):
         raise TubePlanningError("tube.continuous_seam_invalid", "seam must be finite")
@@ -104,8 +107,12 @@ def generate_continuous_toolpath(
         raise TubePlanningError("tube.safe_connection_clearance_insufficient", "bead envelope")
     _check_centerline(feature)
     distances = _continuous_distances(feature, parameters)
-    positions, normals = _helix_geometry(feature, parameters, distances, seam_angle_rad)
-    points = _helix_points(operation_id, parameters, distances, positions, normals)
+    positions, normals, flow_scales, local_heights = _helix_geometry(
+        feature, parameters, distances, seam_angle_rad, nozzle_diameter_mm=nozzle_diameter_mm
+    )
+    points = _helix_points(
+        operation_id, parameters, distances, positions, normals, flow_scales, local_heights
+    )
     events = _add_clearance_and_events(operation_id, parameters, points, normals)
     return GeneratedToolpath(
         f"{operation_id}-continuous-v2", operation_id, points=tuple(points), events=events
@@ -142,21 +149,66 @@ def _helix_geometry(
     parameters: TubeProcessParameters,
     distances: list[float],
     seam_angle_rad: float,
-) -> tuple[list[Vector3], list[Vector3]]:
+    *,
+    nozzle_diameter_mm: float | None = None,
+) -> tuple[list[Vector3], list[Vector3], list[float], list[float]]:
+    pitch = parameters.layer_height_mm
     samples = [feature.point_tangent_at(distance) for distance in distances]
     frames = rotation_minimizing_frames([x[0] for x in samples], [x[1] for x in samples])
     positions: list[Vector3] = []
     normals: list[Vector3] = []
-    for distance, frame in zip(distances, frames, strict=True):
-        angle = seam_angle_rad + 2.0 * math.pi * distance / parameters.layer_height_mm
-        normal = _add(
+    flow_scales: list[float] = []
+    local_heights: list[float] = []
+    for idx, (distance, frame) in enumerate(zip(distances, frames, strict=True)):
+        u = distance / pitch
+        angle = seam_angle_rad + 2.0 * math.pi * u
+        radial_unit = _add(
             _scale(frame.normal, math.cos(angle)), _scale(frame.binormal, math.sin(angle))
         )
-        positions.append(_add(frame.origin, _scale(normal, feature.path_radius_mm)))
-        # Radial direction locates the wall; axial growth defines the deposition
-        # surface and nozzle approach. These are different physical directions.
+        radial_offset = _scale(radial_unit, feature.path_radius_mm)
+        jacobian = _curvature_jacobian(frames, distances, idx, radial_offset)
+        local_h = pitch * jacobian
+        if nozzle_diameter_mm is not None and abs(jacobian - 1.0) > 1.0e-6:
+            local_h = max(0.15 * nozzle_diameter_mm, min(0.75 * nozzle_diameter_mm, local_h))
+        positions.append(_add(frame.origin, radial_offset))
         normals.append(frame.tangent)
-    return positions, normals
+        flow_scales.append(jacobian)
+        local_heights.append(max(1.0e-4, local_h))
+    return positions, normals, flow_scales, local_heights
+
+
+def _ramp_taper_scale(u: float, total_turns: float) -> float:
+    start_ramp = min(1.0, max(0.0, u))
+    if total_turns < 2.0:
+        return start_ramp
+    cap_ramp = min(1.0, max(0.0, total_turns - u))
+    return min(start_ramp, cap_ramp)
+
+
+def _tcp_bead_top_offset(distance_mm: float, pitch_mm: float, total_length_mm: float) -> float:
+    """Keep TCP at top-of-bead (>= 0.5 * pitch above start port, capped at exit)."""
+    u = distance_mm / pitch_mm
+    if u < 1.0:
+        # Ramp bead top smoothly from 0.5 * pitch to 1.0 * pitch without scraping z = 0.
+        desired = max(0.5 * pitch_mm, distance_mm)
+        return desired - distance_mm
+    return min(0.5 * pitch_mm, max(0.0, total_length_mm - distance_mm))
+
+
+def _curvature_jacobian(
+    frames: Sequence[RotationMinimizingFrame],
+    distances: Sequence[float],
+    index: int,
+    radial_offset: Vector3,
+) -> float:
+    left = max(0, index - 1)
+    right = min(len(frames) - 1, index + 1)
+    ds = distances[right] - distances[left]
+    if ds <= 1.0e-9:
+        return 1.0
+    kappa_vec = _scale(_sub(frames[right].tangent, frames[left].tangent), 1.0 / ds)
+    jacobian = 1.0 - _dot(kappa_vec, radial_offset)
+    return max(0.15, jacobian)
 
 
 def _helix_points(
@@ -165,6 +217,8 @@ def _helix_points(
     distances: list[float],
     positions: list[Vector3],
     normals: list[Vector3],
+    flow_scales: list[float],
+    local_heights: list[float],
 ) -> list[ToolpathPoint]:
     pitch = parameters.layer_height_mm
     points: list[ToolpathPoint] = []
@@ -175,6 +229,15 @@ def _helix_points(
         left, right = max(0, index - 1), min(len(positions) - 1, index + 1)
         tangent = _unit(_sub(positions[right], positions[left]))
         deposition = index > 0
+        seg_scale = 0.5 * (flow_scales[index - 1] + flow_scales[index]) if deposition else 0.0
+        vol = (
+            math.dist(positions[index - 1], position)
+            * parameters.bead_width_mm
+            * pitch
+            * seg_scale
+            if deposition
+            else 0.0
+        )
         points.append(
             ToolpathPoint(
                 point_id=f"point-{index + 2:07d}",
@@ -194,12 +257,8 @@ def _helix_points(
                     else parameters.travel_feedrate_mm_min
                 ),
                 bead_width_mm=parameters.bead_width_mm if deposition else None,
-                layer_height_mm=pitch if deposition else None,
-                material_volume_mm3=(
-                    math.dist(positions[index - 1], position) * parameters.bead_width_mm * pitch
-                    if deposition
-                    else 0.0
-                ),
+                layer_height_mm=local_heights[index] if deposition else None,
+                material_volume_mm3=vol,
             )
         )
     return points
@@ -265,16 +324,14 @@ def solve_continuous_xyzac_trajectory(
         tool_length_mm=tool_length_mm,
         T_workpiece_from_build=T_workpiece_from_build,
     )
+    rotary_joints = tuple(j.joint_id for j in profile.joints if j.joint_type == "rotary")
     issues = list(trajectory.issues)
     for index, (left, right) in enumerate(
         zip(trajectory.samples, trajectory.samples[1:], strict=False), 1
     ):
         if toolpath.points[index].point_type != "deposition":
             continue
-        if (
-            abs(right.joint_positions["C"] - left.joint_positions["C"]) > math.pi
-            or abs(right.joint_positions["A"] - left.joint_positions["A"]) > math.pi / 2
-        ):
+        if _has_rotary_discontinuity(rotary_joints, left.joint_positions, right.joint_positions):
             issues.append(
                 ValidationIssue(
                     "tube.continuous_rotary_discontinuity",
@@ -284,6 +341,20 @@ def solve_continuous_xyzac_trajectory(
                 )
             )
     return replace(trajectory, issues=tuple(issues))
+
+
+def _has_rotary_discontinuity(
+    rotary_joints: tuple[str, ...],
+    left_pos: Mapping[str, float],
+    right_pos: Mapping[str, float],
+) -> bool:
+    for jid in rotary_joints:
+        if jid not in left_pos or jid not in right_pos:
+            continue
+        limit = math.pi if jid == "C" or jid == rotary_joints[-1] else math.pi / 2
+        if abs(right_pos[jid] - left_pos[jid]) > limit:
+            return True
+    return False
 
 
 def validate_continuous_tube(
@@ -348,6 +419,8 @@ def validate_continuous_tube(
 
 
 def _check_centerline(feature: TubeFeature) -> None:
+    if feature.general_centerline is not None:
+        return
     for left, right in zip(feature.centerline, feature.centerline[1:], strict=False):
         if _dot(left.point_tangent(1.0)[1], right.point_tangent(0.0)[1]) < 1.0 - 1.0e-6:
             raise TubePlanningError("tube.continuous_centerline_not_smooth", right.source_face_id)

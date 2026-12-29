@@ -21,9 +21,16 @@ from OCP.GeomLProp import GeomLProp_SLProps
 from OCP.TopAbs import TopAbs_REVERSED
 from OCP.gp import gp_Pnt
 
+from ...manufacturing.coordinates import RigidTransform
 from ...manufacturing.toolpath import GeneratedToolpath, ToolpathEvent, ToolpathPoint
 from ...models import CadModel, Vector3
 from ...step_topology import sample_edge_points
+from ..fan.conformal_hub_fill import (
+    filter_samples_by_wall_thickness,
+    is_uv_in_face,
+    local_align_and_restore,
+    restore_toolpaths_to_build,
+)
 
 _EPSILON = 1.0e-9
 # ``layer_synchronous`` emits growth/depth layer k of every body before k+1, so
@@ -46,6 +53,9 @@ class SurfaceSolidFillParameters:
     metric_along_samples: int = 129
     surface_growth_strategy: str = "surface_thickness"
     growth_order: str = "layer_synchronous"
+    axis_origin_mm: Vector3 = (0.0, 0.0, 0.0)
+    axis_direction: Vector3 = (0.0, 0.0, 1.0)
+    T_build_from_source: RigidTransform | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -120,78 +130,69 @@ def generate_surface_solid_fill(
     if not selections or len({item.body_id for item in selections}) != len(selections):
         raise ValueError("unique non-empty body selections required")
     depth_count = math.ceil(parameters.solid_thickness_mm / parameters.layer_height_mm - 1e-10)
+    local_model, _tl, t_src_local = local_align_and_restore(model, parameters.axis_origin_mm, parameters.axis_direction)
     if parameters.surface_growth_strategy == "root_edge_outward":
-        return _generate_root_edge_outward(
-            model, selections, operation_prefix, parameters, cancelled=cancelled
-        )
+        paths, audit = _generate_root_edge_outward(local_model, selections, operation_prefix, parameters, cancelled=cancelled)
+        return restore_toolpaths_to_build(paths, t_src_local, parameters.T_build_from_source), audit
     depth_height = parameters.solid_thickness_mm / depth_count
     results: list[tuple[int, int, GeneratedToolpath]] = []
-    paths_per_layer = []
-    maximum_spacing = maximum_segment = 0.0
-    thickness_values = []
-    material_volume = 0.0
-    root_gap = 0.0
+    paths_per_layer, thickness_values = [], []
+    maximum_spacing = maximum_segment = material_volume = root_gap = 0.0
     for selection in selections:
-        _validate_selection(model, selection)
-        surface = BRep_Tool.Surface_s(model.face_shapes[selection.face_id])
-        orientation = model.face_shapes[selection.face_id].Orientation()
-        frame = _surface_frame(model, selection, surface, parameters)
-        thickness = _thickness_samples(model, selection, surface, orientation)
-        thickness_values.extend(thickness)
-        if min(thickness) < parameters.solid_thickness_mm - 0.02:
-            raise ValueError(f"freeform.solid_thickness_exceeds_body: {selection.body_id}")
-        if selection.substrate_body_id is not None:
-            root_gap = max(root_gap, _root_edge_gap(model, selection))
-        for depth_index in range(1, depth_count + 1):
-            _checkpoint(cancelled)
-            operation_id = f"{operation_prefix}-{selection.body_id}-depth-{depth_index:03d}"
-            builder = _SurfacePathBuilder(
-                operation_id,
-                selection.body_id,
-                depth_index,
-                depth_count,
-                depth_index * depth_height,
-                depth_height,
-                parameters,
-            )
-            strip_index = 0
-            for target_index, target_distance in enumerate(frame.target_distances_mm):
-                contours = _sample_surface_contours(
-                    surface,
-                    orientation,
-                    frame,
-                    target_distance,
-                    parameters.sampling_step_mm,
-                )
-                for samples in contours:
-                    strip_index += 1
-                    if (strip_index + depth_index) % 2:
-                        samples = tuple(reversed(samples))
-                    builder.add_path(
-                        strip_index,
-                        samples,
-                        boundary_strip=target_index in {0, len(frame.target_distances_mm) - 1},
-                    )
-            path = builder.toolpath()
-            results.append((depth_index, len(results), path))
-            paths_per_layer.append(strip_index)
-            maximum_spacing = max(maximum_spacing, frame.maximum_spacing_mm)
-            maximum_segment = max(maximum_segment, builder.maximum_segment_length_mm)
-            material_volume += math.fsum(point.material_volume_mm3 for point in path.points)
-    cad_volume = math.fsum(model.body_map[item.body_id].volume or 0 for item in selections)
-    return _order_depth_paths(results, parameters.growth_order), SurfaceSolidFillAudit(
-        len(selections),
-        depth_count,
-        tuple(paths_per_layer),
-        maximum_spacing,
-        maximum_segment,
-        min(thickness_values),
-        max(thickness_values),
-        material_volume,
-        cad_volume,
-        abs(material_volume - cad_volume) / cad_volume,
-        root_gap,
+        sel_paths, sel_counts, sel_max_s, sel_max_seg, sel_thick, sel_vol, sel_gap = _slice_thickness_body(
+            local_model, selection, operation_prefix, depth_count, depth_height, parameters, cancelled
+        )
+        results.extend((d, len(results) + i, p) for i, (d, p) in enumerate(sel_paths))
+        paths_per_layer.extend(sel_counts)
+        thickness_values.extend(sel_thick)
+        maximum_spacing = max(maximum_spacing, sel_max_s)
+        maximum_segment = max(maximum_segment, sel_max_seg)
+        material_volume += sel_vol
+        root_gap = max(root_gap, sel_gap)
+    cad_volume = math.fsum(local_model.body_map[item.body_id].volume or 0 for item in selections)
+    ordered = _order_depth_paths(results, parameters.growth_order)
+    return restore_toolpaths_to_build(ordered, t_src_local, parameters.T_build_from_source), SurfaceSolidFillAudit(
+        len(selections), depth_count, tuple(paths_per_layer), maximum_spacing, maximum_segment,
+        min(thickness_values), max(thickness_values), material_volume, cad_volume,
+        abs(material_volume - cad_volume) / cad_volume, root_gap,
     )
+
+
+def _slice_thickness_body(model, selection, op_prefix, depth_count, depth_height, parameters, cancelled):
+    _validate_selection(model, selection)
+    face_shape = model.face_shapes[selection.face_id]
+    surface, orientation = BRep_Tool.Surface_s(face_shape), face_shape.Orientation()
+    frame = _surface_frame(model, selection, surface, parameters)
+    thickness = _thickness_samples(model, selection, surface, orientation)
+    if min(thickness) < parameters.solid_thickness_mm - 0.02:
+        raise ValueError(f"freeform.solid_thickness_exceeds_body: {selection.body_id}")
+    root_gap = 0.0 if selection.substrate_body_id is None else _root_edge_gap(model, selection)
+    is_tapered = (max(thickness) - min(thickness)) > 0.05
+    solid_shape = model.shapes[selection.body_id]
+    sel_paths, counts, max_seg, mat_vol = [], [], 0.0, 0.0
+    for depth_index in range(1, depth_count + 1):
+        _checkpoint(cancelled)
+        builder = _SurfacePathBuilder(
+            f"{op_prefix}-{selection.body_id}-depth-{depth_index:03d}",
+            selection.body_id, depth_index, depth_count, depth_index * depth_height, depth_height, parameters,
+        )
+        strip_index = 0
+        for target_index, target_distance in enumerate(frame.target_distances_mm):
+            contours = _sample_surface_contours(surface, orientation, frame, target_distance, parameters.sampling_step_mm, face_shape=face_shape)
+            for samples in contours:
+                kept = filter_samples_by_wall_thickness(solid_shape, samples, (depth_index - 0.5) * depth_height) if is_tapered else samples
+                if len(kept) < 2:
+                    continue
+                strip_index += 1
+                if (strip_index + depth_index) % 2:
+                    kept = tuple(reversed(kept))
+                builder.add_path(strip_index, kept, boundary_strip=target_index in {0, len(frame.target_distances_mm) - 1})
+        path = builder.toolpath()
+        sel_paths.append((depth_index, path))
+        counts.append(strip_index)
+        max_seg = max(max_seg, builder.maximum_segment_length_mm)
+        mat_vol += math.fsum(point.material_volume_mm3 for point in path.points)
+    return sel_paths, counts, frame.maximum_spacing_mm, max_seg, thickness, mat_vol, root_gap
 
 
 def _generate_root_edge_outward(model, selections, operation_prefix, parameters, *, cancelled):
@@ -289,13 +290,7 @@ def _generate_root_edge_outward(model, selections, operation_prefix, parameters,
                     strip_index += 1
                     if (strip_index + growth_index) % 2 == 0:
                         samples = tuple(reversed(samples))
-                    builder.add_path(
-                        strip_index,
-                        samples,
-                        boundary_strip=depth_index in {0, depth_count - 1},
-                        depth=depth,
-                        growth_reference=tuple(sample[2] for sample in samples),
-                    )
+                    builder.add_path(strip_index, samples, boundary_strip=depth_index in {0, depth_count - 1}, depth=depth, growth_reference=tuple(s[2] for s in samples))
             paths_per_layer.append(strip_index)
             maximum_spacing = max(maximum_spacing, depth_width)
         path = builder.toolpath()
@@ -339,7 +334,7 @@ def _interleave_growth_layers(operation_id, body_paths):
         raw,
         key=lambda item: (
             item[0],
-            -item[1] if int(item[2].points[item[3]].layer_id.rsplit("-", 1)[1]) % 2 else item[1],
+            -item[1] if (int(item[2].points[item[3]].layer_id.rsplit("-", 1)[1]) - 1) % 2 else item[1],
         ),
     )
     points: list[ToolpathPoint] = []
@@ -538,21 +533,25 @@ def _interpolate_cumulative(coordinates, cumulative, target):
     return coordinates[index - 1] + (coordinates[index] - coordinates[index - 1]) * ratio
 
 
-def _sample_surface_contours(
-    surface, orientation, frame, distance, maximum_step, *, include_growth=False
-):
-    grid = frame.metric_grid
+def _contour_raw_uv(grid, frame, distance, face_shape):
     raw: list[tuple[float, float] | None] = []
     for index, total in enumerate(grid.total_by_along):
         if total + 1.0e-8 < distance:
             raw.append(None)
             continue
         across = _interpolate_cumulative(
-            grid.across_coordinates,
-            grid.cumulative_by_along[index],
-            min(distance, total),
+            grid.across_coordinates, grid.cumulative_by_along[index], min(distance, total)
         )
-        raw.append((across, grid.along_coordinates[index]))
+        along = grid.along_coordinates[index]
+        u, v = (across, along) if frame.across_is_u else (along, across)
+        raw.append(None if (face_shape is not None and not is_uv_in_face(face_shape, u, v)) else (across, along))
+    return raw
+
+
+def _sample_surface_contours(
+    surface, orientation, frame, distance, maximum_step, *, include_growth=False, face_shape=None
+):
+    raw = _contour_raw_uv(frame.metric_grid, frame, distance, face_shape)
     runs = []
     index = 0
     while index < len(raw):
